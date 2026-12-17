@@ -8,8 +8,8 @@ use std::time::Duration;
 use httpmock::prelude::*;
 use serde_json::json;
 use webull_client::{
-    Authentication, Client, Clock, Credentials, Endpoints, Error, RateLimit, RateLimitConfig,
-    RateLimitKind, RateLimiter, TokenStatus,
+    Authentication, Client, Clock, Credentials, Endpoints, Error, MAX_EXIT_RESERVE, RateLimit,
+    RateLimitConfig, RateLimitKind, RateLimiter, TokenStatus,
 };
 
 struct FixedClock(jiff::Timestamp);
@@ -405,6 +405,28 @@ async fn signed_request_consumes_auth_rate_limit_budget() {
     assert!(refused.retry_after > Duration::ZERO);
     assert!(refused.retry_after <= Duration::from_secs(30));
     config.assert_async().await;
+}
+
+#[test]
+fn client_updates_and_validates_shared_exit_reserve() {
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    let limiter = RateLimiter::default();
+    let client = Client::builder(credentials)
+        .rate_limiter(limiter.clone())
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+
+    client
+        .set_exit_reserve(MAX_EXIT_RESERVE)
+        .unwrap_or_else(|error| panic!("maximum reserve must be accepted: {error}"));
+    assert_eq!(limiter.config().exit_reserve(), MAX_EXIT_RESERVE);
+    assert!(client.set_exit_reserve(MAX_EXIT_RESERVE + 1).is_err());
+    assert_eq!(limiter.config().exit_reserve(), MAX_EXIT_RESERVE);
+    client
+        .set_exit_reserve(0)
+        .unwrap_or_else(|error| panic!("releasing the reserve must succeed: {error}"));
+    assert_eq!(limiter.config().exit_reserve(), 0);
 }
 
 #[tokio::test]

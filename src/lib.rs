@@ -47,6 +47,8 @@ pub use core::{Clock, SystemClock};
 /// Client errors, configuration failures, and transport categories.
 pub use core::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
 /// Shared Webull request rate limits and rolling-window admission.
-pub use core::{RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimiter};
+pub use core::{
+    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimiter,
+};
 /// Decimal type used for provider prices, money, volumes, and percentages.
 pub use rust_decimal::Decimal;

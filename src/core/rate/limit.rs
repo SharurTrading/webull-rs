@@ -9,6 +9,9 @@ use thiserror::Error;
 
 use crate::core::error::{ConfigurationError, Error};
 
+/// Hard maximum number of order-mutation requests that may be reserved for exits.
+pub const MAX_EXIT_RESERVE: usize = 50;
+
 /// One rolling-window request limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RateLimit {
@@ -86,7 +89,8 @@ impl fmt::Display for RateLimitKind {
 /// [`Default`] uses the documented Webull Agent Skills limits: 300 market-data
 /// requests per 60 seconds, 600 order place/replace/cancel requests per 60
 /// seconds, 2 order-query requests per 2 seconds, and 10 authentication
-/// requests per 30 seconds.
+/// requests per 30 seconds. The exit reserve defaults to zero and applies to
+/// the order-mutation budget.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct RateLimitConfig {
@@ -94,6 +98,7 @@ pub struct RateLimitConfig {
     order_mutation: RateLimit,
     order_query: RateLimit,
     auth: RateLimit,
+    exit_reserve: usize,
 }
 
 impl RateLimitConfig {
@@ -110,7 +115,46 @@ impl RateLimitConfig {
             order_mutation,
             order_query,
             auth,
+            exit_reserve: 0,
         }
+    }
+
+    /// Reserves order-mutation capacity for cancellations and closing orders.
+    ///
+    /// Ordinary order-mutation requests stop below
+    /// `order_mutation.max_requests() - reserve`; exit-class requests may use
+    /// the full order-mutation limit and share the same rolling window. The
+    /// reserve defaults to zero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] when `reserve` exceeds
+    /// [`MAX_EXIT_RESERVE`], or when it is not smaller than the order-mutation
+    /// request limit.
+    pub const fn with_exit_reserve(mut self, reserve: usize) -> Result<Self, Error> {
+        if reserve > MAX_EXIT_RESERVE {
+            return Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum,
+            ));
+        }
+        if reserve >= self.order_mutation.max_requests {
+            return Err(Error::Configuration(
+                ConfigurationError::ExitReserveExhaustsCapacity,
+            ));
+        }
+        self.exit_reserve = reserve;
+        Ok(self)
+    }
+
+    /// Returns the order-mutation capacity reserved for exit requests.
+    #[must_use]
+    pub const fn exit_reserve(self) -> usize {
+        self.exit_reserve
+    }
+
+    pub(crate) const fn with_current_exit_reserve(mut self, reserve: usize) -> Self {
+        self.exit_reserve = reserve;
+        self
     }
 
     /// Replaces the market-data budget.
@@ -182,6 +226,7 @@ impl Default for RateLimitConfig {
             order_mutation: RateLimit::trusted(600, Duration::from_mins(1)),
             order_query: RateLimit::trusted(2, Duration::from_secs(2)),
             auth: RateLimit::trusted(10, Duration::from_secs(30)),
+            exit_reserve: 0,
         }
     }
 }

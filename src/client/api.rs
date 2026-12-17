@@ -70,6 +70,23 @@ impl Client {
         *self.existing_access_token.lock() = None;
     }
 
+    /// Replaces the order-mutation exit reserve on this client's shared limiter.
+    ///
+    /// Ordinary order-mutation requests stop below
+    /// `order_mutation.max_requests() - reserve`; exit requests may use the
+    /// full order-mutation limit. Zero releases the reserve. Every clone
+    /// sharing the limiter observes the latest replacement, and waiting
+    /// ordinary requests are rechecked immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] when `reserve` exceeds the maximum of
+    /// 50 requests or is not smaller than the order-mutation request limit.
+    /// Invalid changes preserve the current reserve and all admission state.
+    pub fn set_exit_reserve(&self, reserve: usize) -> Result<(), Error> {
+        self.rate_limiter.set_exit_reserve(reserve)
+    }
+
     /// Reads `GET /openapi/config`.
     ///
     /// # Errors

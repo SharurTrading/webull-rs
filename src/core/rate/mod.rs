@@ -6,5 +6,5 @@
 mod limit;
 mod limiter;
 
-pub use limit::{RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind};
+pub use limit::{MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind};
 pub use limiter::RateLimiter;
