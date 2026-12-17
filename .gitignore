@@ -10,6 +10,7 @@
 !.env.example
 *.key
 *.pem
+.webull-token.json
 
 # Local captures and editor/OS state.
 *.har

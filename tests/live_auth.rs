@@ -5,11 +5,28 @@
 
 #![cfg(feature = "live-tests")]
 
-use std::{env, time::Duration};
+use std::{
+    env,
+    fs::{self, OpenOptions},
+    io::Write as _,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use webull_client::{Authentication, Client, Credentials, Endpoints};
+use serde::{Deserialize, Serialize};
+use webull_client::{AccessToken, Authentication, Client, Credentials, Endpoints};
+use zeroize::Zeroizing;
+
+const DEFAULT_TOKEN_FILE: &str = ".webull-token.json";
+
+#[derive(Deserialize, Serialize)]
+struct CachedToken {
+    token: String,
+    expires_at_ms: i64,
+}
 
 fn live_credentials() -> Credentials {
+    let _ = dotenvy::dotenv();
     let app_key = env::var("WEBULL_KEY")
         .or_else(|_| env::var("WEBULL_APP_KEY"))
         .unwrap_or_else(|_| panic!("WEBULL_KEY or WEBULL_APP_KEY must be supplied deliberately"));
@@ -23,6 +40,7 @@ fn live_credentials() -> Credentials {
 }
 
 fn live_endpoints() -> Endpoints {
+    let _ = dotenvy::dotenv();
     match env::var("WEBULL_ENVIRONMENT") {
         Ok(value)
             if value.eq_ignore_ascii_case("prod") || value.eq_ignore_ascii_case("production") =>
@@ -48,6 +66,40 @@ fn live_client() -> Client {
         .unwrap_or_else(|error| panic!("live client configuration failed: {error}"))
 }
 
+fn token_file_path() -> PathBuf {
+    env::var_os("WEBULL_TOKEN_FILE")
+        .map_or_else(|| PathBuf::from(DEFAULT_TOKEN_FILE), PathBuf::from)
+}
+
+fn load_cached_token(path: &Path) -> Option<String> {
+    let bytes = fs::read(path).ok()?;
+    let cached: CachedToken = serde_json::from_slice(&bytes).ok()?;
+    if cached.token.trim().is_empty() {
+        return None;
+    }
+    Some(cached.token)
+}
+
+fn save_cached_token(path: &Path, token: &AccessToken) -> std::io::Result<()> {
+    let serialized = Zeroizing::new(
+        serde_json::to_vec(&CachedToken {
+            token: token.expose_sensitive_token().to_owned(),
+            expires_at_ms: token.expires_at().as_millisecond(),
+        })
+        .map_err(std::io::Error::other)?,
+    );
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(&serialized)?;
+    file.sync_all()
+}
+
 #[tokio::test]
 #[ignore = "live: requires WEBULL_KEY and WEBULL_SECRET; read-only GET /openapi/config"]
 async fn live_config_is_reachable() {
@@ -65,10 +117,16 @@ async fn live_authenticate() {
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
         .map_or_else(|| Duration::from_secs(30), Duration::from_secs);
-    let client = Client::builder(live_credentials())
+    let token_path = token_file_path();
+    let existing = load_cached_token(&token_path);
+    let mut builder = Client::builder(live_credentials())
         .endpoints(live_endpoints())
         .request_timeout(Duration::from_secs(30))
-        .token_wait_timeout(timeout)
+        .token_wait_timeout(timeout);
+    if let Some(token) = existing {
+        builder = builder.existing_access_token(token);
+    }
+    let client = builder
         .build()
         .unwrap_or_else(|error| panic!("live client configuration failed: {error}"));
     let authentication = client
@@ -78,6 +136,7 @@ async fn live_authenticate() {
     match authentication {
         Authentication::TokenNotRequired => {
             assert_eq!(client.token_status(), None);
+            let _ = fs::remove_file(&token_path);
         }
         Authentication::Token(token) => {
             assert_eq!(token.status(), &webull_client::TokenStatus::Normal);
@@ -85,6 +144,8 @@ async fn live_authenticate() {
                 client.token_status(),
                 Some(webull_client::TokenStatus::Normal)
             );
+            save_cached_token(&token_path, &token)
+                .unwrap_or_else(|error| panic!("failed to save the local token cache: {error}"));
         }
         _ => panic!("unexpected authentication variant"),
     }
