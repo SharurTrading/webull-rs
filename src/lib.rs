@@ -1,0 +1,55 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+//! Async, provider-native Rust client for the Webull `OpenAPI`.
+//!
+//! The crate owns Webull request signing, authenticated transport, and the
+//! token lifecycle (create, verify, check, and reuse). Trading decisions,
+//! canonical models, risk, persistence, and presentation belong to consumers.
+//! Callers acquire credentials and choose whether to persist a verified token;
+//! this crate never reads environment files or writes secrets to disk.
+//!
+//! Webull authenticates each request with an HMAC-SHA256 signature and, when
+//! token checking is enabled for the application, an additional access token
+//! obtained through the Webull app 2FA flow. [`Client::authenticate`] runs the
+//! documented startup flow: it reads `/openapi/config`, creates or reuses a
+//! token, and waits for a pending token to become `NORMAL`.
+//!
+//! ```no_run
+//! use webull_client::{Client, Credentials, Endpoints};
+//!
+//! # async fn example() -> Result<(), webull_client::Error> {
+//! let credentials = Credentials::new("app-key", "app-secret")?;
+//! let client = Client::builder(credentials)
+//!     .endpoints(Endpoints::au_production())
+//!     .build()?;
+//! client.authenticate().await?;
+//! # Ok(())
+//! # }
+//! ```
+
+mod auth;
+mod client;
+mod config;
+mod credentials;
+mod error;
+mod signing;
+mod time;
+mod venue_message;
+
+/// Provider token types and authentication outcome.
+pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus};
+/// Client builder, authenticated operations, and token lifecycle helpers.
+pub use client::{Client, ClientBuilder};
+/// Webull API endpoint configuration.
+pub use config::Endpoints;
+/// Caller-supplied app key and app secret credentials.
+pub use credentials::Credentials;
+/// Client errors, configuration failures, and transport categories.
+pub use error::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
+/// Decimal type used for provider prices, money, volumes, and percentages.
+pub use rust_decimal::Decimal;
+/// Time source abstraction for deterministic request signing.
+pub use time::{Clock, SystemClock};
+/// Untrusted provider text retained in errors with redacted formatting.
+pub use venue_message::VenueMessage;

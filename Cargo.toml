@@ -1,0 +1,70 @@
+# SPDX-FileCopyrightText: 2026 Kevin Monaghan
+# SPDX-License-Identifier: MIT-0
+
+[package]
+name = "webull-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "An unofficial, provider-native Rust client for the Webull OpenAPI"
+repository = "https://github.com/SharurTrading/webull-rs"
+readme = "README.md"
+license = "MIT-0"
+keywords = ["webull", "trading", "finance", "api-client"]
+categories = ["api-bindings", "asynchronous", "network-programming"]
+# Publishing requires a separately reviewed release.
+publish = false
+include = [
+    "/src/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/README.md",
+    "/SECURITY.md",
+    "/AGENTS.md",
+    "/CONTRIBUTING.md",
+]
+
+[features]
+default = []
+live-tests = []
+
+[dependencies]
+aws-lc-rs = "1.18.1"
+base64 = "0.23.1"
+futures-util = { version = "0.3.34", features = ["sink"] }
+getrandom = "0.4.3"
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
+parking_lot = "0.13.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+rust_decimal = { version = "1.43.0", default-features = false, features = ["std", "serde"] }
+rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+secrecy = "0.10.3"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.151", features = ["raw_value"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["macros", "rt", "sync", "time"] }
+tracing = "0.1.44"
+url = "2.5.9"
+webpki-roots = "1.0.9"
+zeroize = { version = "1.9.0", features = ["derive"] }
+
+[dev-dependencies]
+httpmock = "0.9.0"
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt-multi-thread", "test-util", "time"] }
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+# Public names such as `AccessToken` remain clearer with the provider noun kept.
+module_name_repetitions = "allow"
+await_holding_lock = "deny"
+expect_used = "deny"
+unwrap_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"

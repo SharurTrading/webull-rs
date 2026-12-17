@@ -16,10 +16,10 @@ models, risk, accounting, persistence, and presentation. Keep shared infrastruct
 independent of product-specific wire models. Never claim coverage from scaffold CI
 alone.
 
-The repository currently contains an imported third-party baseline. Its history,
-placeholder implementation, and documentation do not establish compliance with this
-contract. API-specific rules are added when the client is built from current provider
-documentation.
+API-specific rules are added as the client is built from current provider
+documentation. Synthetic fixtures and local loopback servers prove the documented wire
+contract; live probes are ignored and read-only until a separately authorized trading
+operation is required.
 
 ## Non-negotiables
 
@@ -76,6 +76,14 @@ documentation.
   and transfers within the venue remain in scope. Removing client APIs does not
   enforce account permissions: the consuming platform's withdrawal shield also
   requires credentials without withdrawal permission.
+- **WB-AUTH-01:** Sign every request with the documented HMAC-SHA256 algorithm over
+  the exact transmitted path, sorted query and signing headers, and the exact compact
+  body bytes. Required headers, `x-version`, timestamp format, and nonce uniqueness
+  follow the official documentation; the app secret is never transmitted. Time and
+  nonces are injected so signatures are deterministic in tests. Token creation and
+  verification use the documented config/create/check flow; invalid, expired, or
+  unknown token states are never treated as usable. The library never persists
+  tokens; callers may reuse a token explicitly through a validated input.
 - **WB-ERROR-01:** Typed errors retain safe HTTP status, venue code, endpoint identity,
   retry timing, and partial-operation evidence. Preserve `Retry-After`, weight/order
   counters, and both legs of cancel/replace results. Unknown future codes do not
