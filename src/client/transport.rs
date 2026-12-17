@@ -14,7 +14,9 @@ use serde_json::Value;
 
 use crate::{
     auth::{Credentials, SIGNATURE_ALGORITHM, SIGNATURE_VERSION, SigningInputs, sign},
-    core::{Clock, ConfigurationError, Endpoints, Error, TransportFailure, VenueMessage},
+    core::{
+        Clock, ConfigurationError, Endpoints, Error, RateLimitKind, TransportFailure, VenueMessage,
+    },
 };
 
 const HEADER_APP_KEY: &str = "x-app-key";
@@ -30,6 +32,7 @@ const USER_AGENT: &str = concat!("webull-client/", env!("CARGO_PKG_VERSION"));
 
 pub(super) struct SignedRequest<'a> {
     pub(super) operation: &'static str,
+    pub(super) limit: RateLimitKind,
     pub(super) method: Method,
     pub(super) path: &'static str,
     pub(super) version: &'static str,

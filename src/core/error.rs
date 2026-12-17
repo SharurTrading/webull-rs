@@ -57,6 +57,9 @@ pub enum ConfigurationError {
     /// The configured token polling interval was zero.
     #[error("token polling interval must be greater than zero")]
     InvalidTokenPollInterval,
+    /// A configured rate limit had zero requests or a zero/unrepresentable window.
+    #[error("rate limit must have a positive request count and window")]
+    InvalidRateLimit,
     /// The token wait deadline could not be represented.
     #[error("token wait duration is out of range")]
     InvalidTokenWaitDuration,

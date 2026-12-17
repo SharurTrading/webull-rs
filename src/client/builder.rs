@@ -14,7 +14,9 @@ use crate::{
         api::Client,
         transport::{build_http_client, generate_nonce},
     },
-    core::{Clock, ConfigurationError, Endpoints, Error, SystemClock},
+    core::{
+        Clock, ConfigurationError, Endpoints, Error, RateLimitConfig, RateLimiter, SystemClock,
+    },
 };
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
@@ -34,6 +36,7 @@ pub struct ClientBuilder {
     existing_access_token: Option<SecretString>,
     token_wait_timeout: Duration,
     token_poll_interval: Duration,
+    rate_limiter: RateLimiter,
 }
 
 impl ClientBuilder {
@@ -48,6 +51,7 @@ impl ClientBuilder {
             existing_access_token: None,
             token_wait_timeout: DEFAULT_TOKEN_WAIT_TIMEOUT,
             token_poll_interval: DEFAULT_TOKEN_POLL_INTERVAL,
+            rate_limiter: RateLimiter::default(),
         }
     }
 
@@ -114,6 +118,24 @@ impl ClientBuilder {
         self
     }
 
+    /// Replaces this client's private category rate-limit budgets.
+    ///
+    /// The default uses the documented Webull limits. Clones of the built
+    /// client share the resulting limiter.
+    pub fn rate_limits(mut self, config: RateLimitConfig) -> Self {
+        self.rate_limiter = RateLimiter::new(config);
+        self
+    }
+
+    /// Uses an existing shared limiter for this client.
+    ///
+    /// Pass clones of one [`RateLimiter`] to share the provider budgets across
+    /// multiple clients and threads.
+    pub fn rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
+    }
+
     /// Builds the client.
     ///
     /// # Errors
@@ -161,6 +183,7 @@ impl ClientBuilder {
             existing_access_token: Arc::new(Mutex::new(self.existing_access_token)),
             token_wait_timeout: self.token_wait_timeout,
             token_poll_interval: self.token_poll_interval,
+            rate_limiter: self.rate_limiter,
         })
     }
 }

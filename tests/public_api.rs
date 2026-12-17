@@ -7,7 +7,10 @@ use std::time::Duration;
 
 use httpmock::prelude::*;
 use serde_json::json;
-use webull_client::{Authentication, Client, Clock, Credentials, Endpoints, Error, TokenStatus};
+use webull_client::{
+    Authentication, Client, Clock, Credentials, Endpoints, Error, RateLimit, RateLimitConfig,
+    RateLimitKind, RateLimiter, TokenStatus,
+};
 
 struct FixedClock(jiff::Timestamp);
 
@@ -368,6 +371,39 @@ async fn config_decode_requires_the_token_check_flag() {
             ..
         }
     ));
+    config.assert_async().await;
+}
+
+#[tokio::test]
+async fn signed_request_consumes_auth_rate_limit_budget() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": false}));
+        })
+        .await;
+    let auth_limit = RateLimit::new(1, Duration::from_secs(30))
+        .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+    let limiter = RateLimiter::new(RateLimitConfig::default().with_auth(auth_limit));
+
+    let client = fixture_client_builder(&server)
+        .rate_limiter(limiter.clone())
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client
+        .config()
+        .await
+        .unwrap_or_else(|error| panic!("fixture config read must succeed: {error}"));
+
+    let refused = limiter
+        .try_acquire(RateLimitKind::Auth)
+        .err()
+        .unwrap_or_else(|| panic!("signed request must have consumed the auth budget"));
+    assert_eq!(refused.kind, RateLimitKind::Auth);
+    assert!(refused.retry_after > Duration::ZERO);
+    assert!(refused.retry_after <= Duration::from_secs(30));
     config.assert_async().await;
 }
 

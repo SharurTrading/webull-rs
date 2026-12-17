@@ -15,7 +15,7 @@ use crate::{
         builder::ClientBuilder,
         transport::{SignedRequest, TransportContext, execute_signed},
     },
-    core::{Clock, ConfigurationError, Endpoints, Error},
+    core::{Clock, ConfigurationError, Endpoints, Error, RateLimitKind, RateLimiter},
 };
 
 const API_VERSION: &str = "v3";
@@ -40,6 +40,7 @@ pub struct Client {
     pub(super) existing_access_token: Arc<Mutex<Option<SecretString>>>,
     pub(super) token_wait_timeout: Duration,
     pub(super) token_poll_interval: Duration,
+    pub(super) rate_limiter: RateLimiter,
 }
 
 impl Client {
@@ -79,6 +80,7 @@ impl Client {
         let body = self
             .send_signed(SignedRequest {
                 operation: OPERATION_CONFIG,
+                limit: RateLimitKind::Auth,
                 method: Method::GET,
                 path: "/openapi/config",
                 version: API_VERSION,
@@ -153,6 +155,7 @@ impl Client {
         let response = self
             .send_signed(SignedRequest {
                 operation: OPERATION_CREATE_TOKEN,
+                limit: RateLimitKind::Auth,
                 method: Method::POST,
                 path: "/auth/tokens/create",
                 version: API_VERSION,
@@ -169,6 +172,7 @@ impl Client {
         let response = self
             .send_signed(SignedRequest {
                 operation: OPERATION_CHECK_TOKEN,
+                limit: RateLimitKind::Auth,
                 method: Method::POST,
                 path: "/auth/tokens/check",
                 version: API_VERSION,
@@ -194,6 +198,7 @@ impl Client {
     }
 
     async fn send_signed(&self, request: SignedRequest<'_>) -> Result<Vec<u8>, Error> {
+        self.rate_limiter.acquire(request.limit).await;
         let token = self.active_token();
         let context = TransportContext {
             credentials: self.credentials.as_ref(),
