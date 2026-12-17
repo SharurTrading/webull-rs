@@ -9,7 +9,8 @@ use aws_lc_rs::{digest, hmac};
 use base64::Engine as _;
 use zeroize::Zeroizing;
 
-use crate::{Credentials, Error};
+use crate::auth::Credentials;
+use crate::core::Error;
 
 pub(crate) const SIGNATURE_ALGORITHM: &str = "HMAC-SHA256";
 pub(crate) const SIGNATURE_VERSION: &str = "1.0";

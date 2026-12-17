@@ -7,10 +7,7 @@ use std::fmt;
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::{
-    Error,
-    error::{ConfigurationError, CredentialField},
-};
+use crate::core::{ConfigurationError, CredentialField, Error};
 
 /// Webull application credentials used for request signing.
 ///

@@ -1,0 +1,14 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+//! Shared endpoints, time, errors, and untrusted provider text.
+
+mod endpoints;
+mod error;
+mod time;
+mod venue_message;
+
+pub use endpoints::Endpoints;
+pub use error::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
+pub use time::{Clock, SystemClock};
+pub use venue_message::VenueMessage;

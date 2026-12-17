@@ -1,0 +1,11 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+//! Client construction, signed HTTP transport, and token lifecycle.
+
+mod api;
+mod builder;
+pub(crate) mod transport;
+
+pub use api::Client;
+pub use builder::ClientBuilder;

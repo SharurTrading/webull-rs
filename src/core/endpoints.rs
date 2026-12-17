@@ -5,7 +5,7 @@
 
 use url::{Host, Url};
 
-use crate::{Error, error::ConfigurationError};
+use crate::core::error::{ConfigurationError, Error};
 
 /// REST endpoint for one Webull `OpenAPI` deployment.
 #[derive(Clone, Debug, Eq, PartialEq)]

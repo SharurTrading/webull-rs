@@ -30,26 +30,21 @@
 
 mod auth;
 mod client;
-mod config;
-mod credentials;
-mod error;
-mod signing;
-mod time;
-mod venue_message;
+mod core;
 
+/// Caller-supplied app key and app secret credentials.
+pub use auth::Credentials;
 /// Provider token types and authentication outcome.
 pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus};
 /// Client builder, authenticated operations, and token lifecycle helpers.
 pub use client::{Client, ClientBuilder};
 /// Webull API endpoint configuration.
-pub use config::Endpoints;
-/// Caller-supplied app key and app secret credentials.
-pub use credentials::Credentials;
+pub use core::Endpoints;
+/// Untrusted provider text retained in errors with redacted formatting.
+pub use core::VenueMessage;
+/// Time source abstraction for deterministic request signing.
+pub use core::{Clock, SystemClock};
 /// Client errors, configuration failures, and transport categories.
-pub use error::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
+pub use core::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
 /// Decimal type used for provider prices, money, volumes, and percentages.
 pub use rust_decimal::Decimal;
-/// Time source abstraction for deterministic request signing.
-pub use time::{Clock, SystemClock};
-/// Untrusted provider text retained in errors with redacted formatting.
-pub use venue_message::VenueMessage;

@@ -7,7 +7,8 @@ use std::{fmt, time::Duration};
 
 use thiserror::Error;
 
-use crate::{TokenStatus, VenueMessage};
+use crate::auth::TokenStatus;
+use crate::core::venue_message::VenueMessage;
 
 /// A credential field whose value was rejected during configuration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
