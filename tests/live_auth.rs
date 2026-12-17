@@ -64,7 +64,7 @@ async fn live_authenticate() {
     let timeout = env::var("WEBULL_TOKEN_WAIT_SECONDS")
         .ok()
         .and_then(|value| value.parse::<u64>().ok())
-        .map_or_else(|| Duration::from_mins(5), Duration::from_secs);
+        .map_or_else(|| Duration::from_secs(30), Duration::from_secs);
     let client = Client::builder(live_credentials())
         .endpoints(live_endpoints())
         .request_timeout(Duration::from_secs(30))
