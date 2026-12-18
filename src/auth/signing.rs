@@ -22,10 +22,13 @@ pub(crate) const HEADER_NONCE: &str = "x-signature-nonce";
 pub(crate) const HEADER_HOST: &str = "host";
 
 /// Deterministic signing inputs shared with headers outside the signature.
+///
+/// `query` must already be in [`canonical_query`] order so transport and
+/// signing use one canonicalization of the transmitted query.
 pub(crate) struct SigningInputs<'a> {
     pub(crate) host: &'a str,
     pub(crate) path: &'a str,
-    pub(crate) query: &'a BTreeMap<String, Vec<String>>,
+    pub(crate) query: &'a [(&'a str, Vec<&'a str>)],
     pub(crate) body: Option<&'a [u8]>,
     pub(crate) timestamp: &'a str,
     pub(crate) nonce: &'a str,
@@ -60,13 +63,15 @@ pub(crate) fn sign(credentials: &Credentials, inputs: &SigningInputs<'_>) -> Res
     }
 
     let parameters = {
-        // A query key with no values is not transmitted in the URL, so it must
-        // not contribute to the signature. `canonical_query` owns value
-        // ordering for both signing and URL construction; values are sorted
-        // again after merging the signing headers in case a header and query
-        // parameter share a name.
-        let mut parameters: BTreeMap<&str, Vec<&str>> =
-            canonical_query(inputs.query).into_iter().collect();
+        // `inputs.query` already carries the canonical key order and sorted
+        // values; merge signing headers into that sorted view without sorting
+        // the query again. A signing header that collides with a query name
+        // keeps the same combined sorted order.
+        let mut parameters: BTreeMap<&str, Vec<&str>> = inputs
+            .query
+            .iter()
+            .map(|(name, values)| (*name, values.clone()))
+            .collect();
         for (name, value) in [
             (HEADER_APP_KEY, credentials.app_key()),
             (HEADER_TIMESTAMP, inputs.timestamp),
@@ -75,15 +80,16 @@ pub(crate) fn sign(credentials: &Credentials, inputs: &SigningInputs<'_>) -> Res
             (HEADER_NONCE, inputs.nonce),
             (HEADER_HOST, inputs.host),
         ] {
-            parameters.entry(name).or_default().push(value);
+            let values = parameters.entry(name).or_default();
+            let position = values.partition_point(|existing| *existing < value);
+            values.insert(position, value);
         }
         parameters
     };
 
     let str1 = {
         let mut str1 = String::new();
-        for (name, mut values) in parameters {
-            values.sort_unstable();
+        for (name, values) in parameters {
             if !str1.is_empty() {
                 str1.push('&');
             }
@@ -166,6 +172,7 @@ mod tests {
         query.insert("a2".to_owned(), vec!["123".to_owned()]);
         query.insert("a3".to_owned(), vec!["xxx".to_owned()]);
         query.insert("q1".to_owned(), vec!["yyy".to_owned()]);
+        let query = canonical_query(&query);
         let body =
             br#"{"k1":123,"k2":"this is the api request body","k3":true,"k4":{"foo":[1,2]}}"#;
         let signature = sign(
@@ -187,13 +194,12 @@ mod tests {
     fn empty_body_is_omitted_from_signature_string() {
         let credentials = Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
-        let query = BTreeMap::new();
         let first = sign(
             &credentials,
             &SigningInputs {
                 host: "api.webull.com.au",
                 path: "/openapi/config",
-                query: &query,
+                query: &[],
                 body: None,
                 timestamp: "2026-01-01T00:00:00Z",
                 nonce: "0123456789abcdef0123456789abcdef",
@@ -205,7 +211,7 @@ mod tests {
             &SigningInputs {
                 host: "api.webull.com.au",
                 path: "/openapi/config",
-                query: &query,
+                query: &[],
                 body: Some(b""),
                 timestamp: "2026-01-01T00:00:00Z",
                 nonce: "0123456789abcdef0123456789abcdef",
@@ -216,12 +222,13 @@ mod tests {
     }
 
     fn sign_with_query(credentials: &Credentials, query: &BTreeMap<String, Vec<String>>) -> String {
+        let query = canonical_query(query);
         sign(
             credentials,
             &SigningInputs {
                 host: "api.webull.com",
                 path: "/openapi/config",
-                query,
+                query: &query,
                 body: None,
                 timestamp: "2026-01-01T00:00:00Z",
                 nonce: "0123456789abcdef0123456789abcdef",
@@ -259,6 +266,43 @@ mod tests {
             ascending_signature,
             sign_with_query(&credentials, &single),
             "every duplicate query value must contribute to the signature"
+        );
+    }
+
+    // Expected values below were computed independently from the documented
+    // algorithm with Python's `hmac`/`hashlib` and RFC 3986 percent-encoding
+    // (confirmed with OpenSSL), using the synthetic credentials and the fixed
+    // host, path, timestamp, and nonce supplied by `sign_with_query`.
+    //
+    // In the collision case the canonical query values "aa", "zz" for `host`
+    // merge with the signing `host` value "api.webull.com" as:
+    //   host=aa&api.webull.com&zz
+    // Appending the signing value after the query values instead would produce
+    // host=aa&zz&api.webull.com and the different signature asserted against
+    // below.
+    #[test]
+    fn signing_header_collision_merges_query_and_header_values_in_sorted_order() {
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        let mut collision = BTreeMap::new();
+        collision.insert("host".to_owned(), vec!["zz".to_owned(), "aa".to_owned()]);
+        collision.insert("a".to_owned(), vec!["1".to_owned()]);
+        let collision_signature = sign_with_query(&credentials, &collision);
+        assert_eq!(
+            collision_signature,
+            "5KTWgbNy4bm9bQIGwBfAyqy9DEh61XLo6+fsED0BsGw="
+        );
+        assert_ne!(
+            collision_signature, "Ul1demQChQf13QPooHVkQahDVe4Iv+zv3b1LDII10dk=",
+            "the signing-header value must be merged in sorted order, not appended"
+        );
+
+        let mut non_collision = BTreeMap::new();
+        non_collision.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
+        non_collision.insert("a".to_owned(), vec!["z".to_owned()]);
+        assert_eq!(
+            sign_with_query(&credentials, &non_collision),
+            "Kx2CfT0iF3MtGwWMZe+yKDDiPeverrzOBBf5Vhkqmx4="
         );
     }
 

@@ -3,12 +3,12 @@
 
 //! Thread-safe rolling-window admission shared by clients and threads.
 
-use std::{collections::VecDeque, sync::Arc};
+use std::{collections::VecDeque, fmt, sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use tokio::{sync::Notify, time::Instant};
 
-use super::{RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind};
+use super::{RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimitReason};
 use crate::core::error::Error;
 
 const MAX_INITIAL_CAPACITY: usize = 1_024;
@@ -19,8 +19,36 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 /// threads count against one set of provider budgets. Admission is atomic:
 /// up to `max_requests` aggregate attempts fit within each rolling window, and
 /// every later attempt is refused with the earliest retry delay. Ordinary
-/// order-mutation requests stop below the configured exit reserve, while
-/// [`Self::try_acquire_exit`] may use the full order-mutation limit.
+/// order-mutation requests stop below the configured exit reserve, while the
+/// exit admission methods may use the full order-mutation limit.
+///
+/// # Fairness and priority
+///
+/// Async admission is first-in-first-out within each admission class: ordinary
+/// requests for one category queue together, and exit-class order mutations
+/// queue together. [`Self::try_acquire`] and [`Self::try_acquire_exit`] are
+/// non-waiting probes and refuse with `RateLimitReason::QueueBusy` while a
+/// waiter of the same class is queued, so a direct attempt cannot overtake
+/// queued work. Exit waiters are not blocked by ordinary waiters and may use
+/// reserve-protected capacity; ordinary waiters remain bounded by the ordinary
+/// capacity (`max_requests - exit_reserve`).
+///
+/// # Permits, refunds, and deadlines
+///
+/// [`Self::acquire_until`] and [`Self::acquire_exit_until`] return a
+/// `RatePermit` carrying the window entry. An uncommitted permit refunds its
+/// entry and wakes queued waiters when dropped; `RatePermit::commit` consumes
+/// the entry and is required before an outbound attempt. Commit revalidates and
+/// re-anchors the entry under the window lock: a current entry is moved to
+/// commit time, and an entry that aged out is re-admitted at commit time only
+/// when capacity and same-class fairness allow, otherwise refused. A permit
+/// whose deadline has elapsed refuses to commit, refunds its entry, and must
+/// not be sent. [`Self::acquire`] and [`Self::acquire_exit`] are the no-deadline
+/// convenience forms that commit immediately. Direct [`Self::try_acquire`] and
+/// [`Self::try_acquire_exit`] probes remain admission-instant and are not
+/// re-anchored to a later send. Deadlines are absolute instants on the Tokio
+/// monotonic clock (`tokio::time::Instant`), the same clock the limiter uses
+/// for rolling-window admission.
 #[derive(Clone)]
 pub struct RateLimiter {
     state: Arc<State>,
@@ -28,39 +56,156 @@ pub struct RateLimiter {
 
 struct State {
     inner: Mutex<Inner>,
-    changed: Notify,
 }
 
 struct Inner {
     config: RateLimitConfig,
     windows: Windows,
+    waiters: WaitQueues,
+    next_id: u64,
+}
+
+impl Inner {
+    fn new(config: RateLimitConfig) -> Self {
+        Self {
+            config,
+            windows: Windows::new(config),
+            waiters: WaitQueues::new(),
+            next_id: 0,
+        }
+    }
+
+    fn allocate_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        id
+    }
+
+    /// Expires entries and returns the rolling-window delay for `admission`.
+    fn capacity_retry_after(&mut self, admission: Admission, now: Instant) -> Duration {
+        let (kind, limit, capacity) = admission_parameters(self.config, admission);
+        let window = self.windows.for_kind(kind);
+        window.expire(now, limit.window());
+        window.retry_after(capacity, limit, now)
+    }
+
+    /// Pushes a window entry when capacity allows, or reports a full window.
+    fn try_admit(&mut self, admission: Admission, now: Instant) -> Result<u64, RateLimitExceeded> {
+        let (kind, limit, capacity) = admission_parameters(self.config, admission);
+        let entry_id = self.allocate_id();
+        let window = self.windows.for_kind(kind);
+        window.expire(now, limit.window());
+        if window.entries.len() < capacity {
+            window.push(now, entry_id);
+            Ok(entry_id)
+        } else {
+            let retry_after = window.retry_after(capacity, limit, now);
+            Err(RateLimitExceeded {
+                kind,
+                retry_after,
+                reason: RateLimitReason::WindowFull,
+            })
+        }
+    }
 }
 
 #[derive(Debug)]
 struct Windows {
-    market_data: VecDeque<Instant>,
-    order_mutation: VecDeque<Instant>,
-    order_query: VecDeque<Instant>,
-    auth: VecDeque<Instant>,
+    market_data: Window,
+    order_mutation: Window,
+    order_query: Window,
+    auth: Window,
 }
 
 impl Windows {
     fn new(config: RateLimitConfig) -> Self {
         Self {
-            market_data: VecDeque::with_capacity(window_capacity(config.market_data())),
-            order_mutation: VecDeque::with_capacity(window_capacity(config.order_mutation())),
-            order_query: VecDeque::with_capacity(window_capacity(config.order_query())),
-            auth: VecDeque::with_capacity(window_capacity(config.auth())),
+            market_data: Window::new(config.market_data()),
+            order_mutation: Window::new(config.order_mutation()),
+            order_query: Window::new(config.order_query()),
+            auth: Window::new(config.auth()),
         }
     }
 
-    fn for_kind(&mut self, kind: RateLimitKind) -> &mut VecDeque<Instant> {
+    fn for_kind(&mut self, kind: RateLimitKind) -> &mut Window {
         match kind {
             RateLimitKind::MarketData => &mut self.market_data,
             RateLimitKind::OrderMutation => &mut self.order_mutation,
             RateLimitKind::OrderQuery => &mut self.order_query,
             RateLimitKind::Auth => &mut self.auth,
         }
+    }
+
+    fn for_admission_mut(&mut self, admission: Admission) -> &mut Window {
+        self.for_kind(admission.kind())
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Entry {
+    admitted_at: Instant,
+    id: u64,
+}
+
+#[derive(Debug)]
+struct Window {
+    entries: VecDeque<Entry>,
+}
+
+impl Window {
+    fn new(limit: RateLimit) -> Self {
+        Self {
+            entries: VecDeque::with_capacity(window_capacity(limit)),
+        }
+    }
+
+    /// Removes entries that have aged out of `window` and reports whether any
+    /// were removed.
+    fn expire(&mut self, now: Instant, window: Duration) -> bool {
+        let mut removed = false;
+        while self
+            .entries
+            .front()
+            .is_some_and(|entry| now.saturating_duration_since(entry.admitted_at) >= window)
+        {
+            self.entries.pop_front();
+            removed = true;
+        }
+        removed
+    }
+
+    fn push(&mut self, admitted_at: Instant, id: u64) {
+        self.entries.push_back(Entry { admitted_at, id });
+    }
+
+    fn remove(&mut self, id: u64) -> bool {
+        let Some(position) = self.entries.iter().position(|entry| entry.id == id) else {
+            return false;
+        };
+        self.entries.remove(position).is_some()
+    }
+
+    /// Returns the rolling-window delay until `capacity` allows an admission.
+    ///
+    /// `capacity` is positive for every admission class: the exit reserve is
+    /// smaller than the order-mutation limit, and exit capacity is the full
+    /// limit. When the window is full, the oldest entry that must expire is the
+    /// oldest of the last `capacity` entries. Folding from `now` (an upper
+    /// bound on every admission time) finds that entry without an `Option`
+    /// fallback or a fabricated retry value.
+    fn retry_after(&self, capacity: usize, limit: RateLimit, now: Instant) -> Duration {
+        if self.entries.len() < capacity {
+            return Duration::ZERO;
+        }
+        let retry_entry = self
+            .entries
+            .iter()
+            .rev()
+            .take(capacity)
+            .fold(now, |oldest, entry| oldest.min(entry.admitted_at));
+        limit
+            .window()
+            .saturating_sub(now.saturating_duration_since(retry_entry))
     }
 }
 
@@ -69,10 +214,385 @@ fn window_capacity(limit: RateLimit) -> usize {
 }
 
 /// Selects whether an admission may use the reserve-protected capacity.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Admission {
     Ordinary(RateLimitKind),
     Exit,
+}
+
+impl Admission {
+    const fn kind(self) -> RateLimitKind {
+        match self {
+            Self::Ordinary(kind) => kind,
+            Self::Exit => RateLimitKind::OrderMutation,
+        }
+    }
+}
+
+fn admission_parameters(
+    config: RateLimitConfig,
+    admission: Admission,
+) -> (RateLimitKind, RateLimit, usize) {
+    match admission {
+        Admission::Ordinary(kind) => {
+            let limit = config.limit(kind);
+            let capacity = if kind == RateLimitKind::OrderMutation {
+                config.ordinary_order_mutation_capacity()
+            } else {
+                limit.max_requests()
+            };
+            (kind, limit, capacity)
+        }
+        Admission::Exit => {
+            let limit = config.order_mutation();
+            (RateLimitKind::OrderMutation, limit, limit.max_requests())
+        }
+    }
+}
+
+fn ordinary_slot(kind: RateLimitKind) -> usize {
+    match kind {
+        RateLimitKind::MarketData => 0,
+        RateLimitKind::OrderMutation => 1,
+        RateLimitKind::OrderQuery => 2,
+        RateLimitKind::Auth => 3,
+    }
+}
+
+#[derive(Clone)]
+struct Waiter {
+    id: u64,
+    notify: Arc<Notify>,
+}
+
+struct WaitQueues {
+    ordinary: [VecDeque<Waiter>; 4],
+    exit: VecDeque<Waiter>,
+}
+
+impl WaitQueues {
+    fn new() -> Self {
+        Self {
+            ordinary: std::array::from_fn(|_| VecDeque::new()),
+            exit: VecDeque::new(),
+        }
+    }
+
+    fn for_admission_mut(&mut self, admission: Admission) -> &mut VecDeque<Waiter> {
+        match admission {
+            Admission::Ordinary(kind) => &mut self.ordinary[ordinary_slot(kind)],
+            Admission::Exit => &mut self.exit,
+        }
+    }
+
+    fn for_admission_ref(&self, admission: Admission) -> &VecDeque<Waiter> {
+        match admission {
+            Admission::Ordinary(kind) => &self.ordinary[ordinary_slot(kind)],
+            Admission::Exit => &self.exit,
+        }
+    }
+
+    fn is_front(&self, admission: Admission, id: u64) -> bool {
+        self.for_admission_ref(admission)
+            .front()
+            .is_some_and(|waiter| waiter.id == id)
+    }
+
+    fn is_empty(&self, admission: Admission) -> bool {
+        self.for_admission_ref(admission).is_empty()
+    }
+
+    fn push(&mut self, admission: Admission, waiter: Waiter) {
+        self.for_admission_mut(admission).push_back(waiter);
+    }
+
+    /// Removes `id` and returns the notify handle of the new queue head when
+    /// the removed waiter was the head.
+    fn remove(&mut self, admission: Admission, id: u64) -> Option<Arc<Notify>> {
+        let queue = self.for_admission_mut(admission);
+        let position = queue.iter().position(|waiter| waiter.id == id)?;
+        let was_front = position == 0;
+        queue.remove(position)?;
+        if was_front {
+            queue.front().map(|waiter| Arc::clone(&waiter.notify))
+        } else {
+            None
+        }
+    }
+
+    fn front_notifies(&self) -> Vec<Arc<Notify>> {
+        let mut heads = Vec::with_capacity(5);
+        if let Some(waiter) = self.exit.front() {
+            heads.push(Arc::clone(&waiter.notify));
+        }
+        for queue in &self.ordinary {
+            if let Some(waiter) = queue.front() {
+                heads.push(Arc::clone(&waiter.notify));
+            }
+        }
+        heads
+    }
+}
+
+fn wake_waiters(waiters: Vec<Arc<Notify>>) {
+    for waiter in waiters {
+        waiter.notify_one();
+    }
+}
+
+struct WaiterGuard {
+    state: Arc<State>,
+    admission: Admission,
+    id: u64,
+    active: bool,
+}
+
+impl WaiterGuard {
+    fn remove(&mut self, inner: &mut Inner) -> Option<Arc<Notify>> {
+        if !self.active {
+            return None;
+        }
+        self.active = false;
+        inner.waiters.remove(self.admission, self.id)
+    }
+}
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let next = {
+            let mut inner = self.state.inner.lock();
+            inner.waiters.remove(self.admission, self.id)
+        };
+        wake_waiters(next.into_iter().collect());
+    }
+}
+
+/// A reservation of one rolling-window admission.
+///
+/// A permit is returned by [`RateLimiter::acquire_until`] and
+/// [`RateLimiter::acquire_exit_until`] after the window entry is already
+/// reserved. It is not cloneable: exactly one owner decides whether the
+/// admission is consumed or refunded.
+///
+/// # Commit and refund
+///
+/// Call [`Self::commit`] immediately before the outbound attempt. A successful
+/// commit leaves its window entry in place, anchored at commit time, and can no
+/// longer be refunded. If the permit is dropped without committing (for example
+/// after a local validation, signing, or token failure before any request bytes
+/// were sent), its window entry is removed and queued waiters are woken. If the
+/// admission deadline has elapsed, [`Self::commit`] returns
+/// `RateLimitReason::DeadlineElapsed`, refunds the entry, and the caller must
+/// not send. If the window entry aged out while the permit was held,
+/// [`Self::commit`] revalidates it at commit time and either re-admits at commit
+/// time or refuses with `QueueBusy`/`WindowFull`; see [`Self::commit`].
+///
+/// # Cancellation
+///
+/// Dropping an uncommitted permit is safe and acts as a refund. Dropping a
+/// committed permit leaves the consumed entry in place.
+#[must_use = "dropping an uncommitted RatePermit refunds its admission; commit before sending or drop to refund"]
+pub struct RatePermit {
+    state: Arc<State>,
+    admission: Admission,
+    entry_id: u64,
+    deadline: Option<Instant>,
+    committed: bool,
+}
+
+impl RatePermit {
+    /// Returns the request category this permit admits.
+    #[must_use]
+    pub fn kind(&self) -> RateLimitKind {
+        self.admission.kind()
+    }
+
+    /// Returns whether this permit admits an exit-class order mutation.
+    #[must_use]
+    pub fn is_exit(&self) -> bool {
+        matches!(self.admission, Admission::Exit)
+    }
+
+    /// Returns the absolute admission deadline, if the permit came from a
+    /// deadline-aware acquisition. The deadline is on the Tokio monotonic
+    /// clock.
+    #[must_use]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.deadline
+    }
+
+    /// Returns whether the admission deadline has elapsed on the Tokio
+    /// monotonic clock.
+    ///
+    /// [`Self::commit`] performs the authoritative check; this method lets a
+    /// caller avoid starting local send preparation for an expired permit.
+    /// This checks only the admission deadline, not whether the rolling-window
+    /// entry has aged out; [`Self::commit`] revalidates that under the window
+    /// lock.
+    #[must_use]
+    pub fn is_expired(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
+    /// Marks the admission consumed before the outbound attempt.
+    ///
+    /// The commitment is revalidated under the same lock that owns the window
+    /// entry. The target window is expired first, so an entry that aged out
+    /// while the permit was held can never be treated as current. If the
+    /// permit's entry is still present and current, it is removed and replaced
+    /// by a fresh entry timestamped at commit time, re-anchoring the rolling
+    /// window at the commit/send boundary, and `Ok` is returned. If the entry
+    /// aged out or was removed:
+    ///
+    /// - when the admission class has spare capacity and no same-class waiter
+    ///   is queued, a fresh entry timestamped at commit time is admitted and
+    ///   `Ok` is returned;
+    /// - when a same-class waiter is queued, the commit is refused with
+    ///   [`RateLimitReason::QueueBusy`] and no capacity is consumed;
+    /// - when the admission class has no spare capacity, it is refused with
+    ///   [`RateLimitReason::WindowFull`] and no capacity is consumed.
+    ///
+    /// Every successful commit therefore leaves an entry timestamped at the
+    /// commit instant (a re-anchored current entry or a fresh re-admission);
+    /// a stale entry is never consumed and no success leaves an older admission
+    /// timestamp behind. Direct `try_acquire`/`try_acquire_exit` remain
+    /// admission-instant and are not re-anchored. Waiters are woken when the
+    /// commit's expiration removes entries or when the permit's entry is found
+    /// to be stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RateLimitExceeded`] with
+    /// [`RateLimitReason::DeadlineElapsed`] when the admission deadline has
+    /// elapsed (whether or not the entry is still current), or with
+    /// [`RateLimitReason::QueueBusy`] or [`RateLimitReason::WindowFull`] when
+    /// a stale entry cannot be re-admitted. On every error the entry is
+    /// refunded or is already absent, no capacity is consumed, and the caller
+    /// must not send. A `DeadlineElapsed` error may be returned after admission
+    /// was granted and after local preparation or signing ran, so it does not
+    /// imply that the request was never prepared; it only refuses the send.
+    pub fn commit(mut self) -> Result<(), RateLimitExceeded> {
+        let (result, heads) = {
+            let mut inner = self.state.inner.lock();
+            // Sample the deadline under the same lock that owns the window
+            // entry; a stale pre-lock timestamp could consume an expired
+            // admission.
+            let now = Instant::now();
+            let new_entry_id = inner.allocate_id();
+            let (kind, limit, capacity) = admission_parameters(inner.config, self.admission);
+            let queue_busy = !inner.waiters.is_empty(self.admission);
+            let deadline_elapsed = self.deadline.is_some_and(|deadline| now >= deadline);
+            let (result, needs_wake) = {
+                let window = inner.windows.for_kind(kind);
+                let expired = window.expire(now, limit.window());
+                // Remove the permit's own entry if it is still current. A
+                // successful commit always pushes an entry timestamped at
+                // `now`, so the rolling-window budget is anchored at commit
+                // (the send boundary), never at an earlier admission time.
+                let current = window.remove(self.entry_id);
+                // Expiring entries, removing the current entry, or finding the
+                // permit's entry already gone can free capacity for queued
+                // waiters of any class. Re-anchoring a current entry keeps the
+                // entry count unchanged, but expiration may still have freed
+                // older entries.
+                let needs_wake = expired || !current || deadline_elapsed;
+                let result = if deadline_elapsed {
+                    let retry_after = window.retry_after(capacity, limit, now);
+                    Err(RateLimitExceeded {
+                        kind,
+                        retry_after,
+                        reason: RateLimitReason::DeadlineElapsed,
+                    })
+                } else if current {
+                    window.push(now, new_entry_id);
+                    Ok(())
+                } else if queue_busy {
+                    let retry_after = window.retry_after(capacity, limit, now);
+                    Err(RateLimitExceeded {
+                        kind,
+                        retry_after,
+                        reason: RateLimitReason::QueueBusy,
+                    })
+                } else if window.entries.len() < capacity {
+                    window.push(now, new_entry_id);
+                    Ok(())
+                } else {
+                    let retry_after = window.retry_after(capacity, limit, now);
+                    Err(RateLimitExceeded {
+                        kind,
+                        retry_after,
+                        reason: RateLimitReason::WindowFull,
+                    })
+                };
+                (result, needs_wake)
+            };
+            let heads = if needs_wake {
+                inner.waiters.front_notifies()
+            } else {
+                Vec::new()
+            };
+            (result, heads)
+        };
+        self.committed = true;
+        wake_waiters(heads);
+        result
+    }
+}
+
+impl fmt::Debug for RatePermit {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RatePermit")
+            .field("kind", &self.kind())
+            .field("is_exit", &self.is_exit())
+            .field("deadline", &self.deadline)
+            .field("committed", &self.committed)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RatePermit {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        let mut inner = self.state.inner.lock();
+        let removed = inner
+            .windows
+            .for_admission_mut(self.admission)
+            .remove(self.entry_id);
+        if !removed {
+            return;
+        }
+        let heads = inner.waiters.front_notifies();
+        drop(inner);
+        wake_waiters(heads);
+    }
+}
+
+enum InfiniteStep {
+    Admitted {
+        permit: RatePermit,
+        next: Option<Arc<Notify>>,
+    },
+    Wait(Option<Duration>),
+}
+
+enum UntilStep {
+    Admitted {
+        permit: RatePermit,
+        next: Option<Arc<Notify>>,
+    },
+    TimedOut {
+        next: Option<Arc<Notify>>,
+        retry_after: Duration,
+    },
+    Wait(Duration),
 }
 
 impl RateLimiter {
@@ -83,11 +603,9 @@ impl RateLimiter {
     /// order-mutation capacity is always positive.
     #[must_use]
     pub fn new(config: RateLimitConfig) -> Self {
-        let windows = Windows::new(config);
         Self {
             state: Arc::new(State {
-                inner: Mutex::new(Inner { config, windows }),
-                changed: Notify::new(),
+                inner: Mutex::new(Inner::new(config)),
             }),
         }
     }
@@ -101,8 +619,8 @@ impl RateLimiter {
     /// Replaces the order-mutation exit reserve at runtime.
     ///
     /// Zero releases the reserve. Changes apply to every clone sharing this
-    /// limiter, preserve accepted admissions, and wake waiters so they recheck
-    /// capacity. The same validation rules as
+    /// limiter, preserve accepted admissions and queue order, and wake queued
+    /// waiters so they recheck capacity. The same validation rules as
     /// [`RateLimitConfig::with_exit_reserve`] apply.
     ///
     /// # Errors
@@ -111,104 +629,351 @@ impl RateLimiter {
     /// exit reserve or is not smaller than the order-mutation request limit.
     /// Invalid changes leave the current reserve unchanged.
     pub fn set_exit_reserve(&self, reserve: usize) -> Result<(), Error> {
-        let changed = {
+        let heads = {
             let mut inner = self.state.inner.lock();
             let next = inner.config.with_exit_reserve(reserve)?;
             let changed = next != inner.config;
             inner.config = next;
-            changed
+            if changed {
+                inner.waiters.front_notifies()
+            } else {
+                Vec::new()
+            }
         };
-        if changed {
-            self.state.changed.notify_waiters();
-        }
+        wake_waiters(heads);
         Ok(())
     }
 
     /// Attempts to admit one ordinary request without waiting.
     ///
     /// Ordinary order-mutation requests stop below the configured exit
-    /// reserve. Refused attempts do not consume capacity and do not extend
-    /// the window.
+    /// reserve. A direct attempt does not overtake a queued waiter of the same
+    /// class: while one is queued, this method refuses with
+    /// `RateLimitReason::QueueBusy` even if the window has capacity. Refused
+    /// attempts do not consume capacity and do not extend the window.
+    ///
+    /// A successful direct admission is timestamped at the instant the window
+    /// lock is acquired in this call and is consumed immediately. It is not
+    /// re-anchored to a later send: the budget is anchored at this admission
+    /// instant. There is no permit, no later commit, and no refund; use
+    /// [`Self::acquire_until`] when local pre-send work may fail or when the
+    /// send may happen later.
     ///
     /// # Errors
     ///
-    /// Returns [`RateLimitExceeded`] when the category's rolling window is full.
+    /// Returns [`RateLimitExceeded`] when the category's rolling window is full
+    /// or a waiter of the same class is queued. For
+    /// `RateLimitReason::QueueBusy`, `retry_after` is the rolling-window
+    /// delay at that moment (possibly zero); it does not estimate queue drain
+    /// time and reserves no queue position. Use [`Self::acquire_until`] to
+    /// queue fairly with a deadline.
     pub fn try_acquire(&self, kind: RateLimitKind) -> Result<(), RateLimitExceeded> {
-        self.try_acquire_inner(Admission::Ordinary(kind))
+        self.try_acquire_direct(Admission::Ordinary(kind))
     }
 
     /// Attempts to admit one order-mutation request eligible for reserved exit capacity.
     ///
     /// Exit requests share the aggregate order-mutation window and may use
     /// the full limit, including capacity protected from ordinary requests.
+    /// A direct exit attempt does not overtake a queued exit waiter; while one
+    /// is queued, this method refuses with `RateLimitReason::QueueBusy` even
+    /// if the window has capacity. A successful direct admission is timestamped
+    /// at the instant the window lock is acquired in this call and is consumed
+    /// immediately. It is not re-anchored to a later send: the budget is
+    /// anchored at this admission instant. There is no permit, no later commit,
+    /// and no refund; use [`Self::acquire_exit_until`] when local pre-send work
+    /// may fail or when the send may happen later.
     ///
     /// # Errors
     ///
     /// Returns [`RateLimitExceeded`] when the aggregate order-mutation window
-    /// is full.
+    /// is full or an exit waiter is queued. For
+    /// `RateLimitReason::QueueBusy`, `retry_after` is the rolling-window
+    /// delay at that moment (possibly zero); it does not estimate queue drain
+    /// time and reserves no queue position. Use [`Self::acquire_exit_until`]
+    /// to queue fairly with a deadline.
     pub fn try_acquire_exit(&self) -> Result<(), RateLimitExceeded> {
-        self.try_acquire_inner(Admission::Exit)
+        self.try_acquire_direct(Admission::Exit)
     }
 
-    fn try_acquire_inner(&self, admission: Admission) -> Result<(), RateLimitExceeded> {
+    fn try_acquire_direct(&self, admission: Admission) -> Result<(), RateLimitExceeded> {
         let mut inner = self.state.inner.lock();
         // Sample the clock while holding the admission lock: a timestamp taken
         // before a contended lock would record the admission earlier than it
         // happened and could expire it before a real rolling window elapses.
         let now = Instant::now();
-        let (kind, limit, capacity) = match admission {
-            Admission::Ordinary(kind) => {
-                let limit = inner.config.limit(kind);
-                let capacity = if kind == RateLimitKind::OrderMutation {
-                    inner.config.ordinary_order_mutation_capacity()
-                } else {
-                    limit.max_requests()
-                };
-                (kind, limit, capacity)
-            }
-            Admission::Exit => {
-                let limit = inner.config.order_mutation();
-                (RateLimitKind::OrderMutation, limit, limit.max_requests())
-            }
-        };
-        let admitted = inner.windows.for_kind(kind);
-        while admitted
-            .front()
-            .is_some_and(|oldest| now.saturating_duration_since(*oldest) >= limit.window())
-        {
-            admitted.pop_front();
-        }
-        if admitted.len() < capacity {
-            admitted.push_back(now);
-            Ok(())
-        } else {
-            let index = admitted.len() - capacity;
-            let retry_after = admitted.get(index).map_or(limit.window(), |entry| {
-                limit
-                    .window()
-                    .saturating_sub(now.saturating_duration_since(*entry))
+        if !inner.waiters.is_empty(admission) {
+            let retry_after = inner.capacity_retry_after(admission, now);
+            return Err(RateLimitExceeded {
+                kind: admission.kind(),
+                retry_after,
+                reason: RateLimitReason::QueueBusy,
             });
-            Err(RateLimitExceeded { kind, retry_after })
         }
+        inner.try_admit(admission, now).map(|_entry_id| ())
     }
 
     /// Waits asynchronously until one ordinary request in `kind` may be admitted.
     ///
+    /// Admission is first-in-first-out with other ordinary waiters of the same
+    /// category. The window entry is created and committed together, with the
+    /// commit revalidating and re-anchoring it at the commit instant under the
+    /// window lock; if that entry aged out or
+    /// was superseded before the commit could run (for example after a
+    /// scheduling delay), the waiter rejoins its class queue and waits for a
+    /// fresh admission instead of returning with stale consumption. The window
+    /// entry is consumed immediately before this method returns; callers that
+    /// may fail before sending should use [`Self::acquire_until`] and commit
+    /// the returned `RatePermit` only immediately before the outbound attempt.
+    ///
     /// # Cancel safety
     ///
-    /// Dropping the future before admission leaves no reservation behind:
-    /// capacity is consumed only when an admission succeeds.
+    /// Dropping the future while it is queued removes the waiter and leaves no
+    /// reservation behind. Capacity is consumed only when admission succeeds.
     pub async fn acquire(&self, kind: RateLimitKind) {
         loop {
-            let notified = self.state.changed.notified();
+            let permit = self
+                .acquire_permit_infinite(Admission::Ordinary(kind))
+                .await;
+            if permit.commit().is_ok() {
+                return;
+            }
+        }
+    }
+
+    /// Waits asynchronously for one exit-class order-mutation admission.
+    ///
+    /// Exit waiters are first-in-first-out among themselves and are not blocked
+    /// by ordinary waiters. The aggregate order-mutation limit applies and the
+    /// exit reserve is usable. As with [`Self::acquire`], the entry is created
+    /// and committed together and a stale entry is retried rather than
+    /// returned; use [`Self::acquire_exit_until`] for an uncommitted permit.
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future while it is queued removes the waiter and leaves no
+    /// reservation behind.
+    pub async fn acquire_exit(&self) {
+        loop {
+            let permit = self.acquire_permit_infinite(Admission::Exit).await;
+            if permit.commit().is_ok() {
+                return;
+            }
+        }
+    }
+
+    /// Waits for one ordinary request in `kind` until `deadline`, returning an
+    /// uncommitted `RatePermit`.
+    ///
+    /// `deadline` is an absolute instant on the Tokio monotonic clock.
+    /// Admission is first-in-first-out with other ordinary waiters of the same
+    /// category and never happens at or after `deadline`. If the deadline
+    /// elapses while the request is queued or waiting for window capacity, the
+    /// waiter is removed, no capacity is consumed, and the result is
+    /// [`RateLimitExceeded`] with `RateLimitReason::DeadlineElapsed`; its
+    /// `retry_after` is the rolling-window delay at that moment (zero if the
+    /// window had capacity). Dropping the returned permit without committing
+    /// refunds the entry; `RatePermit::commit` checks the deadline again and
+    /// revalidates and re-anchors the window entry at commit time before
+    /// consuming it (a stale permit may be re-admitted or refused; see
+    /// [`RatePermit::commit`]).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future while waiting removes the waiter and leaves no
+    /// reservation behind. Dropping it after a permit is returned refunds the
+    /// entry unless it was committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RateLimitExceeded`] with `RateLimitReason::DeadlineElapsed`
+    /// when `deadline` has elapsed before admission.
+    pub async fn acquire_until(
+        &self,
+        kind: RateLimitKind,
+        deadline: Instant,
+    ) -> Result<RatePermit, RateLimitExceeded> {
+        self.acquire_permit_until(Admission::Ordinary(kind), deadline)
+            .await
+    }
+
+    /// Waits for one exit-class order-mutation admission until `deadline`,
+    /// returning an uncommitted `RatePermit`.
+    ///
+    /// `deadline` is an absolute instant on the Tokio monotonic clock. Exit
+    /// waiters are first-in-first-out among themselves and are not blocked by
+    /// ordinary waiters; the aggregate order-mutation limit applies. The
+    /// admission never happens at or after `deadline`; deadline expiry removes
+    /// the waiter, consumes no capacity, and returns
+    /// `RateLimitReason::DeadlineElapsed`. Dropping an uncommitted permit
+    /// refunds its entry; `RatePermit::commit` checks the deadline again and
+    /// revalidates and re-anchors the window entry at commit time before
+    /// consuming it (a stale permit may be re-admitted or refused; see
+    /// [`RatePermit::commit`]).
+    ///
+    /// # Cancel safety
+    ///
+    /// Dropping the future while waiting removes the waiter and leaves no
+    /// reservation behind. Dropping it after a permit is returned refunds the
+    /// entry unless it was committed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RateLimitExceeded`] with `RateLimitReason::DeadlineElapsed`
+    /// when `deadline` has elapsed before admission.
+    pub async fn acquire_exit_until(
+        &self,
+        deadline: Instant,
+    ) -> Result<RatePermit, RateLimitExceeded> {
+        self.acquire_permit_until(Admission::Exit, deadline).await
+    }
+
+    fn register_waiter(&self, admission: Admission) -> (WaiterGuard, u64, Arc<Notify>) {
+        let notify = Arc::new(Notify::new());
+        let id = {
+            let mut inner = self.state.inner.lock();
+            let id = inner.allocate_id();
+            inner.waiters.push(
+                admission,
+                Waiter {
+                    id,
+                    notify: Arc::clone(&notify),
+                },
+            );
+            id
+        };
+        let guard = WaiterGuard {
+            state: Arc::clone(&self.state),
+            admission,
+            id,
+            active: true,
+        };
+        (guard, id, notify)
+    }
+
+    fn infinite_step(
+        &self,
+        guard: &mut WaiterGuard,
+        admission: Admission,
+        waiter_id: u64,
+    ) -> InfiniteStep {
+        let mut inner = self.state.inner.lock();
+        let now = Instant::now();
+        if inner.waiters.is_front(admission, waiter_id) {
+            match inner.try_admit(admission, now) {
+                Ok(entry_id) => {
+                    let next = guard.remove(&mut inner);
+                    let permit = RatePermit {
+                        state: Arc::clone(&self.state),
+                        admission,
+                        entry_id,
+                        deadline: None,
+                        committed: false,
+                    };
+                    InfiniteStep::Admitted { permit, next }
+                }
+                Err(exceeded) => InfiniteStep::Wait(Some(exceeded.retry_after)),
+            }
+        } else {
+            InfiniteStep::Wait(None)
+        }
+    }
+
+    async fn acquire_permit_infinite(&self, admission: Admission) -> RatePermit {
+        let (mut guard, waiter_id, waiter_notify) = self.register_waiter(admission);
+        loop {
+            let notified = waiter_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            match self.try_acquire(kind) {
-                Ok(()) => return,
-                Err(exceeded) => {
+            match self.infinite_step(&mut guard, admission, waiter_id) {
+                InfiniteStep::Admitted { permit, next } => {
+                    drop(guard);
+                    wake_waiters(next.into_iter().collect());
+                    return permit;
+                }
+                InfiniteStep::Wait(duration) => match duration {
+                    Some(duration) => {
+                        tokio::select! {
+                            () = &mut notified => {}
+                            () = tokio::time::sleep(duration) => {}
+                        }
+                    }
+                    None => notified.await,
+                },
+            }
+        }
+    }
+
+    async fn acquire_permit_until(
+        &self,
+        admission: Admission,
+        deadline: Instant,
+    ) -> Result<RatePermit, RateLimitExceeded> {
+        {
+            let mut inner = self.state.inner.lock();
+            let now = Instant::now();
+            if now >= deadline {
+                let retry_after = inner.capacity_retry_after(admission, now);
+                return Err(RateLimitExceeded {
+                    kind: admission.kind(),
+                    retry_after,
+                    reason: RateLimitReason::DeadlineElapsed,
+                });
+            }
+        }
+        let (mut guard, waiter_id, waiter_notify) = self.register_waiter(admission);
+        loop {
+            let notified = waiter_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let step = {
+                let mut inner = self.state.inner.lock();
+                let now = Instant::now();
+                if now >= deadline {
+                    let next = guard.remove(&mut inner);
+                    let retry_after = inner.capacity_retry_after(admission, now);
+                    UntilStep::TimedOut { next, retry_after }
+                } else if inner.waiters.is_front(admission, waiter_id) {
+                    match inner.try_admit(admission, now) {
+                        Ok(entry_id) => {
+                            let next = guard.remove(&mut inner);
+                            let permit = RatePermit {
+                                state: Arc::clone(&self.state),
+                                admission,
+                                entry_id,
+                                deadline: Some(deadline),
+                                committed: false,
+                            };
+                            UntilStep::Admitted { permit, next }
+                        }
+                        Err(exceeded) => {
+                            let remaining = deadline.saturating_duration_since(now);
+                            UntilStep::Wait(remaining.min(exceeded.retry_after))
+                        }
+                    }
+                } else {
+                    UntilStep::Wait(deadline.saturating_duration_since(now))
+                }
+            };
+            match step {
+                UntilStep::Admitted { permit, next } => {
+                    drop(guard);
+                    wake_waiters(next.into_iter().collect());
+                    return Ok(permit);
+                }
+                UntilStep::TimedOut { next, retry_after } => {
+                    drop(guard);
+                    wake_waiters(next.into_iter().collect());
+                    return Err(RateLimitExceeded {
+                        kind: admission.kind(),
+                        retry_after,
+                        reason: RateLimitReason::DeadlineElapsed,
+                    });
+                }
+                UntilStep::Wait(duration) => {
                     tokio::select! {
                         () = &mut notified => {}
-                        () = tokio::time::sleep(exceeded.retry_after) => {}
+                        () = tokio::time::sleep(duration) => {}
                     }
                 }
             }
@@ -226,6 +991,7 @@ impl Default for RateLimiter {
 mod tests {
     use std::{
         sync::{Barrier, mpsc},
+        task::Poll,
         thread,
         time::Duration,
     };
@@ -233,7 +999,7 @@ mod tests {
     use super::*;
     use crate::core::{
         error::ConfigurationError,
-        rate::{MAX_EXIT_RESERVE, RateLimit},
+        rate::{MAX_EXIT_RESERVE, RateLimit, RateLimitReason},
     };
 
     const DOCUMENTED_KINDS: [RateLimitKind; 4] = [
@@ -367,6 +1133,18 @@ mod tests {
         );
     }
 
+    // Real-time, multi-threaded on purpose: the property under test is the
+    // ordering of `Instant::now()` relative to acquiring a contended parking_lot
+    // lock, which Tokio's paused clock and single-threaded test tasks cannot
+    // control. The main thread holds the admission lock for `window + 50ms`
+    // (250ms) to give the worker's pre-lock clock sample a large, deterministic
+    // staleness bound; the worker signals before calling `try_acquire` so it is
+    // expected to block on the lock during that hold. Bounds/limits: the test
+    // costs about 250ms of wall time and assumes the worker reaches the lock
+    // during the hold; if the scheduler delayed the worker past the release,
+    // the old pre-lock sample would also be fresh and the regression would not
+    // be exercised. The 50ms margin above the 200ms window makes the intended
+    // stale sample old enough that ordinary scheduling jitter does not mask it.
     #[test]
     fn admission_timestamp_is_sampled_after_waiting_for_the_limiter_lock() {
         let window = Duration::from_millis(200);
@@ -876,5 +1654,733 @@ mod tests {
         assert_eq!(limiter.config().exit_reserve(), 4);
         assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_err());
         assert!(limiter.try_acquire_exit().is_ok());
+    }
+
+    fn deadline_after(seconds: u64) -> Instant {
+        tokio::time::Instant::now() + Duration::from_secs(seconds)
+    }
+
+    fn ready_permit(poll: Poll<Result<RatePermit, RateLimitExceeded>>) -> RatePermit {
+        match poll {
+            Poll::Ready(Ok(permit)) => permit,
+            Poll::Ready(Err(error)) => panic!("expected an admitted permit, got refusal: {error}"),
+            Poll::Pending => panic!("expected admission to be ready"),
+        }
+    }
+
+    fn ready_refusal(poll: Poll<Result<RatePermit, RateLimitExceeded>>) -> RateLimitExceeded {
+        match poll {
+            Poll::Ready(Err(error)) => error,
+            Poll::Ready(Ok(_permit)) => panic!("expected a refusal, got an admitted permit"),
+            Poll::Pending => panic!("expected the refusal to be ready"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_async_admission_is_fifo() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        let deadline = deadline_after(60);
+        let first = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        let second = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(first, second);
+        assert!(matches!(futures_util::poll!(first.as_mut()), Poll::Pending));
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+            matches!(futures_util::poll!(second.as_mut()), Poll::Pending),
+            "a later waiter must not be admitted before the earlier head"
+        );
+        let permit = ready_permit(futures_util::poll!(first.as_mut()));
+        assert_eq!(permit.kind(), RateLimitKind::Auth);
+        permit.commit().unwrap_or_else(|error| {
+            panic!("first admission must commit before its deadline: {error}")
+        });
+        assert!(
+            matches!(futures_util::poll!(second.as_mut()), Poll::Pending),
+            "the first admission must consume the single slot in this window"
+        );
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let permit = ready_permit(futures_util::poll!(second.as_mut()));
+        permit.commit().unwrap_or_else(|error| {
+            panic!("second admission must commit before its deadline: {error}")
+        });
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn direct_try_acquire_does_not_overtake_a_queued_waiter() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        let deadline = deadline_after(60);
+        let waiter = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(waiter);
+        assert!(matches!(
+            futures_util::poll!(waiter.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("direct try must refuse while a waiter is queued"));
+        assert_eq!(refusal.reason, RateLimitReason::QueueBusy);
+        assert_eq!(refusal.kind, RateLimitKind::Auth);
+        assert_eq!(
+            refusal.retry_after,
+            Duration::ZERO,
+            "the window had capacity; the refusal came from the queue"
+        );
+        let permit = ready_permit(futures_util::poll!(waiter.as_mut()));
+        assert_eq!(
+            permit.kind(),
+            RateLimitKind::Auth,
+            "the queued waiter must still be the one admitted"
+        );
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("queued admission must commit: {error}"));
+
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the waiter's admission must consume the slot"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.retry_after, Duration::from_secs(10));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_async_admission_is_fifo_and_direct_exit_cannot_overtake() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire_exit().is_ok());
+        let deadline = deadline_after(60);
+        let first = limiter.acquire_exit_until(deadline);
+        let second = limiter.acquire_exit_until(deadline);
+        tokio::pin!(first, second);
+        assert!(matches!(futures_util::poll!(first.as_mut()), Poll::Pending));
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let refusal = limiter.try_acquire_exit().err().unwrap_or_else(|| {
+            panic!("direct exit try must refuse while an exit waiter is queued")
+        });
+        assert_eq!(refusal.reason, RateLimitReason::QueueBusy);
+        assert_eq!(refusal.kind, RateLimitKind::OrderMutation);
+        assert!(
+            matches!(futures_util::poll!(second.as_mut()), Poll::Pending),
+            "a later exit waiter must not be admitted before the exit head"
+        );
+        let permit = ready_permit(futures_util::poll!(first.as_mut()));
+        assert!(permit.is_exit());
+        assert_eq!(permit.kind(), RateLimitKind::OrderMutation);
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("first exit admission must commit: {error}"));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let permit = ready_permit(futures_util::poll!(second.as_mut()));
+        assert!(permit.is_exit());
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("second exit admission must commit: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_waiters_use_the_reserve_while_an_ordinary_waiter_is_queued() {
+        let limiter = reserved_limiter(5, 2);
+        for _ in 0..3 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+        let deadline = deadline_after(60);
+        let ordinary = limiter.acquire_until(RateLimitKind::OrderMutation, deadline);
+        tokio::pin!(ordinary);
+        assert!(matches!(
+            futures_util::poll!(ordinary.as_mut()),
+            Poll::Pending
+        ));
+
+        let exit = limiter.acquire_exit_until(deadline);
+        tokio::pin!(exit);
+        let first_exit = ready_permit(futures_util::poll!(exit.as_mut()));
+        assert!(first_exit.is_exit());
+        first_exit
+            .commit()
+            .unwrap_or_else(|error| panic!("exit admission must commit: {error}"));
+        assert!(
+            matches!(futures_util::poll!(ordinary.as_mut()), Poll::Pending),
+            "an exit using the reserve must not release ordinary capacity"
+        );
+
+        let second_exit = limiter.acquire_exit_until(deadline);
+        tokio::pin!(second_exit);
+        let second_exit = ready_permit(futures_util::poll!(second_exit.as_mut()));
+        second_exit
+            .commit()
+            .unwrap_or_else(|error| panic!("reserved exit admission must commit: {error}"));
+
+        let third_exit = limiter.acquire_exit_until(deadline);
+        tokio::pin!(third_exit);
+        assert!(matches!(
+            futures_util::poll!(third_exit.as_mut()),
+            Poll::Pending
+        ));
+        assert!(matches!(
+            futures_util::poll!(ordinary.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let ordinary_permit = ready_permit(futures_util::poll!(ordinary.as_mut()));
+        assert!(!ordinary_permit.is_exit());
+        assert_eq!(ordinary_permit.kind(), RateLimitKind::OrderMutation);
+        ordinary_permit
+            .commit()
+            .unwrap_or_else(|error| panic!("ordinary admission must commit: {error}"));
+        let exit_permit = ready_permit(futures_util::poll!(third_exit.as_mut()));
+        assert!(exit_permit.is_exit());
+        exit_permit
+            .commit()
+            .unwrap_or_else(|error| panic!("exit admission after the window must commit: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_an_uncommitted_permit_refunds_and_wakes_waiters() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+        assert!(!permit.is_expired());
+
+        let waiter = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(waiter);
+        assert!(matches!(
+            futures_util::poll!(waiter.as_mut()),
+            Poll::Pending
+        ));
+        drop(permit);
+        let waiter_permit = ready_permit(futures_util::poll!(waiter.as_mut()));
+        waiter_permit
+            .commit()
+            .unwrap_or_else(|error| panic!("woken waiter admission must commit: {error}"));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn committing_a_permit_keeps_the_window_entry() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("permit must commit before its deadline: {error}"));
+
+        let waiter = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(waiter);
+        assert!(matches!(
+            futures_util::poll!(waiter.as_mut()),
+            Poll::Pending
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let waiter_permit = ready_permit(futures_util::poll!(waiter.as_mut()));
+        waiter_permit
+            .commit()
+            .unwrap_or_else(|error| panic!("waiter admission must commit: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_expiry_removes_the_waiter_without_consuming_capacity() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        let deadline = deadline_after(5);
+        let waiting = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(waiting);
+        assert!(matches!(
+            futures_util::poll!(waiting.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let refusal = ready_refusal(futures_util::poll!(waiting.as_mut()));
+        assert_eq!(refusal.reason, RateLimitReason::DeadlineElapsed);
+        assert_eq!(refusal.kind, RateLimitKind::Auth);
+        assert_eq!(
+            refusal.retry_after,
+            Duration::from_secs(5),
+            "the original window entry expires five seconds after the deadline"
+        );
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the timed-out waiter must not have consumed capacity"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.retry_after, Duration::from_secs(5));
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "exactly the original admission must expire; the timeout consumed nothing"
+        );
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn elapsed_deadline_refuses_without_consuming_capacity() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = tokio::time::Instant::now();
+        let refusal = limiter
+            .acquire_until(RateLimitKind::Auth, deadline)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("an elapsed deadline must refuse"));
+        assert_eq!(refusal.reason, RateLimitReason::DeadlineElapsed);
+        assert_eq!(refusal.retry_after, Duration::ZERO);
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "a refused deadline attempt must not consume capacity"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_after_the_deadline_refuses_and_refunds_the_permit() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(5);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+        assert!(!permit.is_expired());
+        assert_eq!(permit.deadline(), Some(deadline));
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        assert!(permit.is_expired());
+        let refusal = permit
+            .commit()
+            .err()
+            .unwrap_or_else(|| panic!("a permit at its deadline must not commit"));
+        assert_eq!(refusal.reason, RateLimitReason::DeadlineElapsed);
+        assert_eq!(refusal.kind, RateLimitKind::Auth);
+        assert_eq!(refusal.retry_after, Duration::ZERO);
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "the refused commit must have refunded the window entry"
+        );
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn cancelling_the_queue_head_wakes_the_next_waiter_without_consuming_capacity() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        let deadline = deadline_after(60);
+        let mut first = Box::pin(limiter.acquire_until(RateLimitKind::Auth, deadline));
+        let mut second = Box::pin(limiter.acquire_until(RateLimitKind::Auth, deadline));
+        assert!(matches!(futures_util::poll!(first.as_mut()), Poll::Pending));
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        drop(first);
+        let permit = ready_permit(futures_util::poll!(second.as_mut()));
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("the next waiter must commit: {error}"));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refund_removes_the_entry_and_recomputes_retry_after() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(3, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let first = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(first);
+        let first = ready_permit(futures_util::poll!(first.as_mut()));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let second = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(second);
+        let second = ready_permit(futures_util::poll!(second.as_mut()));
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let third = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(third);
+        let third = ready_permit(futures_util::poll!(third.as_mut()));
+        let full = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("three admissions must fill the window"));
+        assert_eq!(full.retry_after, Duration::from_secs(8));
+
+        drop(first);
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "the refund must free one slot"
+        );
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the window must be full again"));
+        assert_eq!(
+            refusal.retry_after,
+            Duration::from_secs(9),
+            "the refunded entry must no longer count toward the retry math"
+        );
+        second
+            .commit()
+            .unwrap_or_else(|error| panic!("second permit must commit: {error}"));
+        third
+            .commit()
+            .unwrap_or_else(|error| panic!("third permit must commit: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deadline_timeout_removes_the_head_and_advances_the_queue() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        let first_deadline = deadline_after(5);
+        let second_deadline = deadline_after(60);
+        let first = limiter.acquire_until(RateLimitKind::Auth, first_deadline);
+        let second = limiter.acquire_until(RateLimitKind::Auth, second_deadline);
+        tokio::pin!(first, second);
+        assert!(matches!(futures_util::poll!(first.as_mut()), Poll::Pending));
+        assert!(matches!(
+            futures_util::poll!(second.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let refusal = ready_refusal(futures_util::poll!(first.as_mut()));
+        assert_eq!(refusal.reason, RateLimitReason::DeadlineElapsed);
+        assert!(
+            matches!(futures_util::poll!(second.as_mut()), Poll::Pending),
+            "the next waiter must wait for window capacity, not for the timed-out head"
+        );
+
+        tokio::time::advance(Duration::from_secs(5)).await;
+        let permit = ready_permit(futures_util::poll!(second.as_mut()));
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("second admission must commit: {error}"));
+    }
+
+    #[test]
+    fn permit_and_limiter_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<RatePermit>();
+        assert_send_sync::<RateLimiter>();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refunding_an_ordinary_permit_wakes_an_exit_waiter() {
+        let limiter = reserved_limiter(3, 1);
+        let deadline = deadline_after(60);
+        let first = limiter.acquire_until(RateLimitKind::OrderMutation, deadline);
+        tokio::pin!(first);
+        let first = ready_permit(futures_util::poll!(first.as_mut()));
+        let second = limiter.acquire_until(RateLimitKind::OrderMutation, deadline);
+        tokio::pin!(second);
+        let second = ready_permit(futures_util::poll!(second.as_mut()));
+        let exit = limiter.acquire_exit_until(deadline);
+        tokio::pin!(exit);
+        let exit = ready_permit(futures_util::poll!(exit.as_mut()));
+
+        let exit_waiter = limiter.acquire_exit_until(deadline);
+        tokio::pin!(exit_waiter);
+        assert!(matches!(
+            futures_util::poll!(exit_waiter.as_mut()),
+            Poll::Pending
+        ));
+        drop(second);
+        let woken = ready_permit(futures_util::poll!(exit_waiter.as_mut()));
+        assert!(woken.is_exit());
+        woken
+            .commit()
+            .unwrap_or_else(|error| panic!("woken exit admission must commit: {error}"));
+        first
+            .commit()
+            .unwrap_or_else(|error| panic!("first permit must commit: {error}"));
+        exit.commit()
+            .unwrap_or_else(|error| panic!("exit permit must commit: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_after_the_window_re_admits_a_fresh_slot_when_capacity_is_free() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        permit.commit().unwrap_or_else(|error| {
+            panic!("a stale permit with free capacity must re-admit: {error}")
+        });
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the fresh re-admission must occupy the new window"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.retry_after, Duration::from_secs(10));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_after_the_window_does_not_duplicate_a_competing_admission() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "a competing admission at the next window must succeed"
+        );
+        let refusal = permit.commit().err().unwrap_or_else(|| {
+            panic!("a stale permit must not be consumed alongside the competitor")
+        });
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.kind, RateLimitKind::Auth);
+        assert_eq!(refusal.retry_after, Duration::from_secs(10));
+
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the competing admission must still be preserved"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.retry_after, Duration::from_secs(10));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_permit_commit_does_not_overtake_a_queued_waiter() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+        let waiter = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(waiter);
+        assert!(matches!(
+            futures_util::poll!(waiter.as_mut()),
+            Poll::Pending
+        ));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        let refusal = permit
+            .commit()
+            .err()
+            .unwrap_or_else(|| panic!("a stale permit must not overtake the queued waiter"));
+        assert_eq!(refusal.reason, RateLimitReason::QueueBusy);
+        assert_eq!(refusal.retry_after, Duration::ZERO);
+        let waiter_permit = ready_permit(futures_util::poll!(waiter.as_mut()));
+        waiter_permit
+            .commit()
+            .unwrap_or_else(|error| panic!("queued waiter admission must commit: {error}"));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_commits_a_fresh_slot_after_waiting() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        let acquire = limiter.acquire(RateLimitKind::Auth);
+        tokio::pin!(acquire);
+        assert!(matches!(
+            futures_util::poll!(acquire.as_mut()),
+            Poll::Pending
+        ));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(
+            futures_util::poll!(acquire.as_mut()),
+            Poll::Ready(())
+        ));
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("acquire must have consumed a fresh slot"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.retry_after, Duration::from_secs(10));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn acquire_exit_commits_a_fresh_slot_after_waiting() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        assert!(limiter.try_acquire_exit().is_ok());
+        let acquire = limiter.acquire_exit();
+        tokio::pin!(acquire);
+        assert!(matches!(
+            futures_util::poll!(acquire.as_mut()),
+            Poll::Pending
+        ));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(matches!(
+            futures_util::poll!(acquire.as_mut()),
+            Poll::Ready(())
+        ));
+        let refusal = limiter
+            .try_acquire_exit()
+            .err()
+            .unwrap_or_else(|| panic!("acquire_exit must have consumed a fresh slot"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.kind, RateLimitKind::OrderMutation);
+        assert_eq!(refusal.retry_after, Duration::from_secs(10));
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(limiter.try_acquire_exit().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn commit_re_anchors_a_current_entry_at_commit_time() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(acquire);
+        let permit = ready_permit(futures_util::poll!(acquire.as_mut()));
+
+        tokio::time::advance(Duration::from_millis(9_900)).await;
+        permit
+            .commit()
+            .unwrap_or_else(|error| panic!("a current permit must commit: {error}"));
+        tokio::time::advance(Duration::from_millis(200)).await;
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| {
+                panic!("the committed entry must be anchored at commit time, not admission time")
+            });
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(refusal.retry_after, Duration::from_millis(9_800));
+
+        tokio::time::advance(Duration::from_millis(9_800)).await;
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "the re-anchored window must reopen at commit + window"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn re_anchoring_a_current_entry_preserves_window_order_and_capacity() {
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(2, Duration::from_secs(10))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let deadline = deadline_after(60);
+        let first_acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(first_acquire);
+        let first = ready_permit(futures_util::poll!(first_acquire.as_mut()));
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        let second_acquire = limiter.acquire_until(RateLimitKind::Auth, deadline);
+        tokio::pin!(second_acquire);
+        let second = ready_permit(futures_util::poll!(second_acquire.as_mut()));
+        second
+            .commit()
+            .unwrap_or_else(|error| panic!("second permit must commit: {error}"));
+
+        tokio::time::advance(Duration::from_secs(6)).await;
+        first
+            .commit()
+            .unwrap_or_else(|error| panic!("first permit must commit: {error}"));
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the re-anchored window must still be full"));
+        assert_eq!(refusal.reason, RateLimitReason::WindowFull);
+        assert_eq!(
+            refusal.retry_after,
+            Duration::from_secs(4),
+            "retry timing must follow the remaining t=2 entry, not the old t=0 entry"
+        );
+
+        tokio::time::advance(Duration::from_secs(4)).await;
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_ok(),
+            "capacity must reopen when the older remaining entry expires"
+        );
+        let refusal = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .err()
+            .unwrap_or_else(|| panic!("the new admission must fill the window"));
+        assert_eq!(
+            refusal.retry_after,
+            Duration::from_secs(6),
+            "the re-anchored t=8 entry must be the oldest of the two current entries"
+        );
     }
 }

@@ -279,17 +279,59 @@ impl Default for RateLimitConfig {
     }
 }
 
-/// Refusal returned when a category's rolling window is already full.
+/// Why an admission attempt was refused.
 ///
-/// `retry_after` is the earliest delay after which retrying the same admission
-/// class may fit, assuming the reserve and accepted admissions do not change
-/// in the meantime. A refusal reserves no capacity.
+/// Direct `try_acquire`/`try_acquire_exit` probes are evaluated at the
+/// admission instant. A successful `RatePermit::commit` re-anchors the window
+/// entry at commit time, so a refusal from commit (for example `QueueBusy` or
+/// `WindowFull` while revalidating a stale permit) evaluates the window at
+/// commit time.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum RateLimitReason {
+    /// The rolling window has no capacity left for this admission class,
+    /// including when a stale permit cannot be re-admitted at commit time.
+    WindowFull,
+    /// A request of the same admission class is already queued ahead,
+    /// including during commit-time revalidation of a stale permit.
+    QueueBusy,
+    /// The admission deadline elapsed: while the request was queued before
+    /// admission, or after admission but before a permit was committed. The
+    /// refusal never authorizes an outbound attempt and consumes no capacity.
+    DeadlineElapsed,
+}
+
+impl fmt::Display for RateLimitReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::WindowFull => "rolling window full",
+            Self::QueueBusy => "same-class admission queue busy",
+            Self::DeadlineElapsed => "admission deadline elapsed",
+        })
+    }
+}
+
+/// Refusal returned when an admission attempt is not granted.
+///
+/// A refusal prevents an outbound attempt, but it does not by itself say
+/// whether local request preparation or signing already happened: refusals
+/// from admission happen before that work, while a permit refused at commit
+/// may come after it. The caller must not send on any refusal.
+///
+/// `retry_after` is the rolling-window delay after which the same admission
+/// class could next fit at the time of refusal, assuming the reserve and
+/// accepted admissions do not change in the meantime. It is
+/// [`Duration::ZERO`] when the window had capacity but the refusal came from a
+/// queued same-class request or an elapsed deadline. It is advisory and
+/// reserves neither capacity nor a queue position.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
-#[error("{kind} rate limit exceeded; retry after {retry_after:?}")]
+#[error("{kind} admission refused: {reason}; retry after {retry_after:?}")]
 pub struct RateLimitExceeded {
-    /// Category whose rolling window is full.
+    /// Category whose rolling window or admission queue applies.
     pub kind: RateLimitKind,
-    /// Earliest delay after which retrying the same admission class may fit.
+    /// Rolling-window delay after which the same admission class could next fit.
     pub retry_after: Duration,
+    /// Why the admission attempt was refused.
+    pub reason: RateLimitReason,
 }

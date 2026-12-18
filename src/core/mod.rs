@@ -14,7 +14,8 @@ pub use error::{
     ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure, ValidationError,
 };
 pub use rate::{
-    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimiter,
+    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
+    RateLimitReason, RateLimiter, RatePermit,
 };
 pub use time::{Clock, SystemClock};
 pub use venue_message::VenueMessage;

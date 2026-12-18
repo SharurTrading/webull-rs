@@ -57,9 +57,12 @@ pub use core::{
 };
 /// Shared Webull request rate limits and rolling-window admission.
 pub use core::{
-    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimiter,
+    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
+    RateLimitReason, RateLimiter, RatePermit,
 };
 /// UTC timestamp type used in public clock and token-expiry APIs.
 pub use jiff::Timestamp;
 /// Decimal type used for provider prices, money, volumes, and percentages.
 pub use rust_decimal::Decimal;
+/// Monotonic instant type used for rate-admission deadlines.
+pub use tokio::time::Instant;

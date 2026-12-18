@@ -14,15 +14,31 @@ use crate::{
     auth::{self, AccessToken, ApiConfig, Authentication, Credentials, TokenStatus},
     client::{
         builder::ClientBuilder,
-        transport::{SignedRequest, TransportContext, execute_signed},
+        transport::{
+            AdmissionClass, SignedRequest, TransportContext, execute_signed, rate_limit_error,
+        },
     },
-    core::{Clock, ConfigurationError, Endpoints, Error, RateLimitKind, RateLimiter},
+    core::{
+        Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded, RateLimitKind, RateLimiter,
+        RatePermit,
+    },
 };
 
 const API_VERSION: &str = "v3";
 const OPERATION_CONFIG: &str = "config";
 const OPERATION_CREATE_TOKEN: &str = "create_token";
 const OPERATION_CHECK_TOKEN: &str = "check_token";
+
+async fn acquire_admission(
+    limiter: &RateLimiter,
+    admission: AdmissionClass,
+    deadline: tokio::time::Instant,
+) -> Result<RatePermit, RateLimitExceeded> {
+    match admission {
+        AdmissionClass::Ordinary(kind) => limiter.acquire_until(kind, deadline).await,
+        AdmissionClass::Exit => limiter.acquire_exit_until(deadline).await,
+    }
+}
 
 /// Token lifecycle state guarded by one lock so installing, clearing, and
 /// reading the reuse hint are observed atomically.
@@ -50,23 +66,45 @@ impl TokenState {
 /// money-moving mutations.
 ///
 /// Rate admission is awaited before a request is signed, so the request
-/// timestamp and signature are produced after any queue wait. An installed
-/// token whose expiry has passed is refused with [`Error::TokenExpired`]
-/// after admission rather than sent.
+/// timestamp and signature are produced after any queue wait. Admission is
+/// bounded by the configured admission timeout (by default the request
+/// timeout). A refused admission or queued deadline expiry returns
+/// [`Error::RateLimitExceeded`] with the operation, category, reason, and
+/// advisory retry delay; that request is neither signed nor sent. A permit
+/// refused at commit — because its own deadline elapsed or because its window
+/// entry aged out and could not be re-admitted (`QueueBusy`/`WindowFull`) — may
+/// follow signing and header construction, but it is never sent and consumes
+/// no capacity. A successful commit re-anchors the rolling window at the
+/// commit instant. The admission permit is held through the token expiry
+/// checks, signing, and header construction, is refunded if any local
+/// pre-send step fails, and is committed immediately before the outbound send.
+///
+/// An installed token's expiry is checked after admission and again
+/// immediately before the send. If it has expired, the request returns
+/// [`Error::TokenExpired`] with the uncommitted admission refunded and nothing
+/// is sent.
+///
+/// Config and token requests use ordinary admission. Exit-class admission,
+/// which may use reserve-protected order-mutation capacity, is reserved for
+/// cancel and close order routes when the trading API is added; no such route
+/// is exposed yet.
 ///
 /// # Cancellation
 ///
 /// Dropping a request future cancels only the local attempt. A request that
 /// already reached the provider may still have taken effect; callers resolve
-/// that ambiguity with venue reads. Dropping [`Client::authenticate`] cancels
-/// the local wait and installs no new token; a token already created at the
-/// provider is not returned and can be supplied through
+/// that ambiguity with venue reads. Dropping a request before its admission is
+/// committed refunds the uncommitted permit; dropping it after commit consumes
+/// the admitted slot. Dropping [`Client::authenticate`] cancels the local wait
+/// and installs no new token; a token already created at the provider is not
+/// returned and can be supplied through
 /// [`ClientBuilder::existing_access_token`] on a later attempt.
 #[derive(Clone)]
 pub struct Client {
     pub(super) credentials: Arc<Credentials>,
     pub(super) endpoints: Endpoints,
     pub(super) http: reqwest::Client,
+    pub(super) admission_timeout: Duration,
     pub(super) response_limit: usize,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) nonce_source: Arc<dyn Fn() -> Result<String, Error> + Send + Sync>,
@@ -96,8 +134,9 @@ impl Client {
     ///
     /// `Some(TokenStatus::Normal)` reports the provider status at installation;
     /// it does not by itself prove the token is still unexpired. Signed
-    /// requests recheck expiry with the client clock and return
-    /// [`Error::TokenExpired`] instead of sending an expired token.
+    /// requests recheck expiry with the client clock after admission and again
+    /// immediately before sending, and return [`Error::TokenExpired`] instead
+    /// of sending an expired token.
     #[must_use]
     pub fn token_status(&self) -> Option<TokenStatus> {
         self.token_state
@@ -121,8 +160,10 @@ impl Client {
     /// Replaces the order-mutation exit reserve on this client's shared limiter.
     ///
     /// Ordinary order-mutation requests stop below
-    /// `order_mutation.max_requests() - reserve`; exit requests may use the
-    /// full order-mutation limit. Zero releases the reserve. Every clone
+    /// `order_mutation.max_requests() - reserve`; exit-class requests may use
+    /// the full order-mutation limit. Exit-class admission is reserved for
+    /// cancel and close order routes when the trading API is added; config and
+    /// token requests are ordinary. Zero releases the reserve. Every clone
     /// sharing the limiter observes the latest replacement, and waiting
     /// ordinary requests are rechecked immediately.
     ///
@@ -138,22 +179,32 @@ impl Client {
     /// Reads `GET /openapi/config`.
     ///
     /// The request is signed with a fresh timestamp and nonce after rate
-    /// admission. Dropping the future cancels only the local attempt; the
-    /// client never retries it.
+    /// admission. Admission waits at most the configured admission timeout; a
+    /// refusal or queued deadline expiry returns [`Error::RateLimitExceeded`]
+    /// and sends nothing. A permit refused at commit — because its own deadline
+    /// elapsed or its window entry aged out and could not be re-admitted
+    /// (`QueueBusy`/`WindowFull`) — may follow signing, but the request is never
+    /// sent and the refused commit consumes no capacity. A successful commit
+    /// re-anchors the rolling window at the commit instant. Any local pre-send
+    /// failure refunds the admission.
+    /// Dropping the future cancels only the local attempt; the client never
+    /// retries it.
     ///
     /// # Errors
     ///
-    /// Returns an error for configuration, transport, HTTP, size-bound, or
-    /// decode failures. An installed token whose expiry has passed returns
-    /// [`Error::TokenExpired`] before a request is sent. A response whose body
-    /// cannot be read returns [`Error::HttpBodyUnreadable`], retaining the
-    /// HTTP status, request identifier, and any `Retry-After` timing.
+    /// Returns an error for configuration, rate admission, transport, HTTP,
+    /// size-bound, or decode failures. An installed token is checked after
+    /// admission and again immediately before sending; if it has expired the
+    /// request returns [`Error::TokenExpired`] with the admission refunded and
+    /// nothing is sent. A response whose body cannot be read returns
+    /// [`Error::HttpBodyUnreadable`], retaining the HTTP status, request
+    /// identifier, and any `Retry-After` timing.
     pub async fn config(&self) -> Result<ApiConfig, Error> {
         let query = BTreeMap::new();
         let body = self
             .send_signed(SignedRequest {
                 operation: OPERATION_CONFIG,
-                limit: RateLimitKind::Auth,
+                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                 method: Method::GET,
                 path: "/openapi/config",
                 version: API_VERSION,
@@ -193,20 +244,33 @@ impl Client {
     ///
     /// # Ordering and rate admission
     ///
-    /// Each config, create, and check request awaits admission in the shared
-    /// `Auth` rate budget before it is signed. The wait deadline is measured on
-    /// the Tokio monotonic clock and uses the Tokio timer, which requires the
-    /// caller's Tokio runtime. Concurrent calls are not coalesced: each runs
-    /// its own flow and consumes its own rate budget.
+    /// Each config, create, and check request awaits ordinary admission in the
+    /// shared `Auth` rate budget before it is signed. Each request's admission
+    /// is bounded by the configured admission timeout; a refusal or queued
+    /// deadline expiry returns [`Error::RateLimitExceeded`] and that request is
+    /// neither signed nor sent. A permit refused at commit — because its own
+    /// deadline elapsed or its window entry aged out and could not be
+    /// re-admitted (`QueueBusy`/`WindowFull`) — may follow signing, but the
+    /// request is never sent and the refused commit consumes no capacity. A
+    /// successful commit re-anchors the rolling window at the commit instant.
+    /// Any local pre-send failure refunds the admission, so the shared budget
+    /// is consumed only by requests
+    /// that reached the send point. The installed token's expiry is
+    /// checked after admission and again immediately before each send; an
+    /// expired token returns [`Error::TokenExpired`] with the admission
+    /// refunded and the request is not sent. The token wait deadline is
+    /// measured on the Tokio monotonic clock and uses the Tokio timer, which
+    /// requires the caller's Tokio runtime. Concurrent calls are not coalesced:
+    /// each runs its own flow and consumes its own rate budget.
     ///
     /// # Errors
     ///
-    /// Returns an error for configuration, transport, HTTP, size-bound, or
-    /// decode failures; when a response body cannot be read
+    /// Returns an error for configuration, rate admission, transport, HTTP,
+    /// size-bound, or decode failures; when a response body cannot be read
     /// ([`Error::HttpBodyUnreadable`]); when the token status is invalid or
     /// unrecognized; when a `NORMAL` token is already expired at the client
-    /// clock; or when verification does not complete before the configured wait
-    /// timeout.
+    /// clock; when an installed token expires before a send; or when
+    /// verification does not complete before the configured wait timeout.
     pub async fn authenticate(&self) -> Result<Authentication, Error> {
         self.discard_expired_installed_token();
         let config = self.config().await?;
@@ -265,7 +329,7 @@ impl Client {
         let response = self
             .send_signed(SignedRequest {
                 operation: OPERATION_CREATE_TOKEN,
-                limit: RateLimitKind::Auth,
+                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                 method: Method::POST,
                 path: "/auth/tokens/create",
                 version: API_VERSION,
@@ -285,7 +349,7 @@ impl Client {
         let response = self
             .send_signed(SignedRequest {
                 operation: OPERATION_CHECK_TOKEN,
-                limit: RateLimitKind::Auth,
+                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                 method: Method::POST,
                 path: "/auth/tokens/check",
                 version: API_VERSION,
@@ -324,7 +388,14 @@ impl Client {
     }
 
     async fn send_signed(&self, request: SignedRequest<'_>) -> Result<Zeroizing<Vec<u8>>, Error> {
-        self.rate_limiter.acquire(request.limit).await;
+        let deadline = tokio::time::Instant::now()
+            .checked_add(self.admission_timeout)
+            .ok_or(Error::Configuration(
+                ConfigurationError::InvalidAdmissionTimeout,
+            ))?;
+        let permit = acquire_admission(&self.rate_limiter, request.admission, deadline)
+            .await
+            .map_err(|refused| rate_limit_error(request.operation, refused))?;
         let token = self.active_token()?;
         let context = TransportContext {
             credentials: self.credentials.as_ref(),
@@ -333,9 +404,9 @@ impl Client {
             response_limit: self.response_limit,
             clock: self.clock.as_ref(),
             nonce_source: self.nonce_source.as_ref(),
-            access_token: token.as_ref().map(|token| token.expose_sensitive_token()),
+            access_token: token.as_deref(),
         };
-        execute_signed(&context, request).await
+        execute_signed(&context, request, permit).await
     }
 
     fn active_token(&self) -> Result<Option<Arc<AccessToken>>, Error> {
@@ -352,5 +423,49 @@ impl Client {
             });
         }
         Ok(Some(Arc::clone(token)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::Instant;
+
+    use super::*;
+    use crate::core::{RateLimit, RateLimitConfig};
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_admission_uses_reserved_order_mutation_capacity() {
+        let limit = RateLimit::new(2, Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let config = RateLimitConfig::default()
+            .with_order_mutation(limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
+            .with_exit_reserve(1)
+            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+        let limiter = RateLimiter::new(config);
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        let ordinary = acquire_admission(
+            &limiter,
+            AdmissionClass::Ordinary(RateLimitKind::OrderMutation),
+            deadline,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("ordinary admission must succeed: {error}"));
+        assert_eq!(ordinary.kind(), RateLimitKind::OrderMutation);
+        assert!(!ordinary.is_exit());
+        ordinary
+            .commit()
+            .unwrap_or_else(|error| panic!("ordinary permit must commit: {error}"));
+
+        let exit = acquire_admission(&limiter, AdmissionClass::Exit, deadline)
+            .await
+            .unwrap_or_else(|error| panic!("exit admission must use reserved capacity: {error}"));
+        assert_eq!(exit.kind(), RateLimitKind::OrderMutation);
+        assert!(exit.is_exit());
+        exit.commit()
+            .unwrap_or_else(|error| panic!("exit permit must commit: {error}"));
     }
 }

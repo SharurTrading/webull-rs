@@ -52,13 +52,13 @@ impl TokenStatus {
         }
     }
 
-    /// Returns whether this is the provider's active status.
+    /// Returns whether this is the provider's `NORMAL` (active) status.
     ///
     /// This checks the status alone. A `NORMAL` token is usable only before
     /// its provider expiry; use [`AccessToken::is_usable_at`] when the expiry
     /// matters.
     #[must_use]
-    pub fn is_usable(&self) -> bool {
+    pub fn is_normal(&self) -> bool {
         matches!(self, Self::Normal)
     }
 }
@@ -122,7 +122,7 @@ impl AccessToken {
     /// Returns whether the token is `NORMAL` and not expired at `now`.
     #[must_use]
     pub fn is_usable_at(&self, now: jiff::Timestamp) -> bool {
-        self.status.is_usable() && now < self.expires_at
+        self.status.is_normal() && now < self.expires_at
     }
 
     /// Returns the token secret for explicit caller-managed secure storage.
@@ -191,8 +191,8 @@ mod tests {
             TokenStatus::from_wire("FUTURE_STATE"),
             TokenStatus::Unknown("FUTURE_STATE".to_owned())
         );
-        assert!(TokenStatus::Normal.is_usable());
-        assert!(!TokenStatus::Pending.is_usable());
+        assert!(TokenStatus::Normal.is_normal());
+        assert!(!TokenStatus::Pending.is_normal());
     }
 
     #[test]

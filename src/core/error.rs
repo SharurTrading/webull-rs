@@ -8,6 +8,7 @@ use std::{fmt, time::Duration};
 use thiserror::Error;
 
 use crate::auth::TokenStatus;
+use crate::core::rate::{RateLimitKind, RateLimitReason};
 use crate::core::venue_message::VenueMessage;
 
 /// A credential field whose value was rejected during configuration.
@@ -52,6 +53,10 @@ pub enum ConfigurationError {
     /// The configured request timeout was zero.
     #[error("request timeout must be greater than zero")]
     InvalidRequestTimeout,
+    /// The configured rate-admission timeout was zero or could not be
+    /// represented on the monotonic clock used for admission deadlines.
+    #[error("admission timeout must be greater than zero and representable on the monotonic clock")]
+    InvalidAdmissionTimeout,
     /// The configured response size limit was zero.
     #[error("response size limit must be greater than zero")]
     InvalidResponseLimit,
@@ -130,9 +135,13 @@ pub enum ValidationError {
 /// [`VenueMessage`]. HTTP errors retain the safe status, venue error code,
 /// request identifier, and parsed `Retry-After` timing when the provider
 /// supplied them; a body that could not be read keeps its status and the typed
-/// read failure as [`Self::HttpBodyUnreadable`]. Unknown venue error codes are
-/// reported as received and are never treated as a definitive rejection; the
-/// client performs no automatic retries.
+/// read failure as [`Self::HttpBodyUnreadable`]. Rate-admission failures retain
+/// the operation, category, reason, and advisory retry delay. A refused or
+/// queued-expired admission is neither signed nor sent; a permit refused at
+/// commit may follow local signing but is never sent and consumes no capacity.
+/// A successful commit re-anchors the rolling window at the commit instant.
+/// Unknown venue error codes are reported as received and are never treated as
+/// a definitive rejection; the client performs no automatic retries.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -214,6 +223,52 @@ pub enum Error {
         #[source]
         body_error: Box<Error>,
     },
+    /// Rate admission was not completed for an outbound request.
+    ///
+    /// Three cases produce this error:
+    ///
+    /// - Admission was refused or the queued admission deadline elapsed before
+    ///   a permit was granted: the request is neither signed nor sent, and no
+    ///   capacity is consumed.
+    /// - A permit's own admission deadline elapsed after it was granted
+    ///   (including during local preparation): the stale permit is refused at
+    ///   commit with `RateLimitReason::DeadlineElapsed`, its entry is refunded
+    ///   or is already absent, and the request may already be signed but is
+    ///   never sent.
+    /// - A permit's window entry aged out before commit and could not be
+    ///   re-admitted: commit refuses with `RateLimitReason::QueueBusy` when a
+    ///   same-class waiter is queued, or `RateLimitReason::WindowFull` when the
+    ///   admission class has no spare capacity. The request may already be
+    ///   signed, the stale entry is never consumed, no capacity is consumed,
+    ///   and the request is never sent.
+    ///
+    /// A successful commit revalidates the entry under the window lock and
+    /// always leaves an entry timestamped at commit time: a current entry is
+    /// re-anchored to commit time, and one that aged out is re-admitted at
+    /// commit time when capacity and same-class fairness allow. Every
+    /// successful commit therefore anchors the rolling window at the commit
+    /// instant. `RateLimitReason::DeadlineElapsed` covers queued admission
+    /// expiry and permits refused because their own deadline elapsed; a stale
+    /// window entry that cannot be re-admitted is refused with `QueueBusy` or
+    /// `WindowFull`, not `DeadlineElapsed`.
+    ///
+    /// `retry_after` is the advisory rolling-window delay at refusal and may be
+    /// zero when capacity was available.
+    #[error(
+        "{operation} rate admission was not completed: {reason} ({kind}); retry after {retry_after:?}"
+    )]
+    #[non_exhaustive]
+    RateLimitExceeded {
+        /// Operation identity, never a signed URL.
+        operation: &'static str,
+        /// Admission category whose rolling window or queue applied.
+        kind: RateLimitKind,
+        /// Why admission was not completed.
+        reason: RateLimitReason,
+        /// Advisory rolling-window delay after which the same admission class
+        /// could next fit at the time of refusal.
+        retry_after: Duration,
+    },
     /// The response exceeded the configured streaming size bound.
     ///
     /// Reported as the source of [`Self::HttpBodyUnreadable`] so the HTTP
@@ -259,8 +314,12 @@ pub enum Error {
     ///
     /// The observed provider status is preserved rather than rewritten to
     /// `EXPIRED`, and the provider expiry and the clock value used for the
-    /// check are retained as evidence. The token is neither installed nor
-    /// sent.
+    /// check are retained as evidence. An expired token is never sent:
+    /// `authenticate` does not install one it has just received, and a signed
+    /// request that observes its installed token expire during local
+    /// preparation returns this error with the uncommitted admission refunded.
+    /// An already-installed expired token remains installed until it is
+    /// refreshed or cleared.
     #[error("access token expired at {expires_at} (checked at {now}; provider status: {status})")]
     TokenExpired {
         /// Observed provider token status.

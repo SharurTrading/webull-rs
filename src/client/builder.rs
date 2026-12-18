@@ -30,6 +30,7 @@ pub struct ClientBuilder {
     credentials: Credentials,
     endpoints: Endpoints,
     request_timeout: Duration,
+    admission_timeout: Option<Duration>,
     response_limit: usize,
     clock: Arc<dyn Clock>,
     nonce_source: Arc<dyn Fn() -> Result<String, Error> + Send + Sync>,
@@ -45,6 +46,7 @@ impl ClientBuilder {
             credentials,
             endpoints: Endpoints::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            admission_timeout: None,
             response_limit: DEFAULT_RESPONSE_LIMIT,
             clock: Arc::new(SystemClock),
             nonce_source: Arc::new(generate_nonce),
@@ -63,9 +65,33 @@ impl ClientBuilder {
 
     /// Sets the per-request HTTP timeout. The default is 15 seconds.
     ///
-    /// A zero timeout is rejected by [`ClientBuilder::build`].
+    /// This also sets the default rate-admission timeout unless
+    /// [`ClientBuilder::admission_timeout`] is set explicitly. A zero timeout
+    /// is rejected by [`ClientBuilder::build`].
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
+        self
+    }
+
+    /// Sets how long one signed request may wait for rate admission.
+    ///
+    /// The default is the configured [`ClientBuilder::request_timeout`]. The
+    /// admission deadline bounds both the wait while queued for a rate slot and
+    /// any local preparation after the slot is granted. If a permit's own
+    /// deadline expires before the outbound send, commit refuses the stale
+    /// permit with [`Error::RateLimitExceeded`], refunds its window entry (or
+    /// it is already absent), and does not send; the request may already be
+    /// signed by then. Commit can also refuse a permit whose window entry aged
+    /// out and could not be re-admitted (`QueueBusy`/`WindowFull`), again after
+    /// possible local signing, with no request sent and no capacity consumed. A
+    /// successful commit re-anchors the rolling window at the commit instant.
+    /// The per-request HTTP timeout starts only when the request is sent, so
+    /// admission and HTTP timeouts are separately controllable.
+    ///
+    /// Zero or a duration that cannot be represented on the Tokio monotonic
+    /// clock is rejected by [`ClientBuilder::build`].
+    pub fn admission_timeout(mut self, timeout: Duration) -> Self {
+        self.admission_timeout = Some(timeout);
         self
     }
 
@@ -155,13 +181,25 @@ impl ClientBuilder {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when the request timeout, response
-    /// limit, token polling interval, or token wait timeout is zero, when a
-    /// supplied existing access token is empty or contains characters outside
-    /// visible ASCII, or when TLS/HTTP client setup fails.
+    /// limit, token polling interval, or token wait timeout is zero, when the
+    /// admission timeout (explicit or defaulted from the request timeout) is
+    /// zero or cannot be represented on the monotonic clock, when a supplied
+    /// existing access token is empty or contains characters outside visible
+    /// ASCII, or when TLS/HTTP client setup fails.
     pub fn build(self) -> Result<Client, Error> {
         if self.request_timeout.is_zero() {
             return Err(Error::Configuration(
                 ConfigurationError::InvalidRequestTimeout,
+            ));
+        }
+        let admission_timeout = self.admission_timeout.unwrap_or(self.request_timeout);
+        if admission_timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(admission_timeout)
+                .is_none()
+        {
+            return Err(Error::Configuration(
+                ConfigurationError::InvalidAdmissionTimeout,
             ));
         }
         if self.response_limit == 0 {
@@ -191,6 +229,7 @@ impl ClientBuilder {
             credentials: Arc::new(self.credentials),
             endpoints: self.endpoints,
             http,
+            admission_timeout,
             response_limit: self.response_limit,
             clock: self.clock,
             nonce_source: self.nonce_source,

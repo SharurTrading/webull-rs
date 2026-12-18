@@ -3,25 +3,28 @@
 
 //! Signed request transport and bounded HTTP responses.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use futures_util::StreamExt as _;
 use reqwest::{
     Method,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
-use serde_json::Value;
+use serde::{
+    Deserialize, Deserializer,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use zeroize::Zeroizing;
 
 use crate::{
     auth::{
-        Credentials, HEADER_APP_KEY, HEADER_HOST, HEADER_NONCE, HEADER_SIGNATURE_ALGORITHM,
-        HEADER_SIGNATURE_VERSION, HEADER_TIMESTAMP, SIGNATURE_ALGORITHM, SIGNATURE_VERSION,
-        SigningInputs, canonical_query, sign,
+        AccessToken, Credentials, HEADER_APP_KEY, HEADER_HOST, HEADER_NONCE,
+        HEADER_SIGNATURE_ALGORITHM, HEADER_SIGNATURE_VERSION, HEADER_TIMESTAMP,
+        SIGNATURE_ALGORITHM, SIGNATURE_VERSION, SigningInputs, canonical_query, sign,
     },
     core::{
-        Clock, ConfigurationError, Endpoints, Error, RateLimitKind, TransportFailure,
-        ValidationError, VenueMessage,
+        Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded, RateLimitKind, RatePermit,
+        TransportFailure, ValidationError, VenueMessage,
     },
 };
 
@@ -31,9 +34,31 @@ const HEADER_ACCESS_TOKEN: &str = "x-access-token";
 const HEADER_REQUEST_ID: &str = "x-request-id";
 const USER_AGENT: &str = concat!("webull-client/", env!("CARGO_PKG_VERSION"));
 
+/// Rate-admission class for a signed request.
+///
+/// Config and token requests are ordinary. Exit-class admission is reserved
+/// for order-mutation, cancel, and close routes when the trading API is added;
+/// it uses the full order-mutation limit including the reserve.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum AdmissionClass {
+    /// Ordinary admission for the named category.
+    Ordinary(RateLimitKind),
+    /// Exit-class order-mutation admission using the reserve-protected
+    /// capacity. The category is implied and is always order mutation.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "exit-class order-mutation routes arrive with the trading API; the narrow internal admission test exercises this branch"
+        )
+    )]
+    Exit,
+}
+
 pub(super) struct SignedRequest<'a> {
     pub(super) operation: &'static str,
-    pub(super) limit: RateLimitKind,
+    /// Admission class; config and token requests stay ordinary.
+    pub(super) admission: AdmissionClass,
     pub(super) method: Method,
     pub(super) path: &'static str,
     pub(super) version: &'static str,
@@ -48,15 +73,21 @@ pub(super) struct TransportContext<'a> {
     pub(super) response_limit: usize,
     pub(super) clock: &'a dyn Clock,
     pub(super) nonce_source: &'a (dyn Fn() -> Result<String, Error> + Send + Sync),
-    pub(super) access_token: Option<&'a str>,
+    pub(super) access_token: Option<&'a AccessToken>,
 }
 
-fn append_query_pairs(url: &mut url::Url, query: &BTreeMap<String, Vec<String>>) {
-    if query.is_empty() {
-        return;
+pub(super) fn rate_limit_error(operation: &'static str, refused: RateLimitExceeded) -> Error {
+    Error::RateLimitExceeded {
+        operation,
+        kind: refused.kind,
+        reason: refused.reason,
+        retry_after: refused.retry_after,
     }
+}
+
+fn append_query_pairs(url: &mut url::Url, query: &[(&str, Vec<&str>)]) {
     let mut pairs = url.query_pairs_mut();
-    for (name, values) in canonical_query(query) {
+    for (name, values) in query {
         for value in values {
             pairs.append_pair(name, value);
         }
@@ -66,9 +97,15 @@ fn append_query_pairs(url: &mut url::Url, query: &BTreeMap<String, Vec<String>>)
 pub(super) async fn execute_signed(
     context: &TransportContext<'_>,
     request: SignedRequest<'_>,
+    permit: RatePermit,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut url = context.endpoints.url(request.path)?;
-    append_query_pairs(&mut url, request.query);
+    let canonical = canonical_query(request.query);
+    // Keep the base URL treatment: a non-empty query map marks the query even
+    // when every value vector is empty, while an empty map leaves the URL bare.
+    if !request.query.is_empty() {
+        append_query_pairs(&mut url, &canonical);
+    }
 
     let host = host_header_value(&url)?;
     let timestamp_text = format_timestamp(context.clock.now())?;
@@ -81,7 +118,7 @@ pub(super) async fn execute_signed(
         &SigningInputs {
             host: &host,
             path: url.path(),
-            query: request.query,
+            query: &canonical,
             body: request.body,
             timestamp: &timestamp_text,
             nonce: &nonce,
@@ -102,6 +139,26 @@ pub(super) async fn execute_signed(
     if let Some(body) = request.body {
         builder = builder.body(body.to_vec());
     }
+    // Recheck the observed token after local preparation and immediately
+    // before committing admission or sending. If it expired during signing or
+    // header construction, return the typed expiry error while the permit is
+    // still uncommitted so dropping it refunds the window entry.
+    if let Some(token) = context.access_token {
+        let now = context.clock.now();
+        if !token.is_usable_at(now) {
+            return Err(Error::TokenExpired {
+                status: token.status().clone(),
+                expires_at: token.expires_at(),
+                now,
+            });
+        }
+    }
+    // Commit the rate admission immediately before the outbound attempt. Any
+    // earlier return drops the uncommitted permit and refunds its window entry;
+    // an elapsed admission deadline is refused here and never sent.
+    permit
+        .commit()
+        .map_err(|refused| rate_limit_error(request.operation, refused))?;
     let response = builder.send().await.map_err(|error| Error::Transport {
         operation: request.operation,
         category: if error.is_timeout() {
@@ -240,7 +297,7 @@ fn request_headers(
         insert_header(
             &mut headers,
             HeaderName::from_static(HEADER_ACCESS_TOKEN),
-            token,
+            token.expose_sensitive_token(),
             true,
         )?;
     }
@@ -332,6 +389,188 @@ fn retry_after_header(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Durat
     Duration::try_from(retry_at.duration_since(now)).ok()
 }
 
+/// A known error-envelope field, decoded without retaining unknown shapes.
+///
+/// String values stay in zeroizing storage until moved into the typed error.
+/// Unsupported JSON shapes are consumed without allocating their contents.
+enum EnvelopeField {
+    String(Zeroizing<String>),
+    Number(serde_json::Number),
+    Other,
+}
+
+impl<'de> Deserialize<'de> for EnvelopeField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct FieldVisitor;
+
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = EnvelopeField;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnvelopeField::String(Zeroizing::new(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnvelopeField::String(Zeroizing::new(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnvelopeField::Number(serde_json::Number::from(value)))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnvelopeField::Number(serde_json::Number::from(value)))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(serde_json::Number::from_f64(value)
+                    .map_or(EnvelopeField::Other, EnvelopeField::Number))
+            }
+
+            fn visit_bool<E>(self, _value: bool) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnvelopeField::Other)
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(EnvelopeField::Other)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(EnvelopeField::Other)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(EnvelopeField::Other)
+            }
+        }
+
+        deserializer.deserialize_any(FieldVisitor)
+    }
+}
+
+enum EnvelopeKey {
+    ErrorCode,
+    Code,
+    Message,
+    Msg,
+    Unknown,
+}
+
+impl<'de> Deserialize<'de> for EnvelopeKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeyVisitor;
+
+        impl Visitor<'_> for KeyVisitor {
+            type Value = EnvelopeKey;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object key")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                Ok(match value {
+                    "error_code" => EnvelopeKey::ErrorCode,
+                    "code" => EnvelopeKey::Code,
+                    "message" => EnvelopeKey::Message,
+                    "msg" => EnvelopeKey::Msg,
+                    _ => EnvelopeKey::Unknown,
+                })
+            }
+        }
+
+        deserializer.deserialize_identifier(KeyVisitor)
+    }
+}
+
+/// Known provider error fields; unknown fields are skipped without retention.
+#[derive(Default)]
+struct HttpErrorEnvelope {
+    error_code: Option<EnvelopeField>,
+    code: Option<EnvelopeField>,
+    message: Option<EnvelopeField>,
+    msg: Option<EnvelopeField>,
+}
+
+impl<'de> Deserialize<'de> for HttpErrorEnvelope {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct EnvelopeVisitor;
+
+        impl<'de> Visitor<'de> for EnvelopeVisitor {
+            type Value = HttpErrorEnvelope;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON error envelope object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                let mut envelope = HttpErrorEnvelope::default();
+                while let Some(key) = map.next_key::<EnvelopeKey>()? {
+                    match key {
+                        EnvelopeKey::ErrorCode => envelope.error_code = Some(map.next_value()?),
+                        EnvelopeKey::Code => envelope.code = Some(map.next_value()?),
+                        EnvelopeKey::Message => envelope.message = Some(map.next_value()?),
+                        EnvelopeKey::Msg => envelope.msg = Some(map.next_value()?),
+                        EnvelopeKey::Unknown => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(envelope)
+            }
+        }
+
+        deserializer.deserialize_map(EnvelopeVisitor)
+    }
+}
+
 fn http_error(
     operation: &'static str,
     status: u16,
@@ -339,22 +578,20 @@ fn http_error(
     retry_after: Option<Duration>,
     body: &[u8],
 ) -> Error {
-    let mut value = serde_json::from_slice::<Value>(body).ok();
-    let error_code = value.as_mut().and_then(|value| {
-        let object = value.as_object_mut()?;
-        let code = object
-            .remove("error_code")
-            .or_else(|| object.remove("code"))?;
-        scalar_text(&code)
-    });
-    let message = value.as_mut().and_then(|value| {
-        let object = value.as_object_mut()?;
-        let text = object.remove("message").or_else(|| object.remove("msg"))?;
-        match text {
-            Value::String(text) => Some(VenueMessage::new(text)),
-            _ => None,
-        }
-    });
+    let HttpErrorEnvelope {
+        error_code,
+        code,
+        message,
+        msg,
+    } = serde_json::from_slice::<HttpErrorEnvelope>(body).unwrap_or_default();
+    let error_code = match error_code {
+        Some(field) => scalar_text(field),
+        None => code.and_then(scalar_text),
+    };
+    let message = match message {
+        Some(field) => venue_message(field),
+        None => msg.and_then(venue_message),
+    };
     Error::Http {
         operation,
         status,
@@ -365,17 +602,44 @@ fn http_error(
     }
 }
 
-fn scalar_text(value: &Value) -> Option<String> {
-    match value {
-        Value::String(text) => Some(text.clone()),
-        Value::Number(number) => Some(number.to_string()),
-        _ => None,
+fn take_string(mut text: Zeroizing<String>) -> String {
+    std::mem::take(&mut *text)
+}
+
+fn scalar_text(field: EnvelopeField) -> Option<String> {
+    match field {
+        EnvelopeField::String(text) => Some(take_string(text)),
+        EnvelopeField::Number(number) => Some(number.to_string()),
+        EnvelopeField::Other => None,
+    }
+}
+
+fn venue_message(field: EnvelopeField) -> Option<VenueMessage> {
+    match field {
+        EnvelopeField::String(text) => Some(VenueMessage::new(take_string(text))),
+        EnvelopeField::Number(_) | EnvelopeField::Other => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::RateLimiter;
+
+    fn envelope_parts(body: &[u8]) -> (Option<String>, Option<String>) {
+        let error = http_error("create_token", 417, None, None, body);
+        match error {
+            Error::Http {
+                error_code,
+                message,
+                ..
+            } => (
+                error_code,
+                message.map(|message| message.expose_sensitive_text().to_owned()),
+            ),
+            other => panic!("fixture must produce an HTTP error: {other:?}"),
+        }
+    }
 
     #[test]
     fn timestamp_format_is_utc_seconds_without_fraction() {
@@ -464,6 +728,76 @@ mod tests {
     }
 
     #[test]
+    fn http_error_envelope_prefers_documented_fields_and_tolerates_shapes() {
+        assert_eq!(
+            envelope_parts(br#"{"error_code":"E1","code":"E2","message":"m1","msg":"m2"}"#),
+            (Some("E1".to_owned()), Some("m1".to_owned()))
+        );
+        assert_eq!(
+            envelope_parts(br#"{"code":"E2","msg":"m2"}"#),
+            (Some("E2".to_owned()), Some("m2".to_owned()))
+        );
+        assert_eq!(
+            envelope_parts(br#"{"error_code":42,"code":"E2"}"#),
+            (Some("42".to_owned()), None)
+        );
+        assert_eq!(
+            envelope_parts(br#"{"code":1.5}"#),
+            (Some("1.5".to_owned()), None)
+        );
+        assert_eq!(
+            envelope_parts(
+                br#"{"error_code":"E1","error_code":"E2","message":"m1","message":"m2"}"#
+            ),
+            (Some("E2".to_owned()), Some("m2".to_owned()))
+        );
+        for body in [
+            br#"{"error_code":null,"code":"E2"}"#.as_slice(),
+            br#"{"error_code":true,"code":"E2"}"#.as_slice(),
+            br#"{"error_code":["E1"],"code":"E2"}"#.as_slice(),
+            br#"{"error_code":{"value":"E1"},"code":"E2"}"#.as_slice(),
+            br#"{"message":null,"msg":"m2"}"#.as_slice(),
+            br#"{"message":7,"msg":"m2"}"#.as_slice(),
+            br#"{"message":["m1"],"msg":"m2"}"#.as_slice(),
+            br#"{"message":{"text":"m1"},"msg":"m2"}"#.as_slice(),
+            br#"{"msg":7}"#.as_slice(),
+            br#"{"future":"secret"}"#.as_slice(),
+            b"[]".as_slice(),
+            b"\"text\"".as_slice(),
+            b"not-json".as_slice(),
+        ] {
+            assert_eq!(
+                envelope_parts(body),
+                (None, None),
+                "unsupported envelope shape must not fall back or fail parsing: {}",
+                String::from_utf8_lossy(body)
+            );
+        }
+    }
+
+    #[test]
+    fn http_error_envelope_ignores_unknown_fields_without_exposing_them() {
+        let error = http_error(
+            "create_token",
+            417,
+            None,
+            None,
+            br#"{"message":"sensitive detail","future":{"token":"unknown secret","nested":[1,2]},"future_text":"another secret"}"#,
+        );
+        let rendered = format!("{error} {error:?}");
+        assert!(!rendered.contains("sensitive detail"));
+        assert!(!rendered.contains("unknown secret"));
+        assert!(!rendered.contains("another secret"));
+        assert!(matches!(
+            &error,
+            Error::Http {
+                message: Some(message),
+                ..
+            } if message.expose_sensitive_text() == "sensitive detail"
+        ));
+    }
+
+    #[test]
     fn url_query_pairs_follow_canonical_query_order() {
         let mut query = BTreeMap::new();
         query.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
@@ -471,10 +805,190 @@ mod tests {
         query.insert("unused".to_owned(), Vec::new());
         let mut url = url::Url::parse("https://example.test/openapi/config")
             .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
-        append_query_pairs(&mut url, &query);
+        let canonical = canonical_query(&query);
+        append_query_pairs(&mut url, &canonical);
         assert_eq!(
             url.as_str(),
             "https://example.test/openapi/config?a=x&b=1&b=2"
+        );
+    }
+
+    struct FixedClock(jiff::Timestamp);
+
+    impl Clock for FixedClock {
+        fn now(&self) -> jiff::Timestamp {
+            self.0
+        }
+    }
+
+    struct CapturedRequest {
+        target: String,
+        headers: Vec<(String, String)>,
+    }
+
+    fn spawn_single_request_capture() -> (
+        std::net::SocketAddr,
+        std::thread::JoinHandle<CapturedRequest>,
+    ) {
+        use std::{
+            io::{Read as _, Write as _},
+            net::TcpListener,
+            thread,
+            time::Instant as StdInstant,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
+        listener
+            .set_nonblocking(true)
+            .unwrap_or_else(|error| panic!("fixture listener must be non-blocking: {error}"));
+        let address = listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("fixture listener must have an address: {error}"));
+        let handle = thread::spawn(move || {
+            let accept_deadline = StdInstant::now() + Duration::from_secs(5);
+            let (mut stream, _) = loop {
+                match listener.accept() {
+                    Ok(accepted) => break accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            StdInstant::now() < accept_deadline,
+                            "fixture request was not sent within the test bound"
+                        );
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("fixture listener accept failed: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap_or_else(|error| panic!("fixture stream timeout must be set: {error}"));
+            let mut request = Vec::new();
+            let mut buffer = [0_u8; 1024];
+            loop {
+                let read = stream
+                    .read(&mut buffer)
+                    .unwrap_or_else(|error| panic!("fixture request read failed: {error}"));
+                if read == 0 {
+                    break;
+                }
+                request.extend_from_slice(&buffer[..read]);
+                if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8(request)
+                .unwrap_or_else(|error| panic!("fixture request must be UTF-8: {error}"));
+            let mut lines = text.split("\r\n");
+            let request_line = lines
+                .next()
+                .unwrap_or_else(|| panic!("fixture request must have a request line"));
+            let target = request_line
+                .split_whitespace()
+                .nth(1)
+                .unwrap_or_else(|| panic!("fixture request line must have a target"))
+                .to_owned();
+            let headers = lines
+                .take_while(|line| !line.is_empty())
+                .filter_map(|line| {
+                    line.split_once(':').map(|(name, value)| {
+                        (name.trim().to_ascii_lowercase(), value.trim().to_owned())
+                    })
+                })
+                .collect::<Vec<_>>();
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                )
+                .unwrap_or_else(|error| panic!("fixture response write failed: {error}"));
+            stream
+                .flush()
+                .unwrap_or_else(|error| panic!("fixture response flush failed: {error}"));
+            CapturedRequest { target, headers }
+        });
+        (address, handle)
+    }
+
+    #[tokio::test]
+    async fn query_bearing_signed_request_pins_url_order_to_signing_canonical_order() {
+        let (address, server) = spawn_single_request_capture();
+        let host = address.to_string();
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        let endpoints = Endpoints::custom(&format!("http://{address}/"))
+            .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"));
+        let http = build_http_client(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("fixture HTTP client must build: {error}"));
+        let clock = FixedClock(
+            jiff::Timestamp::from_second(1_700_000_000)
+                .unwrap_or_else(|error| panic!("fixture timestamp must be valid: {error}")),
+        );
+        let nonce_source = || Ok("fixed-nonce-123".to_owned());
+        let context = TransportContext {
+            credentials: &credentials,
+            endpoints: &endpoints,
+            http: &http,
+            response_limit: 1024,
+            clock: &clock,
+            nonce_source: &nonce_source,
+            access_token: None,
+        };
+
+        let mut query = BTreeMap::new();
+        query.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
+        query.insert("a".to_owned(), vec!["x".to_owned()]);
+        query.insert("unused".to_owned(), Vec::new());
+        let limiter = RateLimiter::default();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let permit = limiter
+            .acquire_until(RateLimitKind::Auth, deadline)
+            .await
+            .unwrap_or_else(|error| panic!("fixture admission must succeed: {error}"));
+        let body = execute_signed(
+            &context,
+            SignedRequest {
+                operation: "query_fixture",
+                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
+                method: Method::GET,
+                path: "/openapi/config",
+                version: "v3",
+                query: &query,
+                body: None,
+            },
+            permit,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("fixture signed request must succeed: {error}"));
+        assert_eq!(body.as_slice(), b"{}");
+
+        let captured = server
+            .join()
+            .unwrap_or_else(|_| panic!("fixture capture thread must not panic"));
+        assert_eq!(captured.target, "/openapi/config?a=x&b=1&b=2");
+        let expected_query = vec![("a", vec!["x"]), ("b", vec!["1", "2"])];
+        let expected_signature = sign(
+            &credentials,
+            &SigningInputs {
+                host: &host,
+                path: "/openapi/config",
+                query: &expected_query,
+                body: None,
+                timestamp: "2023-11-14T22:13:20Z",
+                nonce: "fixed-nonce-123",
+            },
+        )
+        .unwrap_or_else(|error| panic!("expected fixture signature must compute: {error}"));
+        let signature = captured
+            .headers
+            .iter()
+            .find(|(name, _)| name == "x-signature")
+            .map_or_else(
+                || panic!("fixture request must carry x-signature"),
+                |(_, value)| value.as_str(),
+            );
+        assert_eq!(
+            signature, expected_signature,
+            "the transmitted URL order and signing canonical order must agree"
         );
     }
 

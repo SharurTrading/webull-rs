@@ -5,8 +5,8 @@
 
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicI64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -14,9 +14,9 @@ use std::{
 use httpmock::prelude::*;
 use serde_json::json;
 use webull_client::{
-    Authentication, Client, Clock, Credentials, Decimal, DecodeFailure, Endpoints, Error,
-    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitKind, RateLimiter, Timestamp,
-    TokenStatus, ValidationError,
+    Authentication, Client, Clock, ConfigurationError, Credentials, Decimal, DecodeFailure,
+    Endpoints, Error, Instant, MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitKind,
+    RateLimitReason, RateLimiter, RatePermit, Timestamp, TokenStatus, ValidationError,
 };
 
 struct FixedClock(Timestamp);
@@ -74,6 +74,12 @@ fn fixture_client_builder(server: &MockServer) -> webull_client::ClientBuilder {
         .nonce_source(|| Ok("fixed-nonce-123".to_owned()))
 }
 
+fn auth_limiter(max_requests: usize, window: Duration) -> RateLimiter {
+    let limit = RateLimit::new(max_requests, window)
+        .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+    RateLimiter::new(RateLimitConfig::default().with_auth(limit))
+}
+
 fn expect_signed_headers(when: httpmock::When, access_token: bool) -> httpmock::When {
     expect_signed_headers_with_token(when, access_token.then_some("synthetic-token"))
 }
@@ -103,6 +109,15 @@ fn expect_signed_headers_at(
     } else {
         when.header_missing("x-access-token")
     }
+}
+
+#[test]
+fn token_status_normal_predicate_checks_the_provider_status_only() {
+    assert!(TokenStatus::Normal.is_normal());
+    assert!(!TokenStatus::Pending.is_normal());
+    assert!(!TokenStatus::Invalid.is_normal());
+    assert!(!TokenStatus::Expired.is_normal());
+    assert!(!TokenStatus::Unknown("FUTURE_STATE".to_owned()).is_normal());
 }
 
 #[tokio::test]
@@ -305,9 +320,17 @@ async fn authenticate_times_out_while_token_remains_pending() {
         })
         .await;
 
+    // Controlled Tokio time is not usable for this flow: pausing the runtime
+    // while reqwest/httpmock perform HTTP I/O lets the runtime auto-advance to
+    // the HTTP request timeout. A generous wait window and a larger Auth
+    // budget keep the pending-token timeout path observable without flaking;
+    // the poll interval is shorter than the wait window so checks occur
+    // before the deadline.
+    let limiter = auth_limiter(100, Duration::from_secs(30));
     let client = fixture_client_builder(&server)
-        .token_poll_interval(Duration::from_millis(1))
-        .token_wait_timeout(Duration::from_millis(5))
+        .rate_limiter(limiter)
+        .token_poll_interval(Duration::from_millis(10))
+        .token_wait_timeout(Duration::from_millis(100))
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
     let error = client
@@ -587,6 +610,101 @@ async fn signed_request_refuses_an_installed_token_after_expiry_without_sending(
 }
 
 #[tokio::test]
+async fn token_expiring_during_local_preparation_is_refused_before_send_and_refunds_admission() {
+    let server = MockServer::start_async().await;
+    let config_unauthenticated = server
+        .mock_async(|when, then| {
+            let _ = expect_signed_headers(when.method(GET).path("/openapi/config"), false);
+            then.status(200)
+                .json_body(json!({"token_check_enabled": true}));
+        })
+        .await;
+    let create = server
+        .mock_async(|when, then| {
+            let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
+            when.header("content-type", "application/json").body("{}");
+            then.status(200).json_body(json!({
+                "token": "synthetic-token",
+                "expires_at": 1_735_689_600_000_u64,
+                "status": "NORMAL"
+            }));
+        })
+        .await;
+    let config_authenticated = server
+        .mock_async(|when, then| {
+            let _ = expect_signed_headers(when.method(GET).path("/openapi/config"), true);
+            then.status(200)
+                .json_body(json!({"token_check_enabled": true}));
+        })
+        .await;
+
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    let endpoints = Endpoints::custom(&server.base_url())
+        .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
+    let clock = MutableClock::new(fixture_clock().now());
+    let advance_clock_on_nonce = Arc::new(AtomicBool::new(false));
+    let advance_flag = Arc::clone(&advance_clock_on_nonce);
+    let clock_for_nonce = clock.clone();
+    let limiter = auth_limiter(3, Duration::from_secs(30));
+    let client = Client::builder(credentials)
+        .endpoints(endpoints)
+        .clock(clock.clone())
+        .nonce_source(move || {
+            if advance_flag.swap(false, Ordering::SeqCst) {
+                clock_for_nonce.set(
+                    Timestamp::from_second(1_735_689_601)
+                        .unwrap_or_else(|error| panic!("advanced clock must be valid: {error}")),
+                );
+            }
+            Ok("fixed-nonce-123".to_owned())
+        })
+        .rate_limiter(limiter.clone())
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+
+    client
+        .authenticate()
+        .await
+        .unwrap_or_else(|error| panic!("fixture authentication must succeed: {error}"));
+    assert_eq!(client.token_status(), Some(TokenStatus::Normal));
+
+    advance_clock_on_nonce.store(true, Ordering::SeqCst);
+    let error = client
+        .config()
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("token expiring during local preparation must be refused"));
+    let expiry = Timestamp::from_millisecond(1_735_689_600_000)
+        .unwrap_or_else(|error| panic!("fixture expiry must be valid: {error}"));
+    let advanced = Timestamp::from_second(1_735_689_601)
+        .unwrap_or_else(|error| panic!("advanced clock must be valid: {error}"));
+    assert!(matches!(
+        error,
+        Error::TokenExpired {
+            status: TokenStatus::Normal,
+            expires_at,
+            now,
+        } if expires_at == expiry && now == advanced
+    ));
+    assert_eq!(config_authenticated.calls_async().await, 0);
+    assert_eq!(config_unauthenticated.calls_async().await, 1);
+    create.assert_async().await;
+    assert_eq!(client.token_status(), Some(TokenStatus::Normal));
+
+    limiter
+        .try_acquire(RateLimitKind::Auth)
+        .unwrap_or_else(|error| {
+            panic!("token expiry during local preparation must refund admission: {error}")
+        });
+    let refused = limiter
+        .try_acquire(RateLimitKind::Auth)
+        .err()
+        .unwrap_or_else(|| panic!("refunded slot must be consumed by the probe admission"));
+    assert_eq!(refused.reason, RateLimitReason::WindowFull);
+}
+
+#[tokio::test]
 async fn clear_access_token_removes_installed_token_and_pending_hint() {
     let server = MockServer::start_async().await;
     let config = server
@@ -842,6 +960,274 @@ async fn config_decode_requires_the_token_check_flag() {
     config.assert_async().await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn admission_deadline_expiry_returns_typed_rate_error_without_sending() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": false}));
+        })
+        .await;
+    // Paused Tokio time is safe here because admission expiry happens before
+    // any HTTP request is sent; the outer timeout only guards the test bound.
+    let limiter = auth_limiter(1, Duration::from_secs(30));
+    limiter
+        .try_acquire(RateLimitKind::Auth)
+        .unwrap_or_else(|error| panic!("fixture admission must consume the only slot: {error}"));
+    let client = fixture_client_builder(&server)
+        .rate_limiter(limiter)
+        .admission_timeout(Duration::from_millis(20))
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+
+    let outcome = tokio::time::timeout(Duration::from_millis(500), client.config())
+        .await
+        .unwrap_or_else(|_| panic!("admission deadline must expire within the test bound"));
+    let error = outcome
+        .err()
+        .unwrap_or_else(|| panic!("admission must be refused"));
+    assert!(matches!(
+        error,
+        Error::RateLimitExceeded {
+            operation: "config",
+            kind: RateLimitKind::Auth,
+            reason: RateLimitReason::DeadlineElapsed,
+            retry_after,
+            ..
+        } if retry_after > Duration::ZERO && retry_after <= Duration::from_secs(30)
+    ));
+    assert_eq!(config.calls_async().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn admission_timeout_defaults_to_request_timeout() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": false}));
+        })
+        .await;
+    // Paused Tokio time is safe: the admission deadline expires before any
+    // HTTP request is sent, and the outer timeout only guards the test bound.
+    let limiter = auth_limiter(1, Duration::from_secs(30));
+    limiter
+        .try_acquire(RateLimitKind::Auth)
+        .unwrap_or_else(|error| panic!("fixture admission must consume the only slot: {error}"));
+    let client = fixture_client_builder(&server)
+        .rate_limiter(limiter)
+        .request_timeout(Duration::from_millis(30))
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+
+    let outcome = tokio::time::timeout(Duration::from_millis(500), client.config())
+        .await
+        .unwrap_or_else(|_| panic!("default admission timeout must follow request timeout"));
+    let error = outcome
+        .err()
+        .unwrap_or_else(|| panic!("admission must be refused"));
+    assert!(matches!(
+        error,
+        Error::RateLimitExceeded {
+            operation: "config",
+            kind: RateLimitKind::Auth,
+            reason: RateLimitReason::DeadlineElapsed,
+            ..
+        }
+    ));
+    assert_eq!(config.calls_async().await, 0);
+}
+
+#[tokio::test]
+async fn local_pre_send_failure_refunds_rate_admission() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": false}));
+        })
+        .await;
+    let limiter = auth_limiter(1, Duration::from_secs(30));
+    let client = fixture_client_builder(&server)
+        .rate_limiter(limiter.clone())
+        .nonce_source(|| Ok(String::new()))
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+
+    let error = client
+        .config()
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("invalid nonce must be refused"));
+    assert!(matches!(error, Error::Validation(ValidationError::Nonce)));
+    assert_eq!(config.calls_async().await, 0);
+
+    limiter
+        .try_acquire(RateLimitKind::Auth)
+        .unwrap_or_else(|error| {
+            panic!("a local pre-send failure must refund the rate admission: {error}")
+        });
+    let refused = limiter
+        .try_acquire(RateLimitKind::Auth)
+        .err()
+        .unwrap_or_else(|| panic!("refunded slot must be consumed by the probe admission"));
+    assert_eq!(refused.reason, RateLimitReason::WindowFull);
+}
+
+// Real time is intentional here: the test-only blocking nonce delay cannot
+// advance paused Tokio time, and no request reaches the server. The 200 ms
+// admission deadline and 400 ms delay bound the test.
+#[tokio::test]
+async fn permit_that_expires_during_local_preparation_is_refused_without_sending() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": false}));
+        })
+        .await;
+    let limiter = auth_limiter(1, Duration::from_secs(30));
+    let nonce_calls = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&nonce_calls);
+    let client = fixture_client_builder(&server)
+        .rate_limiter(limiter.clone())
+        .admission_timeout(Duration::from_millis(200))
+        .nonce_source(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // Test-only delay: the permit is granted before the deadline, and
+            // this local preparation crosses the deadline before commit.
+            std::thread::sleep(Duration::from_millis(400));
+            Ok("fixed-nonce-123".to_owned())
+        })
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+
+    let outcome = tokio::time::timeout(Duration::from_secs(2), client.config())
+        .await
+        .unwrap_or_else(|_| panic!("expired permit must be refused within the test bound"));
+    let error = outcome
+        .err()
+        .unwrap_or_else(|| panic!("expired permit must be refused"));
+    assert!(matches!(
+        error,
+        Error::RateLimitExceeded {
+            operation: "config",
+            kind: RateLimitKind::Auth,
+            reason: RateLimitReason::DeadlineElapsed,
+            ..
+        }
+    ));
+    assert_eq!(
+        nonce_calls.load(Ordering::SeqCst),
+        1,
+        "local preparation must start before the commit deadline is checked"
+    );
+    assert_eq!(config.calls_async().await, 0);
+    limiter
+        .try_acquire(RateLimitKind::Auth)
+        .unwrap_or_else(|error| {
+            panic!("an expired permit must refund the rate admission: {error}")
+        });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_window_permit_is_refused_at_commit_without_sending() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": false}));
+        })
+        .await;
+    let limiter = auth_limiter(1, Duration::from_millis(500));
+    let block_next_nonce = Arc::new(AtomicBool::new(false));
+    let block_flag = Arc::clone(&block_next_nonce);
+    let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let client = fixture_client_builder(&server)
+        .rate_limiter(limiter.clone())
+        .nonce_source(move || {
+            if block_flag.swap(false, Ordering::SeqCst) {
+                started_tx
+                    .send(())
+                    .unwrap_or_else(|error| panic!("fixture start signal must send: {error}"));
+                release_rx
+                    .lock()
+                    .unwrap_or_else(|error| {
+                        panic!("fixture release lock must be available: {error}")
+                    })
+                    .recv()
+                    .unwrap_or_else(|error| panic!("fixture release signal must arrive: {error}"));
+            }
+            Ok("fixed-nonce-123".to_owned())
+        })
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    let task_client = client.clone();
+    block_next_nonce.store(true, Ordering::SeqCst);
+    let request = tokio::spawn(async move { task_client.config().await });
+    tokio::task::spawn_blocking(move || started_rx.recv())
+        .await
+        .unwrap_or_else(|error| panic!("fixture start waiter must join: {error}"))
+        .unwrap_or_else(|error| panic!("fixture nonce preparation must start: {error}"));
+
+    // Real time is intentional: the window entry must age out while the
+    // blocking nonce preparation holds the permit. A 500 ms window, a 550 ms
+    // hold, and a fresh 500 ms slot bound the commit-refusal window.
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    limiter
+        .try_acquire(RateLimitKind::Auth)
+        .unwrap_or_else(|error| panic!("fixture must refill the expired slot: {error}"));
+    release_tx
+        .send(())
+        .unwrap_or_else(|error| panic!("fixture release signal must send: {error}"));
+    let error = request
+        .await
+        .unwrap_or_else(|error| panic!("fixture request task must join: {error}"))
+        .err()
+        .unwrap_or_else(|| panic!("stale window permit must be refused at commit"));
+    assert!(matches!(
+        error,
+        Error::RateLimitExceeded {
+            operation: "config",
+            kind: RateLimitKind::Auth,
+            reason: RateLimitReason::WindowFull,
+            retry_after,
+            ..
+        } if retry_after > Duration::ZERO && retry_after <= Duration::from_millis(500)
+    ));
+    assert_eq!(config.calls_async().await, 0);
+}
+
+#[tokio::test]
+async fn public_rate_permit_and_deadline_types_are_exported() {
+    let limiter = auth_limiter(1, Duration::from_secs(30));
+    let deadline: Instant = Instant::now() + Duration::from_secs(1);
+    let permit: RatePermit = limiter
+        .acquire_until(RateLimitKind::Auth, deadline)
+        .await
+        .unwrap_or_else(|error| panic!("fixture admission must succeed: {error}"));
+    assert_eq!(permit.kind(), RateLimitKind::Auth);
+    assert!(!permit.is_exit());
+    assert_eq!(permit.deadline(), Some(deadline));
+    permit
+        .commit()
+        .unwrap_or_else(|error| panic!("fixture permit must commit: {error}"));
+
+    let refused = limiter
+        .try_acquire(RateLimitKind::Auth)
+        .err()
+        .unwrap_or_else(|| panic!("committed permit must consume the only slot"));
+    assert_eq!(refused.reason, RateLimitReason::WindowFull);
+}
+
 #[tokio::test]
 async fn signed_request_consumes_auth_rate_limit_budget() {
     let server = MockServer::start_async().await;
@@ -870,6 +1256,7 @@ async fn signed_request_consumes_auth_rate_limit_budget() {
         .err()
         .unwrap_or_else(|| panic!("signed request must have consumed the auth budget"));
     assert_eq!(refused.kind, RateLimitKind::Auth);
+    assert_eq!(refused.reason, RateLimitReason::WindowFull);
     assert!(refused.retry_after > Duration::ZERO);
     assert!(refused.retry_after <= Duration::from_secs(30));
     config.assert_async().await;
@@ -955,6 +1342,39 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
             "token {token:?} must be rejected"
         );
     }
+
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    assert!(matches!(
+        Client::builder(credentials)
+            .admission_timeout(Duration::ZERO)
+            .build(),
+        Err(Error::Configuration(
+            ConfigurationError::InvalidAdmissionTimeout
+        ))
+    ));
+
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    assert!(matches!(
+        Client::builder(credentials)
+            .admission_timeout(Duration::MAX)
+            .build(),
+        Err(Error::Configuration(
+            ConfigurationError::InvalidAdmissionTimeout
+        ))
+    ));
+
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    assert!(matches!(
+        Client::builder(credentials)
+            .request_timeout(Duration::MAX)
+            .build(),
+        Err(Error::Configuration(
+            ConfigurationError::InvalidAdmissionTimeout
+        ))
+    ));
 }
 
 #[test]
