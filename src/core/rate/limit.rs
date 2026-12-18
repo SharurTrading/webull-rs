@@ -45,7 +45,11 @@ impl RateLimit {
         })
     }
 
-    const fn trusted(max_requests: usize, window: Duration) -> Self {
+    /// Builds a limit from the repository's checked-in constant tables.
+    ///
+    /// Callers must pass non-zero requests and a representable non-zero window;
+    /// the default/regional tables are covered by tests.
+    pub(super) const fn trusted(max_requests: usize, window: Duration) -> Self {
         Self {
             max_requests,
             window,
@@ -67,20 +71,22 @@ impl RateLimit {
 
 /// Identifies one Webull request category with its own rate budget.
 ///
-/// The per-variant figures are the Webull Agent Skills baseline used by
-/// [`RateLimitConfig::default`]. Provider per-endpoint, region, and environment
-/// limits differ; configure rate limits for the deployment rather than assuming
-/// the defaults apply everywhere.
+/// The limits for each category are selected by the [`RateLimitConfig`] used by
+/// the limiter: built-in deployments use [`RateLimitConfig::for_region`], while
+/// [`RateLimitConfig::default`] is the US production default for custom or
+/// unknown endpoints and the policy fallback for unpublished regional values.
+/// Provider per-endpoint, region, and environment limits differ; see
+/// `docs/rate-limits.md` and the provider references.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum RateLimitKind {
-    /// Market-data requests. Default baseline: 300 requests per 60 seconds.
+    /// Market-data requests.
     MarketData,
-    /// Order place, replace, and cancel requests. Default baseline: 600 requests per 60 seconds.
+    /// Order place, replace, and cancel requests.
     OrderMutation,
-    /// Order-query requests. Default baseline: 2 requests per 2 seconds.
+    /// Order-query requests.
     OrderQuery,
-    /// Authentication and token requests. Default baseline: 10 requests per 30 seconds.
+    /// Authentication and token requests.
     Auth,
 }
 
@@ -97,19 +103,28 @@ impl fmt::Display for RateLimitKind {
 
 /// Rolling-window limits for each Webull request category.
 ///
-/// [`Default`] uses the category budgets from the
-/// [Webull AU Agent Skills rate limits](https://developer.webull.com.au/apis/docs/ai-friendly-resources/skills/)
-/// as a baseline: 300 market-data requests per 60 seconds, 600 order
-/// place/replace/cancel requests per 60 seconds, 2 order-query requests per 2
-/// seconds, and 10 authentication requests per 30 seconds.
+/// Budgets are selected by region and deployment environment. Built-in
+/// deployments use [`Self::for_region`], which implements the documented
+/// regional/environment table from `docs/rate-limits.md` (sources include the
+/// [US rate-limit reference](https://developer.webull.com/apis/docs/rate-limits/),
+/// the [EU rate-limit reference](https://developer.webull.eu/apis/docs/rate-limits/),
+/// the regional trade API overviews, and the Webull Agent Skills pages for
+/// authentication where published). `ClientBuilder` selects these defaults for
+/// the endpoint it is given; custom or unknown endpoints use [`Default`].
 ///
-/// These defaults are a baseline, not the provider's only limits. The
-/// [US rate-limit reference](https://developer.webull.com/apis/docs/rate-limits/)
-/// lists per-endpoint limits that differ by region and environment; for
-/// example, its sandbox market-data budgets are 30 requests per 60 seconds
-/// rather than the 300-per-60-seconds production baseline. Callers must
-/// configure `rate_limits` for their venue, region, and environment rather
-/// than assuming the defaults apply everywhere.
+/// [`Default`] is the US production configuration: 60 market-data requests per
+/// 60 seconds, 600 order-mutation requests per 60 seconds, 2 order-query
+/// requests per 2 seconds, and 10 authentication requests per 10 seconds. It is
+/// used for custom or unknown endpoints and as the policy fallback wherever a
+/// region or value is unpublished. Unpublished values use the US default for
+/// the environment: HK, JP, and ZA authentication use the US `10/10s` auth
+/// limit in production and test, and test environments other than US and EU
+/// use the US test defaults (30/60s market, order mutation, and order query;
+/// 10/10s auth). Test/sandbox budgets are generally lower than production; the
+/// US and EU test tables are documented explicitly by [`Self::for_region`].
+/// Provider limits differ by endpoint, region, and environment; callers
+/// targeting a venue whose published limits differ from the table must
+/// configure explicit limits for that deployment.
 ///
 /// The exit reserve defaults to zero and applies to the order-mutation budget.
 /// The maximum exit reserve defaults to `DEFAULT_MAX_EXIT_RESERVE` (50) and is
@@ -317,19 +332,6 @@ const fn validate_exit_reserve(
         Err(ExitReserveViolation::ExhaustsCapacity)
     } else {
         Ok(())
-    }
-}
-
-impl Default for RateLimitConfig {
-    fn default() -> Self {
-        Self {
-            market_data: RateLimit::trusted(300, Duration::from_mins(1)),
-            order_mutation: RateLimit::trusted(600, Duration::from_mins(1)),
-            order_query: RateLimit::trusted(2, Duration::from_secs(2)),
-            auth: RateLimit::trusted(10, Duration::from_secs(30)),
-            exit_reserve: 0,
-            max_exit_reserve: DEFAULT_MAX_EXIT_RESERVE,
-        }
     }
 }
 

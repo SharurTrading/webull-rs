@@ -15,6 +15,11 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 
 /// Shared rolling-window rate limiter for all Webull request categories.
 ///
+/// Budgets come from the [`RateLimitConfig`] passed to [`RateLimiter::new`];
+/// use [`RateLimitConfig::for_region`] for a built-in region/environment
+/// deployment, or [`RateLimitConfig::default`] (the US production defaults) for
+/// a custom or unknown endpoint. [`RateLimiter::default`] uses those defaults.
+///
 /// Clones share the same counters, so requests across client clones and
 /// threads count against one set of provider budgets. Admission is atomic:
 /// up to `max_requests` aggregate attempts fit within each rolling window, and
@@ -990,6 +995,10 @@ impl RateLimiter {
     }
 }
 
+/// Builds a limiter with the US production defaults from
+/// [`RateLimitConfig::default`]. Built-in region/environment budgets come from
+/// [`RateLimitConfig::for_region`]; unpublished regional values use the US
+/// default for that environment. Use [`RateLimiter::new`] for either.
 impl Default for RateLimiter {
     fn default() -> Self {
         Self::new(RateLimitConfig::default())
@@ -1022,6 +1031,15 @@ mod tests {
         RateLimitConfig::new(limit, limit, limit, limit)
     }
 
+    fn config_with_order_limit(order_requests: usize) -> RateLimitConfig {
+        RateLimitConfig::default()
+            .with_order_mutation(
+                RateLimit::new(order_requests, Duration::from_secs(60))
+                    .unwrap_or_else(|error| panic!("fixture order limit must be valid: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("fixture order limit must be valid: {error}"))
+    }
+
     fn reserved_limiter(limit_requests: usize, reserve: usize) -> RateLimiter {
         let limit = RateLimit::new(limit_requests, Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
@@ -1034,11 +1052,11 @@ mod tests {
     }
 
     #[test]
-    fn documented_default_limits_match_the_webull_skill_table() {
+    fn default_limits_are_the_us_production_defaults() {
         let config = RateLimitConfig::default();
         assert_eq!(
             config.market_data(),
-            RateLimit::new(300, Duration::from_secs(60))
+            RateLimit::new(60, Duration::from_secs(60))
                 .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
         );
         assert_eq!(
@@ -1053,9 +1071,11 @@ mod tests {
         );
         assert_eq!(
             config.auth(),
-            RateLimit::new(10, Duration::from_secs(30))
+            RateLimit::new(10, Duration::from_secs(10))
                 .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
         );
+        assert_eq!(config.exit_reserve(), 0);
+        assert_eq!(config.max_exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
     }
 
     #[test]
@@ -1262,7 +1282,7 @@ mod tests {
 
     #[test]
     fn exit_reserve_defaults_to_zero_and_default_max_is_fifty() {
-        let config = RateLimitConfig::default();
+        let config = config_with_order_limit(600);
         assert_eq!(config.exit_reserve(), 0);
         assert_eq!(config.max_exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
         assert_eq!(
@@ -1301,7 +1321,7 @@ mod tests {
 
     #[test]
     fn configured_max_exit_reserve_controls_reserve_validation() {
-        let config = RateLimitConfig::default();
+        let config = config_with_order_limit(600);
         let raised = config
             .with_max_exit_reserve(75)
             .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"));
@@ -1415,7 +1435,7 @@ mod tests {
 
     #[test]
     fn reducing_the_order_mutation_limit_below_the_reserve_is_rejected() {
-        let reserved = RateLimitConfig::default()
+        let reserved = config_with_order_limit(600)
             .with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
             .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
         let too_small = RateLimit::new(DEFAULT_MAX_EXIT_RESERVE, Duration::from_secs(60))
@@ -1441,7 +1461,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn builder_sequence_cannot_drop_ordinary_capacity_to_zero() {
-        let reserved = RateLimitConfig::default()
+        let reserved = config_with_order_limit(600)
             .with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
             .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
         let tiny = RateLimit::new(5, Duration::from_secs(10))
@@ -1456,10 +1476,10 @@ mod tests {
         let limit = RateLimit::new(5, Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
         let config = RateLimitConfig::default()
-            .with_exit_reserve(2)
-            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"))
             .with_order_mutation(limit)
-            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
+            .with_exit_reserve(2)
+            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
         assert_eq!(config.ordinary_order_mutation_capacity(), 3);
         let limiter = RateLimiter::new(config);
         for _ in 0..3 {

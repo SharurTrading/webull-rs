@@ -18,6 +18,7 @@ include = [
     "/src/**",
     "/tests/**",
     "/examples/**",
+    "/docs/**",
     "/Cargo.toml",
     "/Cargo.lock",
     "/LICENSE",

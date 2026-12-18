@@ -9,6 +9,19 @@
 //! Callers acquire credentials and choose whether to persist a verified token;
 //! this crate never reads environment files or writes secrets to disk.
 //!
+//! Rate budgets for a builder-created limiter are selected from
+//! [`RateLimitConfig::for_region`] for a built-in region/environment. Where the
+//! provider does not publish a value, the US default for that environment is
+//! used: HK, JP, and ZA production authentication uses the US production
+//! authentication limit, and every test environment other than US and EU uses
+//! the US test defaults. Custom or unknown endpoints use
+//! [`RateLimitConfig::default`], the US production default.
+//! [`ClientBuilder::rate_limits`] fully overrides that selection, and a shared
+//! [`RateLimiter`] owns its own configuration. The effective maximum
+//! exit reserve is bounded by both the configured maximum and the order-mutation
+//! request limit (at most one less than that limit). See `docs/rate-limits.md`
+//! for the regional tables and fallback policy.
+//!
 //! The crate is asynchronous and targets a caller-owned Tokio runtime. It
 //! spawns no background tasks, starts no runtime, and performs no automatic
 //! retries.

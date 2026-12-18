@@ -79,12 +79,27 @@ impl TokenState {
 /// checks, signing, and header construction, is refunded if any local
 /// pre-send step fails, and is committed immediately before the outbound send.
 ///
+/// A builder-created limiter uses the documented regional/environment budgets
+/// from `docs/rate-limits.md` selected by
+/// [`crate::RateLimitConfig::for_region`] when the client's endpoints are
+/// built-in. Where the provider does not publish a value, the US default for
+/// that environment is used: HK, JP, and ZA production authentication uses the
+/// US production authentication limit, and every test environment other than US
+/// and EU uses the US test defaults. Custom or unknown endpoints use
+/// [`crate::RateLimitConfig::default`], the US production default.
+/// [`ClientBuilder::rate_limits`] fully overrides that selection, and a shared
+/// limiter installed with
+/// [`ClientBuilder::rate_limiter`] owns its own configuration.
+///
 /// The maximum exit reserve is configured when the client is built. A
 /// builder-created limiter defaults to 50 and can be changed with
 /// [`ClientBuilder::max_exit_reserve`] or a `RateLimitConfig` supplied to
 /// [`ClientBuilder::rate_limits`]; a shared limiter installed with
-/// [`ClientBuilder::rate_limiter`] keeps its own configured maximum.
-/// [`Client::set_exit_reserve`] enforces that maximum at runtime.
+/// [`ClientBuilder::rate_limiter`] keeps its own configured maximum. The
+/// effective maximum is also bounded by the order-mutation request limit: a
+/// reserve must be strictly smaller than that limit, so a limit of `N` permits
+/// at most `N - 1` reserved requests. [`Client::set_exit_reserve`] enforces
+/// those bounds at runtime.
 ///
 /// An installed token's expiry is checked after admission and again
 /// immediately before the send. If it has expired, the request returns
@@ -183,8 +198,9 @@ impl Client {
     /// `RateLimitConfig` supplied to [`ClientBuilder::rate_limits`]. A shared
     /// limiter installed with [`ClientBuilder::rate_limiter`] keeps its own
     /// configured maximum. Runtime changes are validated against that maximum
-    /// and the order-mutation request limit; they never change the maximum or
-    /// clamp the reserve.
+    /// and the order-mutation request limit; the effective maximum is the
+    /// smaller of the configured maximum and one less than the order-mutation
+    /// request limit. They never change the maximum or clamp the reserve.
     ///
     /// # Errors
     ///
@@ -453,7 +469,72 @@ mod tests {
     use tokio::time::Instant;
 
     use super::*;
-    use crate::core::{RateLimit, RateLimitConfig};
+    use crate::core::{Environment, RateLimit, RateLimitConfig, Region};
+
+    fn client_with_endpoints(endpoints: Endpoints) -> Client {
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        Client::builder(credentials, endpoints)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"))
+    }
+
+    #[test]
+    fn builder_selects_regional_rate_defaults_for_built_in_endpoints() {
+        for (region, environment) in [
+            (Region::Hk, Environment::Production),
+            (Region::Au, Environment::Production),
+            (Region::Us, Environment::Production),
+            (Region::Eu, Environment::Production),
+            (Region::Us, Environment::Test),
+            (Region::Eu, Environment::Test),
+        ] {
+            let endpoints = Endpoints::new(region, environment)
+                .unwrap_or_else(|error| panic!("built-in endpoint must build: {error}"));
+            let client = client_with_endpoints(endpoints);
+            let expected = RateLimitConfig::for_region(region, environment);
+            assert_eq!(
+                client.rate_limiter.config(),
+                expected,
+                "builder must select {region}/{environment} defaults"
+            );
+        }
+        assert_eq!(
+            RateLimitConfig::default(),
+            RateLimitConfig::for_region(Region::Us, Environment::Production),
+            "the default config must be the US production defaults"
+        );
+    }
+
+    #[test]
+    fn builder_uses_us_production_rate_fallback_for_custom_endpoints() {
+        let endpoints = Endpoints::custom("https://example.test/")
+            .unwrap_or_else(|error| panic!("custom endpoint must build: {error}"));
+        let client = client_with_endpoints(endpoints);
+        assert_eq!(client.rate_limiter.config(), RateLimitConfig::default());
+        assert_eq!(
+            client.rate_limiter.config(),
+            RateLimitConfig::for_region(Region::Us, Environment::Production)
+        );
+    }
+
+    #[test]
+    fn builder_rate_limits_override_regional_defaults() {
+        let endpoints = Endpoints::new(Region::Us, Environment::Production)
+            .unwrap_or_else(|error| panic!("built-in endpoint must build: {error}"));
+        let override_config = RateLimitConfig::for_region(Region::Eu, Environment::Test);
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        let client = Client::builder(credentials, endpoints)
+            .rate_limits(override_config)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert_eq!(client.rate_limiter.config(), override_config);
+        assert_ne!(
+            client.rate_limiter.config(),
+            RateLimitConfig::for_region(Region::Us, Environment::Production)
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn exit_admission_uses_reserved_order_mutation_capacity() {

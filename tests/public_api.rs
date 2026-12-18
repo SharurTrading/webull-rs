@@ -79,6 +79,15 @@ fn remote_endpoints() -> Endpoints {
         .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"))
 }
 
+fn built_in_endpoints(region: Region, environment: Environment) -> Endpoints {
+    Endpoints::new(region, environment)
+        .unwrap_or_else(|error| panic!("built-in endpoint must be valid: {error}"))
+}
+
+fn us_production_rate_config() -> RateLimitConfig {
+    RateLimitConfig::for_region(Region::Us, Environment::Production)
+}
+
 fn synthetic_credentials() -> Credentials {
     Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"))
@@ -1304,7 +1313,7 @@ async fn signed_request_consumes_auth_rate_limit_budget() {
 fn client_updates_and_validates_shared_exit_reserve() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    let limiter = RateLimiter::default();
+    let limiter = RateLimiter::new(us_production_rate_config());
     let client = Client::builder(credentials, remote_endpoints())
         .rate_limiter(limiter.clone())
         .build()
@@ -1329,9 +1338,12 @@ fn client_updates_and_validates_shared_exit_reserve() {
 #[test]
 fn builder_default_exit_reserve_max_is_fifty() {
     assert_eq!(DEFAULT_MAX_EXIT_RESERVE, 50);
-    let client = Client::builder(synthetic_credentials(), remote_endpoints())
-        .build()
-        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    let client = Client::builder(
+        synthetic_credentials(),
+        built_in_endpoints(Region::Us, Environment::Production),
+    )
+    .build()
+    .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
     client
         .set_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
         .unwrap_or_else(|error| panic!("default maximum reserve must be accepted: {error}"));
@@ -1345,10 +1357,13 @@ fn builder_default_exit_reserve_max_is_fifty() {
 
 #[test]
 fn builder_max_exit_reserve_limits_the_limiter_it_creates() {
-    let client = Client::builder(synthetic_credentials(), remote_endpoints())
-        .max_exit_reserve(10)
-        .build()
-        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    let client = Client::builder(
+        synthetic_credentials(),
+        built_in_endpoints(Region::Us, Environment::Production),
+    )
+    .max_exit_reserve(10)
+    .build()
+    .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
     client
         .set_exit_reserve(10)
         .unwrap_or_else(|error| panic!("builder maximum reserve must be accepted: {error}"));
@@ -1359,7 +1374,7 @@ fn builder_max_exit_reserve_limits_the_limiter_it_creates() {
         ))
     ));
 
-    let over_max = RateLimitConfig::default()
+    let over_max = us_production_rate_config()
         .with_exit_reserve(11)
         .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
     let error = Client::builder(synthetic_credentials(), remote_endpoints())
@@ -1373,7 +1388,7 @@ fn builder_max_exit_reserve_limits_the_limiter_it_creates() {
         Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
     ));
 
-    let at_max = RateLimitConfig::default()
+    let at_max = us_production_rate_config()
         .with_exit_reserve(10)
         .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
     let client = Client::builder(synthetic_credentials(), remote_endpoints())
@@ -1389,7 +1404,7 @@ fn builder_max_exit_reserve_limits_the_limiter_it_creates() {
 
 #[test]
 fn builder_max_exit_reserve_applies_after_rate_limits_config() {
-    let custom = RateLimitConfig::default()
+    let custom = us_production_rate_config()
         .with_max_exit_reserve(75)
         .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"))
         .with_exit_reserve(10)
@@ -1415,7 +1430,7 @@ fn builder_max_exit_reserve_applies_after_rate_limits_config() {
         .unwrap_or_else(|error| panic!("builder maximum must be accepted: {error}"));
     assert!(max_then_config.set_exit_reserve(11).is_err());
 
-    let high = RateLimitConfig::default()
+    let high = us_production_rate_config()
         .with_max_exit_reserve(75)
         .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"))
         .with_exit_reserve(75)
@@ -1457,7 +1472,7 @@ fn builder_max_exit_reserve_applies_after_rate_limits_config() {
 
 #[test]
 fn shared_limiter_keeps_its_own_exit_reserve_maximum() {
-    let shared_config = RateLimitConfig::default()
+    let shared_config = us_production_rate_config()
         .with_max_exit_reserve(75)
         .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"));
     let shared = RateLimiter::new(shared_config);
@@ -1474,7 +1489,7 @@ fn shared_limiter_keeps_its_own_exit_reserve_maximum() {
     assert!(client.set_exit_reserve(76).is_err());
     assert_eq!(shared.config().exit_reserve(), 75);
 
-    let default_shared = RateLimiter::default();
+    let default_shared = RateLimiter::new(us_production_rate_config());
     let client = Client::builder(synthetic_credentials(), remote_endpoints())
         .rate_limiter(default_shared.clone())
         .max_exit_reserve(75)
@@ -1487,8 +1502,8 @@ fn shared_limiter_keeps_its_own_exit_reserve_maximum() {
     assert_eq!(default_shared.config().exit_reserve(), 0);
     assert_eq!(default_shared.config().max_exit_reserve(), 50);
 
-    let override_shared = RateLimiter::default();
-    let config = RateLimitConfig::default()
+    let override_shared = RateLimiter::new(us_production_rate_config());
+    let config = us_production_rate_config()
         .with_exit_reserve(10)
         .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
     let client = Client::builder(synthetic_credentials(), remote_endpoints())
@@ -1509,7 +1524,7 @@ fn shared_limiter_keeps_its_own_exit_reserve_maximum() {
 #[test]
 fn rate_limits_replaces_a_shared_limiter() {
     let shared = RateLimiter::default();
-    let config = RateLimitConfig::default()
+    let config = us_production_rate_config()
         .with_exit_reserve(10)
         .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
     let client = Client::builder(synthetic_credentials(), remote_endpoints())
@@ -1546,7 +1561,7 @@ fn zero_and_low_builder_max_exit_reserve_are_validated() {
         ))
     ));
 
-    let reserved = RateLimitConfig::default()
+    let reserved = us_production_rate_config()
         .with_exit_reserve(1)
         .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
     let error = Client::builder(synthetic_credentials(), remote_endpoints())
@@ -1560,14 +1575,56 @@ fn zero_and_low_builder_max_exit_reserve_are_validated() {
         Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
     ));
 
-    let one = Client::builder(synthetic_credentials(), remote_endpoints())
-        .max_exit_reserve(1)
-        .build()
-        .unwrap_or_else(|error| panic!("low maximum with zero reserve must build: {error}"));
+    let one = Client::builder(
+        synthetic_credentials(),
+        built_in_endpoints(Region::Us, Environment::Production),
+    )
+    .max_exit_reserve(1)
+    .build()
+    .unwrap_or_else(|error| panic!("low maximum with zero reserve must build: {error}"));
     one.set_exit_reserve(1).unwrap_or_else(|error| {
         panic!("reserve at a one-request maximum must be accepted: {error}")
     });
     assert!(one.set_exit_reserve(2).is_err());
+}
+
+#[test]
+fn effective_exit_reserve_is_bounded_by_order_mutation_limit() {
+    let custom = Client::builder(synthetic_credentials(), remote_endpoints())
+        .max_exit_reserve(10)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    custom.set_exit_reserve(1).unwrap_or_else(|error| {
+        panic!("custom endpoints use the US production order limit 600; reserve 1 must be accepted: {error}")
+    });
+    custom.set_exit_reserve(10).unwrap_or_else(|error| {
+        panic!("custom endpoints allow reserves below the builder maximum: {error}")
+    });
+    assert!(
+        matches!(
+            custom.set_exit_reserve(11),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum
+            ))
+        ),
+        "the builder maximum of 10 must still bound the custom endpoint reserve"
+    );
+
+    let au = Client::builder(
+        synthetic_credentials(),
+        built_in_endpoints(Region::Au, Environment::Production),
+    )
+    .build()
+    .unwrap_or_else(|error| panic!("AU production client must build: {error}"));
+    au.set_exit_reserve(14).unwrap_or_else(|error| {
+        panic!("reserve below the AU order limit must be accepted: {error}")
+    });
+    assert!(matches!(
+        au.set_exit_reserve(15),
+        Err(Error::Configuration(
+            ConfigurationError::ExitReserveExhaustsCapacity
+        ))
+    ));
 }
 
 #[tokio::test]

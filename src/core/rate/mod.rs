@@ -5,8 +5,12 @@
 //!
 //! [`RateLimiter`] provides FIFO async admission per admission class,
 //! deadline-aware permits that can be refunded before sending or committed
-//! for an outbound attempt, and the documented Webull category budgets.
+//! for an outbound attempt, and the documented Webull category budgets
+//! ([`RateLimitConfig::for_region`], with US production
+//! [`RateLimitConfig::default`] for custom or unknown endpoints and unpublished
+//! regional values).
 
+mod defaults;
 mod limit;
 mod limiter;
 

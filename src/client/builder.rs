@@ -34,11 +34,23 @@ const DEFAULT_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// Unless a shared limiter is installed with [`ClientBuilder::rate_limiter`],
 /// [`ClientBuilder::build`] creates a private limiter from the builder's
-/// rate-limit config ([`ClientBuilder::rate_limits`], default
-/// [`RateLimitConfig::default`]) and then applies
-/// [`ClientBuilder::max_exit_reserve`] if set. A shared limiter keeps its own
-/// configured maximum and is never mutated; [`ClientBuilder::rate_limits`]
-/// replaces a previously installed shared limiter.
+/// rate-limit config and then applies [`ClientBuilder::max_exit_reserve`] if
+/// set. The initial config is selected when the builder is created: built-in
+/// endpoints get [`RateLimitConfig::for_region`] for their region/environment;
+/// where the provider does not publish a value, the US default for that
+/// environment is used: HK, JP, and ZA production authentication uses the US
+/// production authentication limit, and every test environment other than US
+/// and EU uses the US test defaults. Custom or unknown endpoints get
+/// [`RateLimitConfig::default`], which is the US production default.
+/// [`ClientBuilder::rate_limits`] is a full override of that selection, while a
+/// shared limiter keeps its own configured maximum and is never mutated; calling
+/// `rate_limits` replaces a previously installed shared limiter. See
+/// `docs/rate-limits.md` for the regional tables and fallback policy.
+///
+/// The effective maximum exit reserve of a builder-created limiter is bounded
+/// by both the configured maximum and the order-mutation request limit: a
+/// reserve must be strictly smaller than that limit, so an order-mutation limit
+/// of `N` permits at most `N - 1` reserved requests.
 #[must_use = "a ClientBuilder does nothing until build is called"]
 pub struct ClientBuilder {
     credentials: Credentials,
@@ -58,6 +70,10 @@ pub struct ClientBuilder {
 
 impl ClientBuilder {
     pub(super) fn new(credentials: Credentials, endpoints: Endpoints) -> Self {
+        let rate_limit_config = match (endpoints.region(), endpoints.environment()) {
+            (Some(region), Some(environment)) => RateLimitConfig::for_region(region, environment),
+            _ => RateLimitConfig::default(),
+        };
         Self {
             credentials,
             endpoints,
@@ -69,7 +85,7 @@ impl ClientBuilder {
             existing_access_token: None,
             token_wait_timeout: DEFAULT_TOKEN_WAIT_TIMEOUT,
             token_poll_interval: DEFAULT_TOKEN_POLL_INTERVAL,
-            rate_limit_config: RateLimitConfig::default(),
+            rate_limit_config,
             rate_limiter: None,
             max_exit_reserve: None,
         }
@@ -172,14 +188,22 @@ impl ClientBuilder {
     /// Replaces this client's category rate-limit budgets for the limiter this
     /// builder creates.
     ///
-    /// The default is [`RateLimitConfig::default`], whose category budgets are
-    /// the Webull Agent Skills baseline; provider per-endpoint, region, and
-    /// environment limits differ, so configure rate limits for the venue.
-    /// Clones of the built client share the resulting limiter. Calling this
-    /// replaces any shared limiter previously installed with
+    /// This is a full override of the default selection: without it, built-in
+    /// endpoints use [`RateLimitConfig::for_region`] for their
+    /// region/environment. Where the provider does not publish a value, the US
+    /// default for that environment is used: HK, JP, and ZA production
+    /// authentication uses the US production authentication limit, and every
+    /// test environment other than US and EU uses the US test defaults. Custom
+    /// or unknown endpoints use [`RateLimitConfig::default`], the US production
+    /// default. See `docs/rate-limits.md` for the regional tables and fallback
+    /// policy. Clones of the built client share the resulting limiter.
+    /// Calling this replaces any shared limiter previously installed with
     /// [`ClientBuilder::rate_limiter`]. If [`ClientBuilder::max_exit_reserve`]
     /// was set, that maximum is applied after this config at build; otherwise
-    /// the config's own maximum exit reserve (default 50) applies.
+    /// the config's own maximum exit reserve (default 50) applies. The
+    /// effective maximum exit reserve is also bounded by the order-mutation
+    /// request limit (at most `order_mutation.max_requests() - 1`); see
+    /// [`ClientBuilder::max_exit_reserve`].
     pub fn rate_limits(mut self, config: RateLimitConfig) -> Self {
         self.rate_limit_config = config;
         self.rate_limiter = None;
@@ -204,15 +228,19 @@ impl ClientBuilder {
     /// Sets the maximum exit reserve for the limiter this builder creates.
     ///
     /// The default maximum is the one in the rate-limit config, which is
-    /// `RateLimitConfig::default().max_exit_reserve()` (50). The value is
-    /// applied at build after the rate-limit config (including one supplied by
+    /// `RateLimitConfig::default().max_exit_reserve()` (50), including the
+    /// regional and default configurations. The value is applied at build
+    /// after the rate-limit config (including one supplied by
     /// [`ClientBuilder::rate_limits`]) and validated with
     /// [`RateLimitConfig::with_max_exit_reserve`]. If the configured exit
     /// reserve exceeds this maximum, [`ClientBuilder::build`] fails with
-    /// [`Error::Configuration`] and never clamps the reserve. This setting does
-    /// not affect a shared limiter installed with
-    /// [`ClientBuilder::rate_limiter`]; such a limiter keeps its own configured
-    /// maximum.
+    /// [`Error::Configuration`] and never clamps the reserve. The effective
+    /// maximum is additionally bounded by the order-mutation request limit: a
+    /// reserve must be strictly smaller than that limit, so a limit of `N`
+    /// permits at most `N - 1` reserved requests. This setting does not affect a
+    /// shared limiter installed with [`ClientBuilder::rate_limiter`]; such a
+    /// limiter keeps its own configured maximum. See `docs/rate-limits.md` for
+    /// the regional budgets.
     pub fn max_exit_reserve(mut self, max_exit_reserve: usize) -> Self {
         self.max_exit_reserve = Some(max_exit_reserve);
         self
