@@ -37,7 +37,7 @@
 //!
 //! # async fn example() -> Result<(), webull_client::Error> {
 //! let credentials = Credentials::new("app-key", "app-secret")?;
-//! let endpoints = Endpoints::new(Region::Us, Environment::Production)?;
+//! let endpoints = Endpoints::new(Region::Au, Environment::Production)?;
 //! let client = Client::builder(credentials, endpoints).build()?;
 //! client.authenticate().await?;
 //! # Ok(())

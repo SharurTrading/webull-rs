@@ -16,6 +16,14 @@ models, risk, accounting, persistence, and presentation. Keep shared infrastruct
 independent of product-specific wire models. Never claim coverage from scaffold CI
 alone.
 
+The operator's product scope is Webull Australia (AU) only; see
+[docs/product-scope.md](docs/product-scope.md). Product bindings and claims are
+limited to the AU-listed markets, order types, endpoint groups, permissions, and
+event channels. Endpoint and rate-limit infrastructure remains region-generic
+(`Region`, `Environment`, `Endpoints`, `RateLimitConfig::for_region`) and is not
+AU-locked; that plumbing does not make unlisted products or other regions part
+of the product scope. Product scope declarations do not claim implementation.
+
 API-specific rules are added as the client is built from current provider
 documentation. Synthetic fixtures and local loopback servers prove the documented wire
 contract; live probes are ignored and read-only until a separately authorized trading
@@ -26,6 +34,17 @@ operation is required.
 - **WB-BOUNDARY-01:** Depend only on general Rust ecosystem libraries. Never import
   a consuming platform's code, types, rules, credentials, fixtures, or runtime. Keep
   provider semantics in this crate and business policy in its consumer.
+- **WB-SCOPE-01:** The operator's product scope is Webull Australia (AU), defined in
+  [docs/product-scope.md](docs/product-scope.md). Product bindings and claims are
+  limited to the AU-listed markets, order types, endpoint groups, permissions, and
+  event channels; do not infer AU support from US/global/other-regional pages,
+  generic SDK capability, or unrelated changelog entries. Options, futures, crypto,
+  event contracts, A-share/HK/other markets, and unlisted order types/features
+  remain out of scope until official AU product pages and/or the AU changelog list
+  them and the scope document is updated. Endpoint and rate-limit infrastructure
+  remains region-generic (`Region`, `Environment`, `Endpoints`,
+  `RateLimitConfig::for_region`); this rule restricts product bindings, not that
+  plumbing. Product scope declarations do not claim implementation (WB-FOLLOWUP-01).
 - **WB-DECIMAL-01:** Public financial fields use `rust_decimal::Decimal`,
   re-exported as `webull_client::Decimal`. Decode precise decimal wire values from
   their exact text without an intermediate float, using an exact parser such as
@@ -221,8 +240,23 @@ FINDING in the Rust idioms guide as MAJOR and NIT as MINOR.
   invent a model name or present agent judgment as the account owner's statement.
 - **WB-CI-01:** Every PR and main push runs formatting, strict Clippy, public/private
   tests, doctests, rustdoc, package verification, Markdown, SPDX, dependency/license/
-  advisory checks, and a full-history secret scan. Rust tests run on Linux.
+  advisory checks, a full-history secret scan, and AU changelog freshness
+  (`au-changelog`). The weekly schedule (Mondays 06:17 UTC) and manual dispatch run
+  the full set, including AU changelog freshness. Rust tests run on Linux.
   No credentialed CI, automated publishing, or trading operations.
+- **WB-CHANGELOG-01:** CI compares the latest date heading in the
+  [AU changelog](https://developer.webull.com.au/apis/docs/changelog.md) with
+  `.github/au-changelog-review.json`; a newer date fails the `au-changelog` job
+  until reviewed, and a fetch/config/format failure fails rather than passing. A
+  review checks every new entry against
+  [docs/product-scope.md](docs/product-scope.md), the
+  [rate-limit guide](docs/rate-limits.md), wire semantics, fixtures, and tests,
+  then updates product scope, fixtures/tests/implementation, and the review date
+  in one reviewed change. The comparison is date-only: edits inside an
+  already-reviewed date and same-day changes are not detected, so the periodic
+  check is not a continuous guarantee. Do not disable or bypass the check or
+  advance `last_reviewed` without that review. Product scope declarations do not
+  claim implementation (WB-FOLLOWUP-01).
 - **PROC_REVIEW_AGENTS** — If you are reviewing an open github PR, leave inline and outside diff comments (and a summary if needed), the type of comment should depend on if it is possible or suitable to do inline. On each comment attribute your model name in line with WB-ATTRIBUTION-01.
 - **PROC-POST_REVIEW** Assess all inline and outside diff comments + summaries. You have final say on what is valid but all comments must be resolved before we can merge due to rulesets.
 - **PROC-ISSUE-CLAIM** — When the operator directs an agent to find and solve an issue itself —

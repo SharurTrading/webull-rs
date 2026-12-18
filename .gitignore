@@ -21,3 +21,7 @@
 .vscode/
 .zcode/
 .claude/
+
+# Python bytecode/cache from CI scripts and tests.
+__pycache__/
+*.pyc

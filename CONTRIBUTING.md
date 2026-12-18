@@ -11,6 +11,7 @@ Webull inner client; consuming application policy does not belong here.
 The checked-in toolchain installs Rust, Clippy, and rustfmt. Local checks are:
 
 ```sh
+python3 -m unittest discover -s tests/ci -p 'test_*.py'
 cargo fmt --all -- --check
 bash scripts/ci/check_spdx_headers.sh
 cargo clippy --all-targets --all-features --locked -- \
@@ -34,6 +35,14 @@ separately when running their checks locally; CI pins its tool versions.
 Package verification requires a clean checkout. Before the first commit,
 `cargo package --locked --allow-dirty` can validate local work without publishing
 anything.
+
+The AU changelog monitor's offline tests are the Python unittest command above.
+To compare the live AU changelog with `.github/au-changelog-review.json`, run
+`python3 scripts/ci/check_au_changelog.py`; it uses no credentials. CI runs it in
+the `au-changelog` job on pull requests, main pushes, the weekly schedule, and
+manual dispatch. A newer changelog date or a fetch/config/format failure fails
+the job. Update `last_reviewed` only after reviewing the new entries and the
+affected scope, protocol, fixtures, and tests.
 
 Optionally enable the formatting/Clippy pre-commit hook:
 

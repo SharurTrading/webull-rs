@@ -18,6 +18,13 @@ SPDX-License-Identifier: MIT-0
 > environment, configure `RateLimitConfig` for your venue, and handle HTTP 429
 > responses; client-side admission is not a substitute for provider enforcement.
 
+**Scope note:** The tables in this guide are admission budgets, not product
+authorization. A rate budget does not imply that a market, order type, endpoint,
+permission, or event channel is supported or implemented. The operator's product
+scope is Webull Australia (AU); see
+[docs/product-scope.md](product-scope.md). The client currently implements
+authentication, token, config, transport, and rate handling only.
+
 ## Categories the client applies
 
 `RateLimitConfig` budgets four coarse request categories:

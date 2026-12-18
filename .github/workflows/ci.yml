@@ -22,6 +22,17 @@ concurrency:
 # the jobs below unconditional: schedule and workflow_dispatch runs also use
 # full scope. Path filtering that skips these checks is not permitted here.
 jobs:
+  au-changelog:
+    name: AU changelog freshness
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare upstream update date with our last review
+        run: python3 scripts/ci/check_au_changelog.py
+
   quality:
     name: quality
     runs-on: ubuntu-latest
@@ -62,6 +73,11 @@ jobs:
 
       - name: License headers
         run: bash scripts/ci/check_spdx_headers.sh
+
+      - name: AU changelog monitor offline tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest discover -s tests/ci -p 'test_*.py'
 
       - name: Clippy
         run: >-
