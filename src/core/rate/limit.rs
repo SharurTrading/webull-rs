@@ -49,7 +49,7 @@ impl RateLimit {
     ///
     /// Callers must pass non-zero requests and a representable non-zero window;
     /// the default/regional tables are covered by tests.
-    pub(super) const fn trusted(max_requests: usize, window: Duration) -> Self {
+    const fn trusted(max_requests: usize, window: Duration) -> Self {
         Self {
             max_requests,
             window,
@@ -69,14 +69,30 @@ impl RateLimit {
     }
 }
 
+// Documented provider budgets for `RateLimitConfig::for_region` in
+// `defaults.rs`. These are the only callers of the unchecked `trusted`
+// constructor; the region/environment table is covered by `defaults.rs` tests.
+pub(super) const RATE_1_1: RateLimit = RateLimit::trusted(1, Duration::from_secs(1));
+pub(super) const RATE_2_2: RateLimit = RateLimit::trusted(2, Duration::from_secs(2));
+pub(super) const RATE_10_10: RateLimit = RateLimit::trusted(10, Duration::from_secs(10));
+pub(super) const RATE_10_30: RateLimit = RateLimit::trusted(10, Duration::from_secs(30));
+pub(super) const RATE_15_1: RateLimit = RateLimit::trusted(15, Duration::from_secs(1));
+pub(super) const RATE_30_60: RateLimit = RateLimit::trusted(30, Duration::from_secs(60));
+pub(super) const RATE_40_2: RateLimit = RateLimit::trusted(40, Duration::from_secs(2));
+pub(super) const RATE_60_60: RateLimit = RateLimit::trusted(60, Duration::from_secs(60));
+pub(super) const RATE_150_10: RateLimit = RateLimit::trusted(150, Duration::from_secs(10));
+pub(super) const RATE_300_60: RateLimit = RateLimit::trusted(300, Duration::from_secs(60));
+pub(super) const RATE_600_60: RateLimit = RateLimit::trusted(600, Duration::from_secs(60));
+
 /// Identifies one Webull request category with its own rate budget.
 ///
 /// The limits for each category are selected by the [`RateLimitConfig`] used by
 /// the limiter: built-in deployments use [`RateLimitConfig::for_region`], while
 /// [`RateLimitConfig::default`] is the US production default for custom or
-/// unknown endpoints and the policy fallback for unpublished regional values.
-/// Provider per-endpoint, region, and environment limits differ; see
-/// `docs/rate-limits.md` and the provider references.
+/// unknown endpoints. Unpublished regional values follow the documented US
+/// fallback policy for their environment. Provider per-endpoint, region, and
+/// environment limits differ; see `docs/rate-limits.md` and the provider
+/// references.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum RateLimitKind {
@@ -146,8 +162,11 @@ pub struct RateLimitConfig {
 impl RateLimitConfig {
     /// Creates a configuration from all four category limits.
     ///
-    /// The exit reserve defaults to zero and the maximum exit reserve defaults
-    /// to `DEFAULT_MAX_EXIT_RESERVE`.
+    /// The four arguments are positional in the order market data, order
+    /// mutation, order query, then authentication. When the caller does not
+    /// have all four values at hand or the distinction is easy to transpose,
+    /// prefer the named `with_*` category setters. The exit reserve defaults to
+    /// zero and the maximum exit reserve defaults to `DEFAULT_MAX_EXIT_RESERVE`.
     #[must_use]
     pub const fn new(
         market_data: RateLimit,
@@ -351,6 +370,11 @@ pub enum RateLimitReason {
     /// A request of the same admission class is already queued ahead,
     /// including during commit-time revalidation of a stale permit.
     QueueBusy,
+    /// A provider-directed cooldown is active for the shared limiter.
+    ProviderCooldown,
+    /// A newly configured rolling window overlaps retired process history.
+    /// Admission waits until all potentially relevant history is available.
+    HistoryUnavailable,
     /// The admission deadline elapsed: while the request was queued before
     /// admission, or after admission but before a permit was committed. The
     /// refusal never authorizes an outbound attempt and consumes no capacity.
@@ -362,6 +386,8 @@ impl fmt::Display for RateLimitReason {
         formatter.write_str(match self {
             Self::WindowFull => "rolling window full",
             Self::QueueBusy => "same-class admission queue busy",
+            Self::ProviderCooldown => "provider cooldown active",
+            Self::HistoryUnavailable => "rolling-window history unavailable",
             Self::DeadlineElapsed => "admission deadline elapsed",
         })
     }
@@ -374,11 +400,12 @@ impl fmt::Display for RateLimitReason {
 /// from admission happen before that work, while a permit refused at commit
 /// may come after it. The caller must not send on any refusal.
 ///
-/// `retry_after` is the rolling-window delay after which the same admission
-/// class could next fit at the time of refusal, assuming the reserve and
+/// `retry_after` is the delay until the provider cooldown, available history and
+/// rolling window would permit the same admission class, assuming cooldowns, the reserve, and
 /// accepted admissions do not change in the meantime. It is
-/// [`Duration::ZERO`] when the window had capacity but the refusal came from a
-/// queued same-class request or an elapsed deadline. It is advisory and
+/// [`Duration::ZERO`] when there is neither an active cooldown nor a capacity
+/// delay, but a queued same-class request or elapsed deadline caused refusal.
+/// It is advisory and
 /// reserves neither capacity nor a queue position.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
 #[non_exhaustive]
@@ -386,7 +413,7 @@ impl fmt::Display for RateLimitReason {
 pub struct RateLimitExceeded {
     /// Category whose rolling window or admission queue applies.
     pub kind: RateLimitKind,
-    /// Rolling-window delay after which the same admission class could next fit.
+    /// Delay until the provider cooldown, available history and rolling window allow admission.
     pub retry_after: Duration,
     /// Why the admission attempt was refused.
     pub reason: RateLimitReason,

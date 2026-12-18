@@ -3,16 +3,17 @@
 
 //! Token and application-config wire encoding.
 
-use secrecy::{ExposeSecret, SecretString};
-use serde::Serialize;
-use serde_json::Value;
+use std::fmt;
+
+use secrecy::SecretString;
+use serde::{
+    Deserialize, Deserializer, Serialize,
+    de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{
-        is_valid_token_value,
-        token::model::{AccessToken, ApiConfig, TokenStatus},
-    },
+    auth::token::model::{AccessToken, ApiConfig, TokenStatus},
     core::{DecodeFailure, Error},
 };
 
@@ -23,30 +24,38 @@ pub(crate) struct TokenRequest<'a> {
     token: Option<&'a str>,
 }
 
-/// Encodes the request body for the [Create Token](https://developer.webull-uk.com/apis/docs/reference/create-token.md)
-/// and [Check Token](https://developer.webull-uk.com/apis/docs/reference/check-token.md)
+/// Encodes the request body for the [Create Token](https://developer.webull.com.au/apis/docs/reference/create-token/)
+/// and [Check Token](https://developer.webull.com.au/apis/docs/reference/check-token/)
 /// endpoints, leaving the token out when no existing token is supplied.
+/// The official [Python SDK create request](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/core/http/initializer/token/bean/create_token_request.py)
+/// uses the same optional token field for reuse, although the create endpoint's
+/// reference page omits the request body schema.
 pub(crate) fn encode_token_request(
     operation: &'static str,
     existing: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    serde_json::to_vec(&TokenRequest { token: existing })
-        .map(Zeroizing::new)
-        .map_err(|_| Error::Encode { operation })
+    // Allocate before encoding so the caller's token cannot be left behind
+    // when a buffer grows. Six bytes per input byte covers JSON escapes.
+    let capacity = match existing {
+        None => 2,
+        Some(token) => token
+            .len()
+            .checked_mul(6)
+            .and_then(|len| len.checked_add(12))
+            .ok_or(Error::Encode { operation })?,
+    };
+    let mut body = Zeroizing::new(Vec::with_capacity(capacity));
+    serde_json::to_writer(&mut *body, &TokenRequest { token: existing })
+        .map_err(|_| Error::Encode { operation })?;
+    Ok(body)
 }
 
+/// Decodes the config field read by the official [SDK initializer](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/core/http/initializer/client_initializer.py).
 pub(crate) fn decode_config(operation: &'static str, body: &[u8]) -> Result<ApiConfig, Error> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| Error::Decode {
-        operation,
-        failure: DecodeFailure::Json,
-    })?;
-    let object = value.as_object().ok_or(Error::Decode {
-        operation,
-        failure: DecodeFailure::UnexpectedShape,
-    })?;
-    let token_check_enabled = match object.get("token_check_enabled") {
-        Some(Value::Bool(enabled)) => *enabled,
-        None | Some(Value::Null) => {
+    let fields = decode_fields(operation, body)?;
+    let token_check_enabled = match fields.token_check_enabled {
+        Some(WireValue::Boolean(enabled)) => enabled,
+        None | Some(WireValue::Null) => {
             return Err(Error::Decode {
                 operation,
                 failure: DecodeFailure::MissingField("token_check_enabled"),
@@ -68,89 +77,200 @@ pub(crate) fn decode_config(operation: &'static str, body: &[u8]) -> Result<ApiC
 ///
 /// `expires_at` is a Unix timestamp in milliseconds and `status` uses the
 /// documented lifecycle values; an unknown status is retained rather than
-/// coerced. See the [Create Token](https://developer.webull-uk.com/apis/docs/reference/create-token.md)
-/// and [Check Token](https://developer.webull-uk.com/apis/docs/reference/check-token.md)
-/// references.
+/// coerced. See the [Create Token](https://developer.webull.com.au/apis/docs/reference/create-token/)
+/// and [Check Token](https://developer.webull.com.au/apis/docs/reference/check-token/)
+/// references. The official [Python SDK token manager](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/core/http/initializer/token/token_manager.py)
+/// uses the `expires` alias. Both spellings may coexist only with equal values.
 pub(crate) fn decode_token(operation: &'static str, body: &[u8]) -> Result<AccessToken, Error> {
-    let value: Value = serde_json::from_slice(body).map_err(|_| Error::Decode {
+    let fields = decode_fields(operation, body)?;
+    let decode_error = |failure| Error::Decode { operation, failure };
+    let token = required_text(fields.token, "token").map_err(decode_error)?;
+    let status =
+        TokenStatus::from_wire(required_text(fields.status, "status").map_err(decode_error)?);
+    let expires_at = decode_expiry(fields.expires_at, fields.expires).map_err(decode_error)?;
+
+    AccessToken::new(SecretString::from(token.as_str()), expires_at, status).map_err(decode_error)
+}
+
+fn required_text(
+    value: Option<WireValue>,
+    field: &'static str,
+) -> Result<Zeroizing<String>, DecodeFailure> {
+    match value {
+        Some(WireValue::Text(text)) => Ok(text),
+        None | Some(WireValue::Null) => Err(DecodeFailure::MissingField(field)),
+        Some(_) => Err(DecodeFailure::InvalidField(field)),
+    }
+}
+
+fn decode_expiry(
+    canonical: Option<WireValue>,
+    legacy: Option<WireValue>,
+) -> Result<jiff::Timestamp, DecodeFailure> {
+    let invalid = DecodeFailure::InvalidField("expires_at");
+    let millis = match (canonical, legacy) {
+        (None, None) => return Err(DecodeFailure::MissingField("expires_at")),
+        (Some(value), None) | (None, Some(value)) => parse_milliseconds(&value).ok_or(invalid)?,
+        (Some(canonical), Some(legacy)) => {
+            let millis = parse_milliseconds(&canonical).ok_or(invalid)?;
+            if parse_milliseconds(&legacy) != Some(millis) {
+                return Err(invalid);
+            }
+            millis
+        }
+    };
+    let millis = i64::try_from(millis).map_err(|_| invalid)?;
+    jiff::Timestamp::from_millisecond(millis).map_err(|_| invalid)
+}
+
+fn parse_milliseconds(value: &WireValue) -> Option<u64> {
+    match value {
+        WireValue::Unsigned(value) => Some(*value),
+        WireValue::Text(text) if text.bytes().all(|byte| byte.is_ascii_digit()) => {
+            text.parse::<u64>().ok()
+        }
+        _ => None,
+    }
+}
+
+/// Decode only the recognized authority fields. A duplicate recognized field
+/// is invalid even if its later value appears valid. Unknown fields can be
+/// skipped without building an intermediate JSON tree containing token text.
+fn decode_fields(operation: &'static str, body: &[u8]) -> Result<ResponseFields, Error> {
+    let mut decoder = serde_json::Deserializer::from_slice(body);
+    let fields = decoder
+        .deserialize_map(ResponseVisitor)
+        .map_err(|error| Error::Decode {
+            operation,
+            failure: if error.is_data() {
+                DecodeFailure::UnexpectedShape
+            } else {
+                DecodeFailure::Json
+            },
+        })?;
+    decoder.end().map_err(|_| Error::Decode {
         operation,
         failure: DecodeFailure::Json,
     })?;
-    let Value::Object(mut object) = value else {
-        return Err(Error::Decode {
-            operation,
-            failure: DecodeFailure::UnexpectedShape,
-        });
-    };
-
-    // Take ownership of the token string so it moves into zeroizing storage
-    // instead of being cloned out of a `Value` that drops it unzeroized.
-    let token = match object.remove("token") {
-        Some(Value::String(token)) => SecretString::from(token),
-        None | Some(Value::Null) => {
-            return Err(Error::Decode {
-                operation,
-                failure: DecodeFailure::MissingField("token"),
-            });
-        }
-        Some(_) => {
-            return Err(Error::Decode {
-                operation,
-                failure: DecodeFailure::InvalidField("token"),
-            });
-        }
-    };
-    if !is_valid_token_value(token.expose_secret()) {
-        return Err(Error::Decode {
-            operation,
-            failure: DecodeFailure::InvalidField("token"),
-        });
-    }
-
-    let status = match object.remove("status") {
-        Some(Value::String(status)) => TokenStatus::from_wire(&status),
-        None | Some(Value::Null) => {
-            return Err(Error::Decode {
-                operation,
-                failure: DecodeFailure::MissingField("status"),
-            });
-        }
-        Some(_) => {
-            return Err(Error::Decode {
-                operation,
-                failure: DecodeFailure::InvalidField("status"),
-            });
-        }
-    };
-
-    let expiry = object
-        .remove("expires_at")
-        .or_else(|| object.remove("expires"))
-        .ok_or(Error::Decode {
-            operation,
-            failure: DecodeFailure::MissingField("expires_at"),
-        })?;
-    let millis = parse_milliseconds(&expiry).ok_or(Error::Decode {
-        operation,
-        failure: DecodeFailure::InvalidField("expires_at"),
-    })?;
-    let millis = i64::try_from(millis).map_err(|_| Error::Decode {
-        operation,
-        failure: DecodeFailure::InvalidField("expires_at"),
-    })?;
-    let expires_at = jiff::Timestamp::from_millisecond(millis).map_err(|_| Error::Decode {
-        operation,
-        failure: DecodeFailure::InvalidField("expires_at"),
-    })?;
-
-    Ok(AccessToken::new(token, expires_at, status))
+    Ok(fields)
 }
 
-fn parse_milliseconds(value: &Value) -> Option<u64> {
-    match value {
-        Value::Number(number) => number.as_u64(),
-        Value::String(text) => text.parse::<u64>().ok(),
-        _ => None,
+#[derive(Default)]
+struct ResponseFields {
+    token_check_enabled: Option<WireValue>,
+    token: Option<WireValue>,
+    status: Option<WireValue>,
+    expires_at: Option<WireValue>,
+    expires: Option<WireValue>,
+}
+
+#[derive(Deserialize)]
+#[serde(field_identifier, rename_all = "snake_case")]
+enum FieldName {
+    TokenCheckEnabled,
+    Token,
+    Status,
+    ExpiresAt,
+    Expires,
+    #[serde(other)]
+    Unknown,
+}
+
+struct ResponseVisitor;
+
+impl<'de> Visitor<'de> for ResponseVisitor {
+    type Value = ResponseFields;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("an authentication response object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut fields = ResponseFields::default();
+        while let Some(field) = map.next_key::<FieldName>()? {
+            let slot = match field {
+                FieldName::TokenCheckEnabled => &mut fields.token_check_enabled,
+                FieldName::Token => &mut fields.token,
+                FieldName::Status => &mut fields.status,
+                FieldName::ExpiresAt => &mut fields.expires_at,
+                FieldName::Expires => &mut fields.expires,
+                FieldName::Unknown => {
+                    map.next_value::<IgnoredAny>()?;
+                    continue;
+                }
+            };
+            let value = map.next_value::<WireValue>()?;
+            *slot = Some(if slot.is_some() {
+                WireValue::Invalid
+            } else {
+                value
+            });
+        }
+        Ok(fields)
+    }
+}
+
+// Known fields use zeroizing storage for any text, including unknown token
+// statuses or invalid textual values. Unsupported compound values are skipped.
+enum WireValue {
+    Null,
+    Text(Zeroizing<String>),
+    Boolean(bool),
+    Unsigned(u64),
+    Invalid,
+}
+
+impl<'de> Deserialize<'de> for WireValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(WireValueVisitor)
+    }
+}
+
+struct WireValueVisitor;
+
+impl<'de> Visitor<'de> for WireValueVisitor {
+    type Value = WireValue;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(WireValue::Null)
+    }
+
+    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(WireValue::Text(Zeroizing::new(value.to_owned())))
+    }
+
+    fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+        Ok(WireValue::Text(Zeroizing::new(value)))
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(WireValue::Boolean(value))
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(WireValue::Unsigned(value))
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(u64::try_from(value).map_or(WireValue::Invalid, WireValue::Unsigned))
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<Self::Value, E> {
+        Ok(WireValue::Invalid)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(WireValue::Invalid)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(WireValue::Invalid)
     }
 }
 
@@ -162,12 +282,12 @@ mod tests {
     fn decode_token_accepts_expires_at_and_legacy_expires_fields() {
         let first = decode_token(
             "create_token",
-            br#"{"token":"synthetic-token","expires_at":1735689600000,"status":"PENDING"}"#,
+            br#"{"token":"01230123012301230123012301230123","expires_at":1735689600000,"status":"PENDING"}"#,
         )
         .unwrap_or_else(|error| panic!("fixture token must decode: {error}"));
         let second = decode_token(
             "create_token",
-            br#"{"token":"synthetic-token","expires":"1735689600000","status":"NORMAL"}"#,
+            br#"{"token":"01230123012301230123012301230123","expires":"1735689600000","status":"NORMAL"}"#,
         )
         .unwrap_or_else(|error| panic!("fixture token must decode: {error}"));
         assert_eq!(first.status(), &TokenStatus::Pending);
@@ -180,12 +300,12 @@ mod tests {
     fn decode_token_preserves_an_unknown_status_as_unusable() {
         let token = decode_token(
             "create_token",
-            br#"{"token":"synthetic-token","expires_at":1735689600000,"status":"FUTURE_STATE"}"#,
+            br#"{"token":"01230123012301230123012301230123","expires_at":1735689600000,"status":"FUTURE_STATE"}"#,
         )
         .unwrap_or_else(|error| panic!("unknown status must remain a decoded status: {error}"));
         assert_eq!(
             token.status(),
-            &TokenStatus::Unknown("FUTURE_STATE".to_owned())
+            &TokenStatus::Unknown("FUTURE_STATE".to_owned().into())
         );
         let before_expiry = jiff::Timestamp::from_second(1_700_000_000)
             .unwrap_or_else(|error| panic!("fixture instant must be valid: {error}"));
@@ -204,15 +324,15 @@ mod tests {
                 DecodeFailure::InvalidField("token"),
             ),
             (
-                br#"{"token":"synthetic-token","expires_at":1735689600000}"#.as_slice(),
+                br#"{"token":"01230123012301230123012301230123","expires_at":1735689600000}"#.as_slice(),
                 DecodeFailure::MissingField("status"),
             ),
             (
-                br#"{"token":"synthetic-token","expires_at":"later","status":"NORMAL"}"#.as_slice(),
+                br#"{"token":"01230123012301230123012301230123","expires_at":"later","status":"NORMAL"}"#.as_slice(),
                 DecodeFailure::InvalidField("expires_at"),
             ),
             (
-                br#"{"token":"synthetic-token","status":"NORMAL"}"#.as_slice(),
+                br#"{"token":"01230123012301230123012301230123","status":"NORMAL"}"#.as_slice(),
                 DecodeFailure::MissingField("expires_at"),
             ),
         ] {
@@ -256,8 +376,18 @@ mod tests {
     }
 
     #[test]
-    fn decode_token_rejects_values_that_cannot_be_sent_as_a_header() {
-        for token in ["", " token", "token ", "to ken", "to\nken", "t\u{00f6}ken"] {
+    fn decode_token_rejects_invalid_token_values() {
+        for token in [
+            "",
+            " token",
+            "token ",
+            "to ken",
+            "to\nken",
+            "t\u{00f6}ken",
+            "0123012301230123012301230123012",
+            "012301230123012301230123012301230",
+            "0123012301230123012301230123012g",
+        ] {
             let body = serde_json::to_vec(&serde_json::json!({
                 "token": token,
                 "expires_at": 1_735_689_600_000_u64,
@@ -281,11 +411,11 @@ mod tests {
     fn access_token_debug_output_is_redacted() {
         let token = decode_token(
             "create_token",
-            br#"{"token":"synthetic-token","expires_at":1735689600000,"status":"NORMAL"}"#,
+            br#"{"token":"01230123012301230123012301230123","expires_at":1735689600000,"status":"NORMAL"}"#,
         )
         .unwrap_or_else(|error| panic!("fixture token must decode: {error}"));
         let debug = format!("{token:?}");
-        assert!(!debug.contains("synthetic-token"));
+        assert!(!debug.contains("01230123012301230123012301230123"));
         assert!(debug.contains("[REDACTED]"));
     }
 
@@ -294,9 +424,13 @@ mod tests {
         let empty = encode_token_request("create_token", None)
             .unwrap_or_else(|error| panic!("empty token body must encode: {error}"));
         assert_eq!(empty.as_slice(), b"{}");
-        let existing = encode_token_request("create_token", Some("synthetic-token"))
-            .unwrap_or_else(|error| panic!("existing token body must encode: {error}"));
-        assert_eq!(existing.as_slice(), br#"{"token":"synthetic-token"}"#);
+        let existing =
+            encode_token_request("create_token", Some("01230123012301230123012301230123"))
+                .unwrap_or_else(|error| panic!("existing token body must encode: {error}"));
+        assert_eq!(
+            existing.as_slice(),
+            br#"{"token":"01230123012301230123012301230123"}"#
+        );
     }
 
     #[test]
@@ -317,5 +451,66 @@ mod tests {
                 })
             ));
         }
+    }
+
+    #[test]
+    fn duplicate_authority_fields_fail_instead_of_silently_overwriting() {
+        for (body, field) in [
+            (
+                br#"{"token":"34563456345634563456345634563456","token":"45674567456745674567456745674567","expires_at":1735689600000,"status":"NORMAL"}"#.as_slice(),
+                "token",
+            ),
+            (
+                br#"{"token":"01230123012301230123012301230123","expires_at":1735689600000,"status":"INVALID","status":"NORMAL"}"#.as_slice(),
+                "status",
+            ),
+            (
+                br#"{"token":"01230123012301230123012301230123","expires_at":1,"expires_at":1735689600000,"status":"NORMAL"}"#.as_slice(),
+                "expires_at",
+            ),
+            (
+                br#"{"token":"01230123012301230123012301230123","expires":1,"expires":1735689600000,"status":"NORMAL"}"#.as_slice(),
+                "expires_at",
+            ),
+            (
+                br#"{"token":"01230123012301230123012301230123","expires_at":1735689600000,"expires":1,"status":"NORMAL"}"#.as_slice(),
+                "expires_at",
+            ),
+        ] {
+            assert!(matches!(
+                decode_token("create_token", body),
+                Err(Error::Decode {
+                    failure: DecodeFailure::InvalidField(observed),
+                    ..
+                }) if observed == field
+            ));
+        }
+        assert!(matches!(
+            decode_config(
+                "config",
+                br#"{"token_check_enabled":true,"token_check_enabled":false}"#
+            ),
+            Err(Error::Decode {
+                failure: DecodeFailure::InvalidField("token_check_enabled"),
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn unknown_token_status_retains_exact_value_without_echoing_it() {
+        let token = decode_token(
+            "check_token",
+            br#"{"token":"01230123012301230123012301230123","expires":1735689600000,"status":"01230123012301230123012301230123"}"#,
+        )
+        .unwrap_or_else(|error| panic!("unknown status must decode safely: {error}"));
+        assert_eq!(token.status().as_str(), "01230123012301230123012301230123");
+        assert!(!format!("{token:?}").contains("01230123012301230123012301230123"));
+        assert!(!format!("{}", token.status()).contains("01230123012301230123012301230123"));
+        let error = Error::TokenNotUsable {
+            status: token.status().clone(),
+        };
+        assert!(!format!("{error}").contains("01230123012301230123012301230123"));
+        assert!(!format!("{error:?}").contains("01230123012301230123012301230123"));
     }
 }

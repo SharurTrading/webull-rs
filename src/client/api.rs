@@ -8,19 +8,20 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use parking_lot::Mutex;
 use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
-use zeroize::Zeroizing;
+use tokio::sync::Notify;
 
 use crate::{
     auth::{self, AccessToken, ApiConfig, Authentication, Credentials, TokenStatus},
     client::{
         builder::ClientBuilder,
         transport::{
-            AdmissionClass, SignedRequest, TransportContext, execute_signed, rate_limit_error,
+            AdmissionClass, SignedRequest, SignedResponse, TransportContext, execute_signed,
+            rate_limit_error,
         },
     },
     core::{
-        Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded, RateLimitKind, RateLimiter,
-        RatePermit,
+        Clock, ConfigurationError, DecodeFailure, Endpoints, Error, RateLimitExceeded,
+        RateLimitKind, RateLimiter, RatePermit,
     },
 };
 
@@ -46,6 +47,15 @@ async fn acquire_admission(
 pub(super) struct TokenState {
     installed: Option<Arc<AccessToken>>,
     pending_existing: Option<SecretString>,
+    authentication: AuthenticationState,
+}
+
+#[derive(Default)]
+enum AuthenticationState {
+    #[default]
+    Idle,
+    Active(Arc<Notify>),
+    Superseded,
 }
 
 impl TokenState {
@@ -53,17 +63,119 @@ impl TokenState {
         Self {
             installed: None,
             pending_existing: existing,
+            authentication: AuthenticationState::Idle,
         }
+    }
+
+    fn clear_tokens(&mut self) {
+        self.installed = None;
+        self.pending_existing = None;
+    }
+}
+
+/// Claims the token lifecycle for one authentication future. No lock guard
+/// survives an await; dropping the future releases its claim.
+struct AuthenticationAttempt<'a> {
+    state: &'a Mutex<TokenState>,
+    superseded: Arc<Notify>,
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum VerificationWait {
+    Ready,
+    DeadlineElapsed,
+    Superseded,
+}
+
+impl<'a> AuthenticationAttempt<'a> {
+    fn begin(state: &'a Mutex<TokenState>) -> Result<Self, Error> {
+        let mut tokens = state.lock();
+        if !matches!(tokens.authentication, AuthenticationState::Idle) {
+            return Err(Error::AuthenticationInProgress);
+        }
+        let superseded = Arc::new(Notify::new());
+        tokens.authentication = AuthenticationState::Active(Arc::clone(&superseded));
+        Ok(Self { state, superseded })
+    }
+
+    fn is_superseded(&self) -> bool {
+        matches!(
+            self.state.lock().authentication,
+            AuthenticationState::Superseded
+        )
+    }
+
+    fn observe(&self, token: &AccessToken, now: jiff::Timestamp) -> bool {
+        let mut state = self.state.lock();
+        if matches!(state.authentication, AuthenticationState::Superseded) {
+            return false;
+        }
+        if !token.is_usable_at(now)
+            && state.installed.as_ref().is_some_and(|installed| {
+                installed.expose_sensitive_token() == token.expose_sensitive_token()
+            })
+        {
+            state.installed = None;
+        }
+        true
+    }
+
+    async fn wait_for_check(
+        &self,
+        deadline: tokio::time::Instant,
+        interval: Duration,
+    ) -> VerificationWait {
+        let now = tokio::time::Instant::now();
+        if self.is_superseded() {
+            return VerificationWait::Superseded;
+        }
+        if now >= deadline {
+            return VerificationWait::DeadlineElapsed;
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        tokio::select! {
+            () = tokio::time::sleep(interval.min(remaining)) => {}
+            () = self.superseded.notified() => {}
+        }
+        if self.is_superseded() {
+            VerificationWait::Superseded
+        } else if tokio::time::Instant::now() >= deadline {
+            VerificationWait::DeadlineElapsed
+        } else {
+            VerificationWait::Ready
+        }
+    }
+
+    fn complete(&self, token: Option<AccessToken>) -> Result<Authentication, Error> {
+        let mut state = self.state.lock();
+        if matches!(state.authentication, AuthenticationState::Superseded) {
+            return Err(Error::AuthenticationSuperseded { token });
+        }
+        state.clear_tokens();
+        match token {
+            Some(token) => {
+                state.installed = Some(Arc::new(token.clone()));
+                Ok(Authentication::Token(token))
+            }
+            None => Ok(Authentication::TokenNotRequired),
+        }
+    }
+}
+
+impl Drop for AuthenticationAttempt<'_> {
+    fn drop(&mut self) {
+        let mut state = self.state.lock();
+        state.authentication = AuthenticationState::Idle;
     }
 }
 
 /// Async Webull `OpenAPI` client.
 ///
-/// Clones share the HTTP connection pool, the token lifecycle state (installed
-/// token and pending reuse hint), and the rate-limit budgets. The caller owns
-/// the Tokio runtime, including its I/O and time drivers; the client spawns no
-/// background tasks and performs no automatic retries, including for
-/// money-moving mutations.
+/// Clones share the HTTP client, the token lifecycle state (installed token
+/// and pending reuse hint), and the rate-limit budgets. The caller owns the
+/// Tokio runtime, including its I/O and time drivers. The client implements
+/// no automatic retries and disables the transport's retry policy and idle
+/// connection reuse.
 ///
 /// Rate admission is awaited before a request is signed, so the request
 /// timestamp and signature are produced after any queue wait. Admission is
@@ -71,12 +183,11 @@ impl TokenState {
 /// timeout). A refused admission or queued deadline expiry returns
 /// [`Error::RateLimitExceeded`] with the operation, category, reason, and
 /// advisory retry delay; that request is neither signed nor sent. A permit
-/// refused at commit — because its own deadline elapsed or because its window
-/// entry aged out and could not be re-admitted (`QueueBusy`/`WindowFull`) — may
-/// follow signing and header construction, but it is never sent and consumes
-/// no capacity. A successful commit re-anchors the rolling window at the
-/// commit instant. The admission permit is held through the token expiry
-/// checks, signing, and header construction, is refunded if any local
+/// refused at commit after rechecking its deadline, capacity, and provider
+/// cooldown may follow signing and header construction. The refused request
+/// is never sent and consumes no capacity. A successful commit re-anchors the
+/// rolling window at the commit instant. The admission permit is held through
+/// the token expiry checks, signing, and header construction, is refunded if any local
 /// pre-send step fails, and is committed immediately before the outbound send.
 ///
 /// A builder-created limiter uses the documented regional/environment budgets
@@ -87,9 +198,12 @@ impl TokenState {
 /// US production authentication limit, and every test environment other than US
 /// and EU uses the US test defaults. Custom or unknown endpoints use
 /// [`crate::RateLimitConfig::default`], the US production default.
-/// [`ClientBuilder::rate_limits`] fully overrides that selection, and a shared
-/// limiter installed with
-/// [`ClientBuilder::rate_limiter`] owns its own configuration.
+/// Clients targeting the same REST origin share process-wide attempt history
+/// and provider cooldown evidence. Built-in test and production services have
+/// separate origins. Regional limits and explicit rate or reserve settings
+/// retain their own policy. A
+/// caller can select a separate limiter using [`ClientBuilder::rate_limiter`].
+/// Loopback fixtures use independent admission pools by default.
 ///
 /// The maximum exit reserve is configured when the client is built. A
 /// builder-created limiter defaults to 50 and can be changed with
@@ -118,8 +232,11 @@ impl TokenState {
 /// that ambiguity with venue reads. Dropping a request before its admission is
 /// committed refunds the uncommitted permit; dropping it after commit consumes
 /// the admitted slot. Dropping [`Client::authenticate`] cancels the local wait
-/// and installs no new token; a token already created at the provider is not
-/// returned and can be supplied through
+/// and installs no new token; a token created before cancellation is not
+/// returned. After token creation, a failed check request or a pending wait
+/// timeout returns the created token in [`Error::TokenCheckFailed`] or
+/// [`Error::TokenWaitTimeout`] instead of dropping it; those error paths do
+/// not install it, but the caller can supply it through
 /// [`ClientBuilder::existing_access_token`] on a later attempt.
 #[derive(Clone)]
 pub struct Client {
@@ -178,9 +295,23 @@ impl Client {
     /// A request still waiting for rate admission reads token state after
     /// admission, so it observes the cleared state and does not send the
     /// removed token. A request that already read the token state may still
-    /// carry the token it observed.
+    /// carry the token it observed. An in-progress authentication is marked
+    /// superseded and cannot install a late token.
     pub fn clear_access_token(&self) {
-        *self.token_state.lock() = TokenState::default();
+        let superseded = {
+            let mut state = self.token_state.lock();
+            state.clear_tokens();
+            if let AuthenticationState::Active(notify) = &state.authentication {
+                let notify = Arc::clone(notify);
+                state.authentication = AuthenticationState::Superseded;
+                Some(notify)
+            } else {
+                None
+            }
+        };
+        if let Some(notify) = superseded {
+            notify.notify_one();
+        }
     }
 
     /// Replaces the order-mutation exit reserve on this client's shared limiter.
@@ -189,9 +320,10 @@ impl Client {
     /// `order_mutation.max_requests() - reserve`; exit-class requests may use
     /// the full order-mutation limit. Exit-class admission is reserved for
     /// cancel and close order routes when the trading API is added; config and
-    /// token requests are ordinary. Zero releases the reserve. Every clone
-    /// sharing the limiter observes the latest replacement, and waiting
-    /// ordinary requests are rechecked immediately.
+    /// token requests are ordinary. Zero releases the reserve. Every clone and
+    /// every independently built client sharing the limiter observes the
+    /// latest replacement, and waiting ordinary requests are rechecked
+    /// immediately.
     ///
     /// The maximum reserve is the one configured on this client's limiter: 50
     /// by default, or the value from [`ClientBuilder::max_exit_reserve`] or a
@@ -217,12 +349,10 @@ impl Client {
     /// The request is signed with a fresh timestamp and nonce after rate
     /// admission. Admission waits at most the configured admission timeout; a
     /// refusal or queued deadline expiry returns [`Error::RateLimitExceeded`]
-    /// and sends nothing. A permit refused at commit — because its own deadline
-    /// elapsed or its window entry aged out and could not be re-admitted
-    /// (`QueueBusy`/`WindowFull`) — may follow signing, but the request is never
-    /// sent and the refused commit consumes no capacity. A successful commit
-    /// re-anchors the rolling window at the commit instant. Any local pre-send
-    /// failure refunds the admission.
+    /// and sends nothing. A permit refused at commit may follow signing, but
+    /// the request is never sent and the refused commit consumes no capacity.
+    /// A successful commit re-anchors the rolling window at the commit instant.
+    /// Any local pre-send failure refunds the admission.
     /// Dropping the future cancels only the local attempt; the client never
     /// retries it.
     ///
@@ -236,19 +366,30 @@ impl Client {
     /// [`Error::HttpBodyUnreadable`], retaining the HTTP status, request
     /// identifier, and any `Retry-After` timing.
     pub async fn config(&self) -> Result<ApiConfig, Error> {
+        self.config_request(None).await
+    }
+
+    async fn config_request(
+        &self,
+        attempt: Option<&AuthenticationAttempt<'_>>,
+    ) -> Result<ApiConfig, Error> {
         let query = BTreeMap::new();
         let body = self
-            .send_signed(SignedRequest {
-                operation: OPERATION_CONFIG,
-                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
-                method: Method::GET,
-                path: "/openapi/config",
-                version: API_VERSION,
-                query: &query,
-                body: None,
-            })
+            .send_signed(
+                SignedRequest {
+                    operation: OPERATION_CONFIG,
+                    admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
+                    method: Method::GET,
+                    path: "/openapi/config",
+                    version: API_VERSION,
+                    query: &query,
+                    body: None,
+                },
+                None,
+                attempt,
+            )
             .await?;
-        auth::decode_config(OPERATION_CONFIG, &body)
+        body.decode(auth::decode_config)
     }
 
     /// Runs the documented Webull authentication flow.
@@ -272,11 +413,18 @@ impl Client {
     /// can create or reuse a usable token. A still-usable installed token is
     /// sent on the config read.
     ///
-    /// # Cancellation
+    /// # Cancellation and recovery
     ///
     /// Dropping the future stops the local wait, installs no new token, and is
-    /// not automatically retried. A token already created at the provider is
-    /// only reusable by the caller supplying it explicitly on a later attempt.
+    /// not automatically retried; a token created before cancellation is not
+    /// returned. If a post-create check request fails, the error is
+    /// [`Error::TokenCheckFailed`], carrying the created token and the check
+    /// failure as its source; if the wait deadline passes while verification is
+    /// pending, the error is [`Error::TokenWaitTimeout`], carrying the created
+    /// token and last observed status. Neither error path installs the token on
+    /// this client. A caller that receives the token can supply it through
+    /// [`ClientBuilder::existing_access_token`] on a later attempt without
+    /// starting another 2FA flow.
     ///
     /// # Ordering and rate admission
     ///
@@ -284,20 +432,25 @@ impl Client {
     /// shared `Auth` rate budget before it is signed. Each request's admission
     /// is bounded by the configured admission timeout; a refusal or queued
     /// deadline expiry returns [`Error::RateLimitExceeded`] and that request is
-    /// neither signed nor sent. A permit refused at commit — because its own
-    /// deadline elapsed or its window entry aged out and could not be
-    /// re-admitted (`QueueBusy`/`WindowFull`) — may follow signing, but the
-    /// request is never sent and the refused commit consumes no capacity. A
-    /// successful commit re-anchors the rolling window at the commit instant.
+    /// neither signed nor sent. A permit refused at commit may follow signing,
+    /// but the request is never sent and the refused commit consumes no
+    /// capacity. A successful commit re-anchors the rolling window at the
+    /// commit instant.
     /// Any local pre-send failure refunds the admission, so the shared budget
     /// is consumed only by requests
     /// that reached the send point. The installed token's expiry is
     /// checked after admission and again immediately before each send; an
     /// expired token returns [`Error::TokenExpired`] with the admission
     /// refunded and the request is not sent. The token wait deadline is
-    /// measured on the Tokio monotonic clock and uses the Tokio timer, which
-    /// requires the caller's Tokio runtime. Concurrent calls are not coalesced:
-    /// each runs its own flow and consumes its own rate budget.
+    /// computed on the Tokio monotonic clock before the create-token request is
+    /// sent, so create-request latency counts against the configured wait; it
+    /// uses the Tokio timer, which requires the caller's Tokio runtime. A wait
+    /// timeout that cannot be represented is rejected by
+    /// [`ClientBuilder::build`] and checked before that create request.
+    /// Only one authentication flow can be active across client clones.
+    /// Concurrent attempts return [`Error::AuthenticationInProgress`] before
+    /// sending anything. Clearing the token during authentication supersedes
+    /// that flow and prevents a late token installation.
     ///
     /// # Errors
     ///
@@ -305,29 +458,48 @@ impl Client {
     /// size-bound, or decode failures; when a response body cannot be read
     /// ([`Error::HttpBodyUnreadable`]); when the token status is invalid or
     /// unrecognized; when a `NORMAL` token is already expired at the client
-    /// clock; when an installed token expires before a send; or when
-    /// verification does not complete before the configured wait timeout.
+    /// clock; when an installed token expires before a send; when a post-create
+    /// check request fails ([`Error::TokenCheckFailed`], carrying the created
+    /// token and the check failure as its source); or when verification does
+    /// not complete before the configured wait timeout
+    /// ([`Error::TokenWaitTimeout`], carrying the created token and last
+    /// observed status). Concurrent attempts return
+    /// [`Error::AuthenticationInProgress`], and a flow superseded by
+    /// [`Self::clear_access_token`] returns [`Error::AuthenticationSuperseded`]
+    /// if it observes the supersession before completing. An unrepresentable
+    /// token wait timeout is rejected by [`ClientBuilder::build`] and checked
+    /// before the create request.
     pub async fn authenticate(&self) -> Result<Authentication, Error> {
+        let attempt = AuthenticationAttempt::begin(&self.token_state)?;
         self.discard_expired_installed_token();
-        let config = self.config().await?;
+        let config = self.config_request(Some(&attempt)).await?;
         if !config.token_check_enabled {
-            self.clear_access_token();
-            return Ok(Authentication::TokenNotRequired);
+            return attempt.complete(None);
+        }
+        if attempt.is_superseded() {
+            return Err(Error::AuthenticationSuperseded { token: None });
         }
 
-        let existing = self.existing_token_for_create();
-        let existing_value = existing.as_ref().map(ExposeSecret::expose_secret);
-        let mut token = self.create_token_request(existing_value).await?;
         let deadline = tokio::time::Instant::now()
             .checked_add(self.token_wait_timeout)
             .ok_or(Error::Configuration(
                 ConfigurationError::InvalidTokenWaitDuration,
             ))?;
+        let mut token = {
+            // The reuse hint holds a secret copy. Keep it alive only for the
+            // create request that consumes it, not across the polling loop.
+            let existing = self.existing_token_for_create();
+            self.create_token_request(existing.as_ref().map(ExposeSecret::expose_secret), &attempt)
+                .await?
+        };
 
         loop {
+            let now = self.clock.now();
+            if !attempt.observe(&token, now) {
+                return Err(Error::AuthenticationSuperseded { token: Some(token) });
+            }
             match token.status() {
                 TokenStatus::Normal => {
-                    let now = self.clock.now();
                     if !token.is_usable_at(now) {
                         return Err(Error::TokenExpired {
                             status: token.status().clone(),
@@ -335,8 +507,7 @@ impl Client {
                             now,
                         });
                     }
-                    self.install_token(&token);
-                    return Ok(Authentication::Token(token));
+                    return attempt.complete(Some(token));
                 }
                 TokenStatus::Pending => {}
                 status => {
@@ -346,62 +517,134 @@ impl Client {
                 }
             }
 
-            let now = tokio::time::Instant::now();
-            if now >= deadline {
-                return Err(Error::TokenWaitTimeout {
-                    timeout: self.token_wait_timeout,
-                    last_status: token.status().clone(),
-                });
+            match attempt
+                .wait_for_check(deadline, self.token_poll_interval)
+                .await
+            {
+                VerificationWait::Ready => {}
+                VerificationWait::DeadlineElapsed => {
+                    return Err(Error::TokenWaitTimeout {
+                        timeout: self.token_wait_timeout,
+                        last_status: token.status().clone(),
+                        token,
+                    });
+                }
+                VerificationWait::Superseded => {
+                    return Err(Error::AuthenticationSuperseded { token: Some(token) });
+                }
             }
-            let remaining = deadline.saturating_duration_since(now);
-            tokio::time::sleep(self.token_poll_interval.min(remaining)).await;
-            token = self.check_token_request(&token).await?;
+            let next = tokio::time::timeout_at(
+                deadline,
+                self.check_token_request(&token, deadline, &attempt),
+            )
+            .await;
+            token = match next {
+                Ok(Ok(next)) => {
+                    if tokio::time::Instant::now() >= deadline {
+                        if !attempt.observe(&next, self.clock.now()) {
+                            return Err(Error::AuthenticationSuperseded { token: Some(next) });
+                        }
+                        return Err(Error::TokenWaitTimeout {
+                            timeout: self.token_wait_timeout,
+                            last_status: next.status().clone(),
+                            token: next,
+                        });
+                    }
+                    next
+                }
+                Ok(Err(Error::AuthenticationSuperseded { .. })) => {
+                    return Err(Error::AuthenticationSuperseded { token: Some(token) });
+                }
+                Ok(Err(source)) => {
+                    return Err(Error::TokenCheckFailed {
+                        token,
+                        source: Box::new(source),
+                    });
+                }
+                Err(_) => {
+                    return Err(Error::TokenWaitTimeout {
+                        timeout: self.token_wait_timeout,
+                        last_status: token.status().clone(),
+                        token,
+                    });
+                }
+            };
         }
     }
 
-    async fn create_token_request(&self, existing: Option<&str>) -> Result<AccessToken, Error> {
+    async fn create_token_request(
+        &self,
+        existing: Option<&str>,
+        attempt: &AuthenticationAttempt<'_>,
+    ) -> Result<AccessToken, Error> {
         let query = BTreeMap::new();
         let body = auth::encode_token_request(OPERATION_CREATE_TOKEN, existing)?;
         let response = self
-            .send_signed(SignedRequest {
-                operation: OPERATION_CREATE_TOKEN,
-                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
-                method: Method::POST,
-                path: "/auth/tokens/create",
-                version: API_VERSION,
-                query: &query,
-                body: Some(body.as_slice()),
-            })
+            .send_signed(
+                SignedRequest {
+                    operation: OPERATION_CREATE_TOKEN,
+                    admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
+                    method: Method::POST,
+                    path: "/auth/tokens/create",
+                    version: API_VERSION,
+                    query: &query,
+                    body: Some(body),
+                },
+                None,
+                Some(attempt),
+            )
             .await?;
-        auth::decode_token(OPERATION_CREATE_TOKEN, &response)
+        response.decode(auth::decode_token)
     }
 
-    async fn check_token_request(&self, token: &AccessToken) -> Result<AccessToken, Error> {
+    async fn check_token_request(
+        &self,
+        token: &AccessToken,
+        deadline: tokio::time::Instant,
+        attempt: &AuthenticationAttempt<'_>,
+    ) -> Result<AccessToken, Error> {
         let query = BTreeMap::new();
         let body = auth::encode_token_request(
             OPERATION_CHECK_TOKEN,
             Some(token.expose_sensitive_token()),
         )?;
         let response = self
-            .send_signed(SignedRequest {
-                operation: OPERATION_CHECK_TOKEN,
-                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
-                method: Method::POST,
-                path: "/auth/tokens/check",
-                version: API_VERSION,
-                query: &query,
-                body: Some(body.as_slice()),
-            })
+            .send_signed(
+                SignedRequest {
+                    operation: OPERATION_CHECK_TOKEN,
+                    admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
+                    method: Method::POST,
+                    path: "/auth/tokens/check",
+                    version: API_VERSION,
+                    query: &query,
+                    body: Some(body),
+                },
+                Some(deadline),
+                Some(attempt),
+            )
             .await?;
-        auth::decode_token(OPERATION_CHECK_TOKEN, &response)
+        // The check route reports the status of the supplied token. A response
+        // naming a different token is not evidence that the queried token is
+        // verified. Preserve the original token in the caller's check error.
+        response.decode(|operation, body| {
+            let next = auth::decode_token(operation, body)?;
+            if next.expose_sensitive_token() != token.expose_sensitive_token() {
+                return Err(Error::Decode {
+                    operation,
+                    failure: DecodeFailure::InvalidField("token"),
+                });
+            }
+            Ok(next)
+        })
     }
 
     fn discard_expired_installed_token(&self) {
+        let now = self.clock.now();
         let mut state = self.token_state.lock();
         let expired = state
             .installed
             .as_ref()
-            .is_some_and(|token| !token.is_usable_at(self.clock.now()));
+            .is_some_and(|token| !token.is_usable_at(now));
         if expired {
             state.installed = None;
         }
@@ -417,21 +660,37 @@ impl Client {
         state.pending_existing.clone()
     }
 
-    fn install_token(&self, token: &AccessToken) {
-        let mut state = self.token_state.lock();
-        state.installed = Some(Arc::new(token.clone()));
-        state.pending_existing = None;
-    }
-
-    async fn send_signed(&self, request: SignedRequest<'_>) -> Result<Zeroizing<Vec<u8>>, Error> {
+    async fn send_signed(
+        &self,
+        request: SignedRequest<'_>,
+        operation_deadline: Option<tokio::time::Instant>,
+        attempt: Option<&AuthenticationAttempt<'_>>,
+    ) -> Result<SignedResponse, Error> {
         let deadline = tokio::time::Instant::now()
             .checked_add(self.admission_timeout)
             .ok_or(Error::Configuration(
                 ConfigurationError::InvalidAdmissionTimeout,
             ))?;
-        let permit = acquire_admission(&self.rate_limiter, request.admission, deadline)
-            .await
-            .map_err(|refused| rate_limit_error(request.operation, refused))?;
+        let deadline = operation_deadline.map_or(deadline, |operation| deadline.min(operation));
+        let auth_superseded = || attempt.is_some_and(AuthenticationAttempt::is_superseded);
+        if auth_superseded() {
+            return Err(Error::AuthenticationSuperseded { token: None });
+        }
+        let admission = acquire_admission(&self.rate_limiter, request.admission, deadline);
+        let permit = if let Some(attempt) = attempt {
+            tokio::select! {
+                result = admission => result,
+                () = attempt.superseded.notified() => {
+                    return Err(Error::AuthenticationSuperseded { token: None });
+                }
+            }
+        } else {
+            admission.await
+        };
+        if auth_superseded() {
+            return Err(Error::AuthenticationSuperseded { token: None });
+        }
+        let permit = permit.map_err(|refused| rate_limit_error(request.operation, refused))?;
         let token = self.active_token()?;
         let context = TransportContext {
             credentials: self.credentials.as_ref(),
@@ -441,13 +700,15 @@ impl Client {
             clock: self.clock.as_ref(),
             nonce_source: self.nonce_source.as_ref(),
             access_token: token.as_deref(),
+            rate_limiter: &self.rate_limiter,
+            auth_superseded: attempt.map(|_| &auth_superseded as &(dyn Fn() -> bool + Send + Sync)),
         };
         execute_signed(&context, request, permit).await
     }
 
     fn active_token(&self) -> Result<Option<Arc<AccessToken>>, Error> {
-        let state = self.token_state.lock();
-        let Some(token) = &state.installed else {
+        let token = self.token_state.lock().installed.as_ref().map(Arc::clone);
+        let Some(token) = token else {
             return Ok(None);
         };
         let now = self.clock.now();
@@ -458,7 +719,7 @@ impl Client {
                 now,
             });
         }
-        Ok(Some(Arc::clone(token)))
+        Ok(Some(token))
     }
 }
 
@@ -470,6 +731,19 @@ mod tests {
 
     use super::*;
     use crate::core::{Environment, RateLimit, RateLimitConfig, Region};
+
+    #[tokio::test(start_paused = true)]
+    async fn verification_wait_refuses_late_poll_at_deadline() {
+        let state = Mutex::new(TokenState::default());
+        let attempt = AuthenticationAttempt::begin(&state)
+            .unwrap_or_else(|error| panic!("fixture authentication: {error}"));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let outcome = attempt
+            .wait_for_check(deadline, Duration::from_secs(10))
+            .await;
+        assert_eq!(outcome, VerificationWait::DeadlineElapsed);
+        assert_eq!(Instant::now(), deadline);
+    }
 
     fn client_with_endpoints(endpoints: Endpoints) -> Client {
         let credentials = Credentials::new("synthetic-key", "synthetic-secret")

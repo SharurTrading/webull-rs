@@ -32,20 +32,26 @@ const DEFAULT_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 ///
 /// # Rate limiting
 ///
-/// Unless a shared limiter is installed with [`ClientBuilder::rate_limiter`],
-/// [`ClientBuilder::build`] creates a private limiter from the builder's
-/// rate-limit config and then applies [`ClientBuilder::max_exit_reserve`] if
-/// set. The initial config is selected when the builder is created: built-in
-/// endpoints get [`RateLimitConfig::for_region`] for their region/environment;
-/// where the provider does not publish a value, the US default for that
+/// Independently built clients targeting the same normalized REST origin
+/// share process-wide admission history and provider cooldowns. The built-in
+/// production and test environments have distinct origins.
+/// Built-in endpoints get [`RateLimitConfig::for_region`] for their
+/// region/environment; regional aliases of a common origin retain their own
+/// budget and exit reserve policy over the shared history.
+/// Where the provider does not publish a value, the US default for that
 /// environment is used: HK, JP, and ZA production authentication uses the US
 /// production authentication limit, and every test environment other than US
 /// and EU uses the US test defaults. Custom or unknown endpoints get
-/// [`RateLimitConfig::default`], which is the US production default.
-/// [`ClientBuilder::rate_limits`] is a full override of that selection, while a
-/// shared limiter keeps its own configured maximum and is never mutated; calling
-/// `rate_limits` replaces a previously installed shared limiter. See
-/// `docs/rate-limits.md` for the regional tables and fallback policy.
+/// [`RateLimitConfig::default`], which is the US production default. A custom
+/// HTTPS deployment shares its origin's history with other clients, while
+/// loopback fixture endpoints have private pools. Setting [`ClientBuilder::rate_limits`] or
+/// [`ClientBuilder::max_exit_reserve`] explicitly selects an independent
+/// policy while continuing to share shared-origin history and cooldown.
+/// A limiter installed with [`ClientBuilder::rate_limiter`] takes precedence
+/// and uses its own admission pool and configured maximum; calling
+/// `rate_limits` replaces a previously installed limiter and rejoins the
+/// origin's process pool where applicable. See `docs/rate-limits.md` for the
+/// regional tables and fallback policy.
 ///
 /// The effective maximum exit reserve of a builder-created limiter is bounded
 /// by both the configured maximum and the order-mutation request limit: a
@@ -64,6 +70,7 @@ pub struct ClientBuilder {
     token_wait_timeout: Duration,
     token_poll_interval: Duration,
     rate_limit_config: RateLimitConfig,
+    use_default_policy: bool,
     rate_limiter: Option<RateLimiter>,
     max_exit_reserve: Option<usize>,
 }
@@ -86,6 +93,7 @@ impl ClientBuilder {
             token_wait_timeout: DEFAULT_TOKEN_WAIT_TIMEOUT,
             token_poll_interval: DEFAULT_TOKEN_POLL_INTERVAL,
             rate_limit_config,
+            use_default_policy: true,
             rate_limiter: None,
             max_exit_reserve: None,
         }
@@ -159,9 +167,8 @@ impl ClientBuilder {
     /// request header until authentication succeeds, and it is zeroized when
     /// dropped.
     ///
-    /// [`ClientBuilder::build`] rejects an empty token or one containing
-    /// characters outside visible ASCII, because such a token cannot be sent
-    /// unchanged as an HTTP header value.
+    /// [`ClientBuilder::build`] rejects tokens that are not exactly 32
+    /// hexadecimal ASCII characters.
     pub fn existing_access_token(mut self, token: impl Into<String>) -> Self {
         self.existing_access_token = Some(SecretString::from(token.into()));
         self
@@ -170,7 +177,8 @@ impl ClientBuilder {
     /// Sets how long [`Client::authenticate`] waits for a pending token.
     ///
     /// The default is five minutes, matching the provider's verification window.
-    /// A zero timeout is rejected by [`ClientBuilder::build`].
+    /// A zero timeout, or one that cannot be represented on the Tokio monotonic
+    /// clock, is rejected by [`ClientBuilder::build`].
     pub fn token_wait_timeout(mut self, timeout: Duration) -> Self {
         self.token_wait_timeout = timeout;
         self
@@ -196,8 +204,10 @@ impl ClientBuilder {
     /// test environment other than US and EU uses the US test defaults. Custom
     /// or unknown endpoints use [`RateLimitConfig::default`], the US production
     /// default. See `docs/rate-limits.md` for the regional tables and fallback
-    /// policy. Clones of the built client share the resulting limiter.
-    /// Calling this replaces any shared limiter previously installed with
+    /// policy. This override creates an independent budget and reserve policy,
+    /// shared by clones of the built client, and uses the origin's
+    /// shared admission history and cooldown where applicable.
+    /// Calling this replaces any limiter previously installed with
     /// [`ClientBuilder::rate_limiter`]. If [`ClientBuilder::max_exit_reserve`]
     /// was set, that maximum is applied after this config at build; otherwise
     /// the config's own maximum exit reserve (default 50) applies. The
@@ -206,14 +216,16 @@ impl ClientBuilder {
     /// [`ClientBuilder::max_exit_reserve`].
     pub fn rate_limits(mut self, config: RateLimitConfig) -> Self {
         self.rate_limit_config = config;
+        self.use_default_policy = false;
         self.rate_limiter = None;
         self
     }
 
     /// Uses an existing shared limiter for this client.
     ///
-    /// Pass clones of one [`RateLimiter`] to share the provider budgets across
-    /// multiple clients and threads. A shared limiter keeps its own configured
+    /// Pass clones of one [`RateLimiter`] to share an explicit admission pool
+    /// and policy across clients and threads independently of default
+    /// pool selection. A shared limiter keeps its own configured
     /// exit-reserve maximum and is never mutated by
     /// [`ClientBuilder::max_exit_reserve`] or [`ClientBuilder::rate_limits`].
     /// This setting takes precedence over `rate_limits` and `max_exit_reserve`;
@@ -227,6 +239,9 @@ impl ClientBuilder {
 
     /// Sets the maximum exit reserve for the limiter this builder creates.
     ///
+    /// Setting a maximum explicitly selects an independent reserve policy,
+    /// unless an existing limiter is installed with [`ClientBuilder::rate_limiter`].
+    /// Non-loopback deployments continue to share their origin's admission history.
     /// The default maximum is the one in the rate-limit config, which is
     /// `RateLimitConfig::default().max_exit_reserve()` (50), including the
     /// regional and default configurations. The value is applied at build
@@ -251,13 +266,13 @@ impl ClientBuilder {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when the request timeout, response
-    /// limit, token polling interval, or token wait timeout is zero, when the
-    /// admission timeout (explicit or defaulted from the request timeout) is
-    /// zero or cannot be represented on the monotonic clock, when a supplied
-    /// existing access token is empty or contains characters outside visible
-    /// ASCII, when the builder-created limiter's configured maximum exit
-    /// reserve is below its configured exit reserve, or when TLS/HTTP client
-    /// setup fails.
+    /// limit, or token polling interval is zero, when the admission timeout
+    /// (explicit or defaulted from the request timeout) is zero or cannot be
+    /// represented on the monotonic clock, when the token wait timeout is zero
+    /// or cannot be represented on the monotonic clock, when a supplied existing
+    /// access token is not exactly 32 hexadecimal ASCII characters, when
+    /// the builder-created limiter's configured maximum exit reserve is below
+    /// its configured exit reserve, or when TLS/HTTP client setup fails.
     pub fn build(self) -> Result<Client, Error> {
         if self.request_timeout.is_zero() {
             return Err(Error::Configuration(
@@ -284,7 +299,11 @@ impl ClientBuilder {
                 ConfigurationError::InvalidTokenPollInterval,
             ));
         }
-        if self.token_wait_timeout.is_zero() {
+        if self.token_wait_timeout.is_zero()
+            || tokio::time::Instant::now()
+                .checked_add(self.token_wait_timeout)
+                .is_none()
+        {
             return Err(Error::Configuration(
                 ConfigurationError::InvalidTokenWaitDuration,
             ));
@@ -305,7 +324,16 @@ impl ClientBuilder {
                     .with_max_exit_reserve(max_exit_reserve)?,
                 None => self.rate_limit_config,
             };
-            RateLimiter::new(config)
+            if let Some(origin) = self.endpoints.rate_pool_origin() {
+                let deployment = if self.use_default_policy && self.max_exit_reserve.is_none() {
+                    self.endpoints.region().zip(self.endpoints.environment())
+                } else {
+                    None
+                };
+                RateLimiter::for_origin(origin, deployment, config)
+            } else {
+                RateLimiter::new(config)
+            }
         };
         let http = build_http_client(self.request_timeout)?;
         Ok(Client {
@@ -323,5 +351,230 @@ impl ClientBuilder {
             token_poll_interval: self.token_poll_interval,
             rate_limiter,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{Environment, RateLimitKind, Region};
+
+    fn deployment_builder(region: Region, environment: Environment) -> ClientBuilder {
+        let credentials = Credentials::new("fixture-key", "fixture-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must be valid: {error}"));
+        let endpoints = Endpoints::new(region, environment)
+            .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"));
+        ClientBuilder::new(credentials, endpoints)
+    }
+
+    fn custom_builder(base: &str) -> ClientBuilder {
+        let credentials = Credentials::new("fixture-key", "fixture-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must be valid: {error}"));
+        let endpoints = Endpoints::custom(base)
+            .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"));
+        ClientBuilder::new(credentials, endpoints)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn independent_clients_share_default_deployment_pool_and_cooldown() {
+        let environment = Environment::Production;
+        let first = deployment_builder(Region::Jp, environment)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        let limit = first.rate_limiter.config().auth();
+        for _ in 0..limit.max_requests() {
+            assert!(first.rate_limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        }
+        first.rate_limiter.apply_cooldown(Duration::from_secs(20));
+        drop(first);
+
+        let rebuilt = deployment_builder(Region::Jp, environment)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert!(
+            rebuilt
+                .rate_limiter
+                .try_acquire(RateLimitKind::Auth)
+                .is_err()
+        );
+        assert!(
+            rebuilt
+                .rate_limiter
+                .try_acquire(RateLimitKind::MarketData)
+                .is_err()
+        );
+
+        for isolated in [
+            deployment_builder(Region::Jp, Environment::Test),
+            deployment_builder(Region::Hk, environment),
+            deployment_builder(Region::Jp, environment).rate_limiter(RateLimiter::new(
+                RateLimitConfig::for_region(Region::Jp, environment),
+            )),
+        ] {
+            let client = isolated
+                .build()
+                .unwrap_or_else(|error| panic!("isolated client must build: {error}"));
+            assert!(client.rate_limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        }
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert!(
+            rebuilt
+                .rate_limiter
+                .try_acquire(RateLimitKind::Auth)
+                .is_ok()
+        );
+        assert!(
+            rebuilt
+                .rate_limiter
+                .try_acquire(RateLimitKind::MarketData)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn alias_and_override_policies_share_origin_history_and_cooldown() {
+        let environment = Environment::Production;
+        let za = deployment_builder(Region::Za, environment)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert_eq!(
+            za.rate_limiter.config().auth().window(),
+            Duration::from_secs(10)
+        );
+        for _ in 0..za.rate_limiter.config().auth().max_requests() {
+            assert!(za.rate_limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        }
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(za.rate_limiter.try_acquire(RateLimitKind::Auth).is_ok());
+
+        let au = deployment_builder(Region::Au, environment)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert_eq!(
+            au.rate_limiter.config().auth().window(),
+            Duration::from_secs(30)
+        );
+        let refusal = au
+            .rate_limiter
+            .try_acquire(RateLimitKind::Auth)
+            .expect_err("shared origin must retain attempts from the shorter policy");
+        assert_eq!(refusal.retry_after, Duration::from_secs(19));
+
+        let override_config = RateLimitConfig::for_region(Region::Au, environment).with_auth(
+            crate::RateLimit::new(1, Duration::from_secs(5))
+                .unwrap_or_else(|error| panic!("fixture rate must be valid: {error}")),
+        );
+        let explicit_rate = deployment_builder(Region::Au, environment)
+            .rate_limiter(RateLimiter::new(override_config))
+            .rate_limits(override_config)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        let refused = explicit_rate
+            .rate_limiter
+            .try_acquire(RateLimitKind::Auth)
+            .expect_err("override must respect an alias's prior attempt");
+        assert_eq!(refused.retry_after, Duration::from_secs(5));
+
+        let explicit_reserve = deployment_builder(Region::Au, environment)
+            .max_exit_reserve(10)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        explicit_reserve
+            .set_exit_reserve(10)
+            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+        assert_eq!(explicit_reserve.rate_limiter.config().exit_reserve(), 10);
+        assert_eq!(au.rate_limiter.config().exit_reserve(), 0);
+        assert_eq!(za.rate_limiter.config().exit_reserve(), 0);
+        let refused = explicit_reserve
+            .rate_limiter
+            .try_acquire(RateLimitKind::Auth)
+            .expect_err("reserve override must share prior attempts");
+        assert_eq!(refused.retry_after, Duration::from_secs(19));
+
+        za.rate_limiter.apply_cooldown(Duration::from_secs(40));
+        for client in [au, explicit_rate, explicit_reserve] {
+            let refused = client
+                .rate_limiter
+                .try_acquire(RateLimitKind::MarketData)
+                .expect_err("a new policy cannot bypass a shared cooldown");
+            assert_eq!(refused.reason, crate::RateLimitReason::ProviderCooldown);
+        }
+        assert!(
+            deployment_builder(Region::Au, Environment::Test)
+                .build()
+                .unwrap_or_else(|error| panic!("fixture client must build: {error}"))
+                .rate_limiter
+                .try_acquire(RateLimitKind::MarketData)
+                .is_ok()
+        );
+        tokio::time::advance(Duration::from_secs(40)).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn custom_https_origins_use_shared_history_with_separate_policy() {
+        let unknown = custom_builder("https://rest.fixture.test/v1")
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        let limit = unknown.rate_limiter.config().auth();
+        for _ in 0..limit.max_requests() {
+            assert!(
+                unknown
+                    .rate_limiter
+                    .try_acquire(RateLimitKind::Auth)
+                    .is_ok()
+            );
+        }
+        let normalized_alias = custom_builder("https://REST.fixture.test:443/v2/")
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert!(
+            normalized_alias
+                .rate_limiter
+                .try_acquire(RateLimitKind::Auth)
+                .is_err()
+        );
+        let other_port = custom_builder("https://rest.fixture.test:444/v1")
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert!(
+            other_port
+                .rate_limiter
+                .try_acquire(RateLimitKind::Auth)
+                .is_ok()
+        );
+
+        let known = custom_builder("https://api.webull.com.my/custom")
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        known.rate_limiter.apply_cooldown(Duration::from_secs(20));
+        let built_in = deployment_builder(Region::My, Environment::Production)
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        assert_eq!(
+            built_in.rate_limiter.config().auth().window(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            known.rate_limiter.config().auth().window(),
+            Duration::from_secs(10)
+        );
+        let refused = built_in
+            .rate_limiter
+            .try_acquire(RateLimitKind::MarketData)
+            .expect_err("custom HTTPS alias must share built-in origin cooldown");
+        assert_eq!(refused.reason, crate::RateLimitReason::ProviderCooldown);
+
+        let fixture = custom_builder("http://localhost:1234/")
+            .build()
+            .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+        fixture.rate_limiter.apply_cooldown(Duration::from_secs(20));
+        assert!(
+            custom_builder("http://localhost:1234/")
+                .build()
+                .unwrap_or_else(|error| panic!("fixture client must build: {error}"))
+                .rate_limiter
+                .try_acquire(RateLimitKind::MarketData)
+                .is_ok()
+        );
     }
 }

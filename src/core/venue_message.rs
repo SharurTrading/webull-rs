@@ -7,7 +7,8 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-/// A provider-supplied explanation or message.
+/// Untrusted text supplied in a provider response, such as an error code,
+/// request identifier, or explanation.
 ///
 /// The text is untrusted remote input and may echo request data. Its `Debug`
 /// and `Display` implementations are redacted. The backing text is zeroized
@@ -30,6 +31,12 @@ impl VenueMessage {
     #[must_use]
     pub fn expose_sensitive_text(&self) -> &str {
         self.0.as_str()
+    }
+}
+
+impl PartialEq<str> for VenueMessage {
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_str() == other
     }
 }
 

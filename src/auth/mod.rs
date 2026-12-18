@@ -13,5 +13,5 @@ pub(crate) use signing::{
     HEADER_SIGNATURE_VERSION, HEADER_TIMESTAMP, SIGNATURE_ALGORITHM, SIGNATURE_VERSION,
     SigningInputs, canonical_query, sign,
 };
-pub use token::{AccessToken, ApiConfig, Authentication, TokenStatus};
+pub use token::{AccessToken, ApiConfig, Authentication, TokenStatus, UnknownTokenStatus};
 pub(crate) use token::{decode_config, decode_token, encode_token_request, is_valid_token_value};

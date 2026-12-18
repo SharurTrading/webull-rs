@@ -21,20 +21,21 @@ pub struct Credentials {
 impl Credentials {
     /// Creates credentials from a Webull app key and app secret.
     ///
+    /// The values are borrowed and validated before they are copied into
+    /// zeroizing storage. A rejected value is left with the caller.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when either value is empty, has
     /// leading or trailing whitespace, or contains control characters. The app
     /// key must consist only of visible ASCII characters, because it is sent
     /// as an HTTP header value.
-    pub fn new(app_key: impl Into<String>, app_secret: impl Into<String>) -> Result<Self, Error> {
-        let app_key = SecretString::from(app_key.into());
-        let app_secret = SecretString::from(app_secret.into());
-        validate_field(CredentialField::AppKey, app_key.expose_secret())?;
-        validate_field(CredentialField::AppSecret, app_secret.expose_secret())?;
+    pub fn new(app_key: &str, app_secret: &str) -> Result<Self, Error> {
+        validate_field(CredentialField::AppKey, app_key)?;
+        validate_field(CredentialField::AppSecret, app_secret)?;
         Ok(Self {
-            app_key,
-            app_secret,
+            app_key: SecretString::from(app_key),
+            app_secret: SecretString::from(app_secret),
         })
     }
 
@@ -124,5 +125,22 @@ mod tests {
             .unwrap_or_else(|error| panic!("internal secret whitespace must be accepted: {error}"));
         assert_eq!(credentials.app_key(), "synthetic-key");
         assert_eq!(credentials.app_secret(), "secret with internal spaces");
+    }
+
+    #[test]
+    fn credentials_new_borrows_values_and_leaves_rejected_values_with_the_caller() {
+        let app_key = "invalid key".to_owned();
+        let app_secret = "synthetic-secret".to_owned();
+        let error = Credentials::new(&app_key, &app_secret)
+            .err()
+            .unwrap_or_else(|| panic!("invalid app key must be rejected"));
+        assert!(matches!(
+            error,
+            Error::Configuration(ConfigurationError::InvalidCredential(
+                CredentialField::AppKey
+            ))
+        ));
+        assert_eq!(app_key, "invalid key");
+        assert_eq!(app_secret, "synthetic-secret");
     }
 }

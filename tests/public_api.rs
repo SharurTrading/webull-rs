@@ -99,8 +99,26 @@ fn auth_limiter(max_requests: usize, window: Duration) -> RateLimiter {
     RateLimiter::new(RateLimitConfig::default().with_auth(limit))
 }
 
+fn assert_configuration_error(
+    builder: webull_client::ClientBuilder,
+    expected: ConfigurationError,
+    context: &str,
+) {
+    let error = builder
+        .build()
+        .err()
+        .unwrap_or_else(|| panic!("{context} must be rejected"));
+    assert!(
+        matches!(&error, Error::Configuration(observed) if *observed == expected),
+        "{context}: expected {expected:?}, got {error:?}"
+    );
+}
+
 fn expect_signed_headers(when: httpmock::When, access_token: bool) -> httpmock::When {
-    expect_signed_headers_with_token(when, access_token.then_some("synthetic-token"))
+    expect_signed_headers_with_token(
+        when,
+        access_token.then_some("01230123012301230123012301230123"),
+    )
 }
 
 fn expect_signed_headers_with_token(
@@ -136,7 +154,7 @@ fn token_status_normal_predicate_checks_the_provider_status_only() {
     assert!(!TokenStatus::Pending.is_normal());
     assert!(!TokenStatus::Invalid.is_normal());
     assert!(!TokenStatus::Expired.is_normal());
-    assert!(!TokenStatus::Unknown("FUTURE_STATE".to_owned()).is_normal());
+    assert!(!TokenStatus::Unknown("FUTURE_STATE".to_owned().into()).is_normal());
 }
 
 #[test]
@@ -193,7 +211,7 @@ async fn authenticate_runs_config_create_and_check_then_installs_token() {
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "PENDING"
             }));
@@ -203,9 +221,9 @@ async fn authenticate_runs_config_create_and_check_then_installs_token() {
         .mock_async(|when, then| {
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/check"), false);
             when.header("content-type", "application/json")
-                .json_body(json!({"token": "synthetic-token"}));
+                .json_body(json!({"token": "01230123012301230123012301230123"}));
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -253,9 +271,9 @@ async fn authenticate_reuses_existing_token_without_checking_pending() {
         .mock_async(|when, then| {
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json")
-                .json_body(json!({"token": "existing-token"}));
+                .json_body(json!({"token": "12341234123412341234123412341234"}));
             then.status(200).json_body(json!({
-                "token": "existing-token",
+                "token": "12341234123412341234123412341234",
                 "expires": "1735689600000",
                 "status": "NORMAL"
             }));
@@ -263,7 +281,7 @@ async fn authenticate_reuses_existing_token_without_checking_pending() {
         .await;
 
     let client = fixture_client_builder(&server)
-        .existing_access_token("existing-token")
+        .existing_access_token("12341234123412341234123412341234")
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
     let authentication = client
@@ -316,7 +334,7 @@ async fn authenticate_reports_unusable_invalid_token_without_polling() {
         .mock_async(|when, then| {
             when.method(POST).path("/auth/tokens/create");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "INVALID"
             }));
@@ -354,7 +372,7 @@ async fn authenticate_times_out_while_token_remains_pending() {
         .mock_async(|when, then| {
             when.method(POST).path("/auth/tokens/create");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "PENDING"
             }));
@@ -364,42 +382,164 @@ async fn authenticate_times_out_while_token_remains_pending() {
         .mock_async(|when, then| {
             when.method(POST).path("/auth/tokens/check");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "PENDING"
             }));
         })
         .await;
 
-    // Controlled Tokio time is not usable for this flow: pausing the runtime
-    // while reqwest/httpmock perform HTTP I/O lets the runtime auto-advance to
-    // the HTTP request timeout. A generous wait window and a larger Auth
-    // budget keep the pending-token timeout path observable without flaking;
-    // the poll interval is shorter than the wait window so checks occur
-    // before the deadline.
+    // Let the synthetic venue observe a check before pausing Tokio time.
+    // Advance the verification deadline explicitly while the HTTP request
+    // timeout remains in the future.
+    let wait_timeout = Duration::from_secs(60);
     let limiter = auth_limiter(100, Duration::from_secs(30));
     let client = fixture_client_builder(&server)
         .rate_limiter(limiter)
-        .token_poll_interval(Duration::from_millis(10))
-        .token_wait_timeout(Duration::from_millis(100))
+        .request_timeout(Duration::from_secs(120))
+        .token_poll_interval(Duration::from_millis(1))
+        .token_wait_timeout(wait_timeout)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    let authentication = client.authenticate();
+    tokio::pin!(authentication);
+    tokio::select! {
+        outcome = &mut authentication => panic!("authentication ended before a check: {outcome:?}"),
+        () = async {
+            while check.calls_async().await == 0 {
+                tokio::task::yield_now().await;
+            }
+        } => {}
+    }
+    tokio::time::pause();
+    tokio::time::advance(wait_timeout).await;
+    let error = authentication
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("pending token must time out"));
+    tokio::time::resume();
+    assert!(matches!(
+        &error,
+        Error::TokenWaitTimeout {
+            timeout,
+            last_status: TokenStatus::Pending,
+            token,
+            ..
+        } if *timeout == wait_timeout
+            && token.status() == &TokenStatus::Pending
+            && token.expose_sensitive_token() == "01230123012301230123012301230123"
+    ));
+    assert!(!format!("{error}").contains("01230123012301230123012301230123"));
+    assert!(!format!("{error:?}").contains("01230123012301230123012301230123"));
+    assert_eq!(client.token_status(), None);
+    config.assert_async().await;
+    create.assert_async().await;
+    assert!(check.calls_async().await >= 1);
+}
+
+#[tokio::test]
+async fn token_check_failure_returns_created_token_and_allows_reuse_on_retry() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            let _ = expect_signed_headers(when.method(GET).path("/openapi/config"), false);
+            then.status(200)
+                .json_body(json!({"token_check_enabled": true}));
+        })
+        .await;
+    let create_pending = server
+        .mock_async(|when, then| {
+            let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
+            when.header("content-type", "application/json").body("{}");
+            then.status(200).json_body(json!({
+                "token": "23452345234523452345234523452345",
+                "expires_at": 1_735_689_600_000_u64,
+                "status": "PENDING"
+            }));
+        })
+        .await;
+    let check_failure = server
+        .mock_async(|when, then| {
+            let when = expect_signed_headers(when.method(POST).path("/auth/tokens/check"), false);
+            when.header("content-type", "application/json")
+                .json_body(json!({"token": "23452345234523452345234523452345"}));
+            then.status(500)
+                .header("x-request-id", "check-request-123")
+                .json_body(json!({
+                    "error_code": "CHECK_FAILED",
+                    "message": "synthetic check failure"
+                }));
+        })
+        .await;
+    let create_reused = server
+        .mock_async(|when, then| {
+            let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
+            when.header("content-type", "application/json")
+                .json_body(json!({"token": "23452345234523452345234523452345"}));
+            then.status(200).json_body(json!({
+                "token": "23452345234523452345234523452345",
+                "expires_at": 1_735_689_600_000_u64,
+                "status": "NORMAL"
+            }));
+        })
+        .await;
+
+    let client = fixture_client_builder(&server)
+        .token_poll_interval(Duration::from_millis(1))
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
     let error = client
         .authenticate()
         .await
         .err()
-        .unwrap_or_else(|| panic!("pending token must time out"));
-    assert!(matches!(
-        error,
-        Error::TokenWaitTimeout {
-            last_status: TokenStatus::Pending,
-            ..
-        }
-    ));
+        .unwrap_or_else(|| panic!("failed check must fail authentication"));
     assert_eq!(client.token_status(), None);
-    config.assert_async().await;
-    create.assert_async().await;
-    assert!(check.calls_async().await >= 1);
+
+    let recovered_token = match &error {
+        Error::TokenCheckFailed { token, source, .. } => {
+            assert_eq!(token.status(), &TokenStatus::Pending);
+            assert_eq!(
+                token.expose_sensitive_token(),
+                "23452345234523452345234523452345"
+            );
+            assert!(matches!(
+                source.as_ref(),
+                Error::Http {
+                    operation: "check_token",
+                    status: 500,
+                    error_code: Some(code),
+                    request_id: Some(request_id),
+                    ..
+                } if code == "CHECK_FAILED" && request_id == "check-request-123"
+            ));
+            token.expose_sensitive_token()
+        }
+        other => panic!("check failure must retain the created token: {other:?}"),
+    };
+    assert!(!format!("{error}").contains("23452345234523452345234523452345"));
+    assert!(!format!("{error:?}").contains("23452345234523452345234523452345"));
+
+    let retry = fixture_client_builder(&server)
+        .existing_access_token(recovered_token)
+        .build()
+        .unwrap_or_else(|error| panic!("retry client must build: {error}"));
+    let authentication = retry
+        .authenticate()
+        .await
+        .unwrap_or_else(|error| panic!("reused token authentication must succeed: {error}"));
+    let token = authentication
+        .token()
+        .unwrap_or_else(|| panic!("retry must install the reused token"));
+    assert_eq!(token.status(), &TokenStatus::Normal);
+    assert_eq!(
+        token.expose_sensitive_token(),
+        "23452345234523452345234523452345"
+    );
+    assert_eq!(retry.token_status(), Some(TokenStatus::Normal));
+    assert_eq!(config.calls_async().await, 2);
+    assert_eq!(create_pending.calls_async().await, 1);
+    assert_eq!(check_failure.calls_async().await, 1);
+    assert_eq!(create_reused.calls_async().await, 1);
 }
 
 #[tokio::test]
@@ -417,7 +557,7 @@ async fn authenticate_refuses_expired_normal_token_without_installing_it() {
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_699_999_999_000_u64,
                 "status": "NORMAL"
             }));
@@ -475,10 +615,15 @@ async fn authenticate_does_not_install_a_provider_token_that_cannot_be_sent() {
         .unwrap_or_else(|| panic!("unsendable provider token must be refused"));
     assert!(matches!(
         error,
-        Error::Decode {
+        Error::HttpDecode {
+            operation: "create_token",
+            status: 200,
+            source,
+            ..
+        } if matches!(source.as_ref(), Error::Decode {
             operation: "create_token",
             failure: DecodeFailure::InvalidField("token"),
-        }
+        })
     ));
     assert_eq!(client.token_status(), None);
     config.assert_async().await;
@@ -510,7 +655,7 @@ async fn authenticate_refreshes_an_expired_installed_token_without_sending_it() 
             );
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "first-token",
+                "token": "34563456345634563456345634563456",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -536,7 +681,7 @@ async fn authenticate_refreshes_an_expired_installed_token_without_sending_it() 
             );
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "second-token",
+                "token": "45674567456745674567456745674567",
                 "expires_at": 1_767_225_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -605,7 +750,7 @@ async fn signed_request_refuses_an_installed_token_after_expiry_without_sending(
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -673,7 +818,7 @@ async fn token_expiring_during_local_preparation_is_refused_before_send_and_refu
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "synthetic-token",
+                "token": "01230123012301230123012301230123",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -766,7 +911,7 @@ async fn clear_access_token_removes_installed_token_and_pending_hint() {
         .mock_async(|when, then| {
             let _ = expect_signed_headers_with_token(
                 when.method(GET).path("/openapi/config"),
-                Some("existing-token"),
+                Some("12341234123412341234123412341234"),
             );
             then.status(200)
                 .json_body(json!({"token_check_enabled": true}));
@@ -776,9 +921,9 @@ async fn clear_access_token_removes_installed_token_and_pending_hint() {
         .mock_async(|when, then| {
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json")
-                .body(r#"{"token":"existing-token"}"#);
+                .body(r#"{"token":"12341234123412341234123412341234"}"#);
             then.status(200).json_body(json!({
-                "token": "existing-token",
+                "token": "12341234123412341234123412341234",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -789,7 +934,7 @@ async fn clear_access_token_removes_installed_token_and_pending_hint() {
             let when = expect_signed_headers(when.method(POST).path("/auth/tokens/create"), false);
             when.header("content-type", "application/json").body("{}");
             then.status(200).json_body(json!({
-                "token": "new-token",
+                "token": "56785678567856785678567856785678",
                 "expires_at": 1_735_689_600_000_u64,
                 "status": "NORMAL"
             }));
@@ -797,7 +942,7 @@ async fn clear_access_token_removes_installed_token_and_pending_hint() {
         .await;
 
     let client = fixture_client_builder(&server)
-        .existing_access_token("existing-token")
+        .existing_access_token("12341234123412341234123412341234")
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
     client
@@ -999,10 +1144,15 @@ async fn config_decode_requires_the_token_check_flag() {
         .unwrap_or_else(|| panic!("missing flag must fail decoding"));
     assert!(matches!(
         error,
-        Error::Decode {
+        Error::HttpDecode {
             operation: "config",
+            status: 200,
+            source,
             ..
-        }
+        } if matches!(source.as_ref(), Error::Decode {
+            operation: "config",
+            failure: DecodeFailure::MissingField("token_check_enabled"),
+        })
     ));
     config.assert_async().await;
 }
@@ -1627,97 +1777,94 @@ fn effective_exit_reserve_is_bounded_by_order_mutation_limit() {
     ));
 }
 
-#[tokio::test]
-async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(
-        Client::builder(credentials, remote_endpoints())
-            .request_timeout(Duration::ZERO)
-            .build()
-            .is_err()
+#[test]
+fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .request_timeout(Duration::ZERO),
+        ConfigurationError::InvalidRequestTimeout,
+        "zero request timeout",
     );
-
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(
-        Client::builder(credentials, remote_endpoints())
-            .response_limit(0)
-            .build()
-            .is_err()
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints()).response_limit(0),
+        ConfigurationError::InvalidResponseLimit,
+        "zero response limit",
     );
-
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(
-        Client::builder(credentials, remote_endpoints())
-            .token_poll_interval(Duration::ZERO)
-            .build()
-            .is_err()
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .token_poll_interval(Duration::ZERO),
+        ConfigurationError::InvalidTokenPollInterval,
+        "zero token poll interval",
     );
-
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(
-        Client::builder(credentials, remote_endpoints())
-            .token_wait_timeout(Duration::ZERO)
-            .build()
-            .is_err()
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .token_wait_timeout(Duration::ZERO),
+        ConfigurationError::InvalidTokenWaitDuration,
+        "zero token wait timeout",
     );
-
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(
-        Client::builder(credentials, remote_endpoints())
-            .existing_access_token(" padded ")
-            .build()
-            .is_err()
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .token_wait_timeout(Duration::MAX),
+        ConfigurationError::InvalidTokenWaitDuration,
+        "unrepresentable token wait timeout",
     );
-
-    for token in ["", "existing token", "t\u{00f6}ken"] {
-        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-            .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-        assert!(
-            Client::builder(credentials, remote_endpoints())
-                .existing_access_token(token)
-                .build()
-                .is_err(),
-            "token {token:?} must be rejected"
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .existing_access_token(" padded "),
+        ConfigurationError::InvalidExistingToken,
+        "padded existing access token",
+    );
+    for token in [
+        "",
+        "existing token",
+        "t\u{00f6}ken",
+        "0123012301230123012301230123012",
+        "012301230123012301230123012301230",
+        "0123012301230123012301230123012g",
+    ] {
+        assert_configuration_error(
+            Client::builder(synthetic_credentials(), remote_endpoints())
+                .existing_access_token(token),
+            ConfigurationError::InvalidExistingToken,
+            &format!("existing access token {token:?}"),
         );
     }
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .admission_timeout(Duration::ZERO),
+        ConfigurationError::InvalidAdmissionTimeout,
+        "zero admission timeout",
+    );
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints())
+            .admission_timeout(Duration::MAX),
+        ConfigurationError::InvalidAdmissionTimeout,
+        "unrepresentable admission timeout",
+    );
+    assert_configuration_error(
+        Client::builder(synthetic_credentials(), remote_endpoints()).request_timeout(Duration::MAX),
+        ConfigurationError::InvalidAdmissionTimeout,
+        "unrepresentable defaulted admission timeout",
+    );
+}
 
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(matches!(
-        Client::builder(credentials, remote_endpoints())
-            .admission_timeout(Duration::ZERO)
-            .build(),
-        Err(Error::Configuration(
-            ConfigurationError::InvalidAdmissionTimeout
-        ))
-    ));
+#[tokio::test]
+async fn unrepresentable_token_wait_timeout_fails_build_before_any_network_request() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled": true}));
+        })
+        .await;
 
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(matches!(
-        Client::builder(credentials, remote_endpoints())
-            .admission_timeout(Duration::MAX)
-            .build(),
-        Err(Error::Configuration(
-            ConfigurationError::InvalidAdmissionTimeout
-        ))
-    ));
-
-    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
-        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
-    assert!(matches!(
-        Client::builder(credentials, remote_endpoints())
-            .request_timeout(Duration::MAX)
-            .build(),
-        Err(Error::Configuration(
-            ConfigurationError::InvalidAdmissionTimeout
-        ))
-    ));
+    assert_configuration_error(
+        fixture_client_builder(&server).token_wait_timeout(Duration::MAX),
+        ConfigurationError::InvalidTokenWaitDuration,
+        "unrepresentable token wait timeout",
+    );
+    assert_eq!(config.calls_async().await, 0);
 }
 
 #[test]

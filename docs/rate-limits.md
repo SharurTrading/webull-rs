@@ -59,15 +59,30 @@ start of the window, and capacity returns as older admissions age out.
 
 Admission is the accounting point:
 
-- A `RateLimiter` counts admissions shared across its clones. Client clones
-  share the limiter created or installed by the builder. Separate limiter
-  instances, and separate processes, do not coordinate with each other; to
-  share a budget, pass clones of one `RateLimiter` to
-  `ClientBuilder::rate_limiter`.
+- A `RateLimiter` counts admissions shared across its clones. Independently
+  built clients targeting the same normalized REST origin draw from one
+  process pool. This includes AU/ZA, US/BR/MX production, and BR/MX test origin
+  aliases. Distinct production and test origins have independent pools. Custom
+  HTTPS base paths and default-port aliases share the same physical origin's
+  history, including a matching built-in origin, without inferring regional
+  rate defaults. Unknown origins also share a pool by their physical origin.
+  The process retains admissions and cooldown evidence for each configured
+  origin even when clients disconnect or are rebuilt. Each policy evaluates
+  shared history against its own rolling windows, limits and exit reserve.
+  Exact loopback fixture endpoints have private pools by default. A caller can use an explicit
+  `ClientBuilder::rate_limiter` to select a particular pool. Separate processes
+  have independent budgets.
+- Process pools retain history for at least the largest published default
+  window (60 seconds) and extend retention when a configured policy needs a
+  longer window. If a new policy's longer window overlaps history already
+  discarded under earlier retention, admission waits until that history
+  becomes irrelevant. A direct probe reports
+  `RateLimitReason::HistoryUnavailable` with the required delay. Queued
+  requests respect their admission deadlines during that delay.
 - Admission is first-in-first-out within each admission class. A direct
-  `try_acquire`/`try_acquire_exit` probe refuses with
-  `RateLimitReason::QueueBusy` while a waiter of the same class is queued, so it
-  cannot overtake queued work.
+  `try_acquire`/`try_acquire_exit` probe refuses while a waiter of the same
+  class is queued, so it cannot overtake queued work. The reason in the absence
+  of a provider cooldown is `RateLimitReason::QueueBusy`.
 - Signed requests wait for admission with a deadline, using the admission
   timeout (the request timeout by default, or
   `ClientBuilder::admission_timeout`). If the deadline expires before
@@ -80,10 +95,17 @@ Admission is the accounting point:
   and re-anchors it at the commit instant, so the rolling window is measured
   from the commit/send boundary rather than from an early admission. Direct
   `try_acquire`/`try_acquire_exit` probes remain admission-instant.
+- `RateLimiter::apply_cooldown` installs a provider `Retry-After` delay on the
+  entire pool, including exit requests. A longer active cooldown takes
+  precedence. Queued requests remain deadline-aware, and unsent permits are
+  checked again at commit. This is a conservative local response to the
+  provider's evidence since the AU documentation does not establish a scope
+  for every throttle response.
 - The client never retries a request automatically, including after admission
   refusal, a deadline, a transport failure, or a provider error. `retry_after`
-  on a refusal is an advisory rolling-window delay; it reserves no capacity and
-  estimates no queue drain time.
+  on a refusal accounts for the provider cooldown, rolling-window wait, and
+  unavailable history delay; it reserves no capacity and estimates no queue
+  drain time.
 
 `RateLimit` admission is not a provider guarantee. If the provider returns HTTP
 429 or otherwise reports a limit, back off in the caller and re-read the current
@@ -97,19 +119,31 @@ changed.
 
 - When `Endpoints` was built with `Endpoints::new(region, environment)`, the
   builder starts from `RateLimitConfig::for_region(region, environment)` for
-  that region and environment.
+  that region and environment. Default builds share history across the origin
+  and environment. They share an exit reserve policy with default builds for
+  their region.
 - When `Endpoints::custom(...)` is used (fixtures or a custom deployment), the
-  builder starts from `RateLimitConfig::default()`, the US production defaults.
-- `ClientBuilder::rate_limits(config)` is a full override, not a merge: it
-  replaces the selected regional defaults with `config`. Build the replacement
+  builder starts from `RateLimitConfig::default()`, the US production defaults,
+  and creates an independent policy over the shared HTTPS origin's admission
+  history or a private loopback pool. Custom endpoint configuration has no
+  region or environment metadata and uses the documented fallback policy.
+- `ClientBuilder::rate_limits(config)` replaces the selected regional defaults
+  with an explicit budget and reserve policy while sharing the
+  origin's admission history and cooldown. Build the replacement
   from `RateLimitConfig::for_region(region, environment)` when changing only one
   category, or from `RateLimitConfig::new(...)` for a complete configuration.
+  The `new` arguments are positional (market data, order mutation, order query,
+  authentication); prefer the named `with_*` category setters when transposition
+  is a risk.
 - `ClientBuilder::rate_limiter(shared)` takes precedence over the builder's
   regional defaults, `.rate_limits(...)`, and `.max_exit_reserve(...)`. The
   shared limiter keeps its own budgets and maximum exit reserve and is never
   mutated by the builder. Calling `.rate_limits(...)` after `.rate_limiter(...)`
-  replaces the shared limiter with a private one; calling `.rate_limiter(...)`
-  after `.rate_limits(...)` makes the shared limiter authoritative.
+  replaces the supplied limiter with a builder-created policy over the default
+  deployment pool where applicable. Calling `.rate_limiter(...)` after
+  `.rate_limits(...)` makes the supplied limiter authoritative.
+- Setting `ClientBuilder::max_exit_reserve(...)` also selects an independent
+  reserve policy while preserving the shared origin's admissions and cooldown.
 - `RateLimitConfig::default()` is the US production defaults (`60/60s` market
   data, `600/60s` order mutation, `2/2s` order query, `10/10s` auth) used for
   custom/unknown endpoints. It is a policy fallback, not a claim about any
@@ -299,7 +333,7 @@ exit-class admissions may use the full order-mutation limit.
   the client never silently clamps it. Lowering the maximum below the current
   reserve is also rejected, and changing the order-mutation limit below the
   current reserve is rejected.
-- `ClientBuilder::max_exit_reserve(value)` applies to the private limiter the
+- `ClientBuilder::max_exit_reserve(value)` applies to the reserve policy the
   builder creates, after `.rate_limits(config)`. If the config already carries
   a reserve above `value`, `build` fails rather than clamping; if the builder
   maximum is unset, the config's own maximum survives (normally the default

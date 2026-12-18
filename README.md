@@ -48,6 +48,18 @@ markers, the exact fallback scope, gaps, and runtime limits. A shared limiter
 passed to `.rate_limiter(...)` keeps its own budgets and exit-reserve cap and
 takes precedence over these builder defaults.
 
+Clients targeting the same REST origin share process-wide attempt history,
+including provider cooldown evidence. Built-in test and production services
+have separate origins. Regional defaults and explicit rate/reserve settings
+retain their own policy against shared history. Custom HTTPS origin aliases
+share that history as well. Supplying `.rate_limiter(...)` selects a caller-owned
+limiter. Loopback fixtures use independent pools by default.
+
+The HTTP client disables retries and idle connection reuse. Transport-owned
+connection task teardown and intermediate sensitive buffers remain under review
+in [issue #2](https://github.com/SharurTrading/webull-rs/issues/2), which blocks
+execution readiness.
+
 ```rust
 use std::time::Duration;
 
@@ -80,6 +92,19 @@ fn main() -> Result<(), webull_client::Error> {
 ```
 
 ## Development and verification
+
+An explicitly invoked AU configuration probe uses credentials from the local
+environment or `.env`.
+
+```sh
+cargo run --example live_auth --features live-tests --locked
+```
+
+To verify or reuse a token, append `-- --authenticate` and supply the existing
+token through caller-owned `WEBULL_ACCESS_TOKEN` storage. The example prints
+only the authentication outcome and expiry, without persisting the token.
+Legacy local token-cache cleanup is tracked in
+[issue #1](https://github.com/SharurTrading/webull-rs/issues/1).
 
 CI runs the full Rust gate set plus Markdown, SPDX, supply-chain, and secret-scan
 checks. The `au-changelog` job compares the latest dated entry in the

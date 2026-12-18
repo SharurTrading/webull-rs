@@ -12,22 +12,12 @@
 //! (`30/60s` market, order mutation, and order query; `10/10s` auth).
 //! [`RateLimitConfig::default`] is the US production default.
 
-use std::time::Duration;
-
-use super::{RateLimit, RateLimitConfig};
+use super::RateLimitConfig;
+use super::limit::{
+    RATE_1_1, RATE_2_2, RATE_10_10, RATE_10_30, RATE_15_1, RATE_30_60, RATE_40_2, RATE_60_60,
+    RATE_150_10, RATE_300_60, RATE_600_60,
+};
 use crate::core::endpoints::{Environment, Region};
-
-const RATE_1_1: RateLimit = RateLimit::trusted(1, Duration::from_secs(1));
-const RATE_2_2: RateLimit = RateLimit::trusted(2, Duration::from_secs(2));
-const RATE_10_10: RateLimit = RateLimit::trusted(10, Duration::from_secs(10));
-const RATE_10_30: RateLimit = RateLimit::trusted(10, Duration::from_secs(30));
-const RATE_15_1: RateLimit = RateLimit::trusted(15, Duration::from_secs(1));
-const RATE_30_60: RateLimit = RateLimit::trusted(30, Duration::from_secs(60));
-const RATE_40_2: RateLimit = RateLimit::trusted(40, Duration::from_secs(2));
-const RATE_60_60: RateLimit = RateLimit::trusted(60, Duration::from_secs(60));
-const RATE_150_10: RateLimit = RateLimit::trusted(150, Duration::from_secs(10));
-const RATE_300_60: RateLimit = RateLimit::trusted(300, Duration::from_secs(60));
-const RATE_600_60: RateLimit = RateLimit::trusted(600, Duration::from_secs(60));
 
 impl RateLimitConfig {
     /// Returns the documented default rate budgets for one built-in Webull
@@ -125,29 +115,32 @@ impl Default for RateLimitConfig {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use super::*;
-    use crate::core::rate::DEFAULT_MAX_EXIT_RESERVE;
+    use crate::core::rate::{DEFAULT_MAX_EXIT_RESERVE, RateLimit};
 
     type Expected = ((usize, u64), (usize, u64), (usize, u64), (usize, u64));
 
+    fn limit(max_requests: usize, seconds: u64) -> RateLimit {
+        RateLimit::new(max_requests, Duration::from_secs(seconds))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
+    }
+
     fn assert_limits(config: RateLimitConfig, expected: Expected) {
         let (market, order, query, auth) = expected;
-        assert_eq!(
-            config.market_data(),
-            RateLimit::trusted(market.0, Duration::from_secs(market.1))
-        );
-        assert_eq!(
-            config.order_mutation(),
-            RateLimit::trusted(order.0, Duration::from_secs(order.1))
-        );
-        assert_eq!(
-            config.order_query(),
-            RateLimit::trusted(query.0, Duration::from_secs(query.1))
-        );
-        assert_eq!(
-            config.auth(),
-            RateLimit::trusted(auth.0, Duration::from_secs(auth.1))
-        );
+        assert_eq!(config.market_data(), limit(market.0, market.1));
+        assert_eq!(config.order_mutation(), limit(order.0, order.1));
+        assert_eq!(config.order_query(), limit(query.0, query.1));
+        assert_eq!(config.auth(), limit(auth.0, auth.1));
+        for kind in [
+            crate::RateLimitKind::MarketData,
+            crate::RateLimitKind::OrderMutation,
+            crate::RateLimitKind::OrderQuery,
+            crate::RateLimitKind::Auth,
+        ] {
+            assert!(config.limit(kind).window() <= super::super::pool::REGIONAL_HISTORY_WINDOW);
+        }
         assert_eq!(config.exit_reserve(), 0);
         assert_eq!(config.max_exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
     }

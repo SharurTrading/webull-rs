@@ -16,15 +16,20 @@
 //! authentication limit, and every test environment other than US and EU uses
 //! the US test defaults. Custom or unknown endpoints use
 //! [`RateLimitConfig::default`], the US production default.
-//! [`ClientBuilder::rate_limits`] fully overrides that selection, and a shared
-//! [`RateLimiter`] owns its own configuration. The effective maximum
+//! Clients targeting the same REST origin share process-wide attempt history
+//! and cooldown evidence. Built-in test and production services have separate
+//! origins. Regional and explicit rate settings retain their own policies against that history.
+//! Callers may supply a separate [`RateLimiter`]. Loopback fixtures have
+//! private admission pools. The effective maximum
 //! exit reserve is bounded by both the configured maximum and the order-mutation
 //! request limit (at most one less than that limit). See `docs/rate-limits.md`
 //! for the regional tables and fallback policy.
 //!
 //! The crate is asynchronous and targets a caller-owned Tokio runtime. It
-//! spawns no background tasks, starts no runtime, and performs no automatic
-//! retries.
+//! starts no runtime. Request transport disables retry policy and idle
+//! HTTP connection reuse. Transport-owned connection task teardown and
+//! intermediate sensitive buffers remain tracked in
+//! [issue #2](https://github.com/SharurTrading/webull-rs/issues/2).
 //!
 //! Webull authenticates each request with an HMAC-SHA256 signature and, when
 //! token checking is enabled for the application, an additional access token
@@ -54,7 +59,7 @@ mod core;
 /// Caller-supplied app key and app secret credentials.
 pub use auth::Credentials;
 /// Provider token types and authentication outcome.
-pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus};
+pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus, UnknownTokenStatus};
 /// Client builder, authenticated operations, and token lifecycle helpers.
 pub use client::{Client, ClientBuilder};
 /// Untrusted provider text retained in errors with redacted formatting.

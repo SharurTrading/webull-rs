@@ -162,7 +162,9 @@ impl fmt::Display for Environment {
 /// A client targets exactly one deployment. Built-in deployments hold the
 /// parsed base [`Url`] and their [`Region`]/[`Environment`] metadata; custom
 /// endpoints created with [`Endpoints::custom`] hold the parsed custom [`Url`]
-/// and report no built-in metadata.
+/// and report no built-in metadata. Equality includes that built-in metadata,
+/// so a custom endpoint and a built-in endpoint with the same base URL are not
+/// equal.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Endpoints {
     api_base: Url,
@@ -248,10 +250,25 @@ impl Endpoints {
         self.api_base.as_str()
     }
 
+    pub(crate) fn rate_pool_origin(&self) -> Option<String> {
+        (!has_loopback_host(&self.api_base)).then(|| self.api_base.origin().ascii_serialization())
+    }
+
     pub(crate) fn url(&self, path: &str) -> Result<Url, Error> {
-        self.api_base
+        let url = self
+            .api_base
             .join(path.trim_start_matches('/'))
-            .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))
+            .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))?;
+        if url.origin() != self.api_base.origin()
+            || !url.path().starts_with(self.api_base.path())
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(Error::Configuration(ConfigurationError::InvalidEndpoint));
+        }
+        Ok(url)
     }
 }
 
@@ -502,23 +519,38 @@ mod tests {
 
     #[test]
     fn custom_endpoints_reject_ambiguous_or_insecure_bases() {
-        for invalid in [
-            "https://user:password@example.test/",
-            "https://example.test/?tenant=secret",
-            "https://example.test/#fragment",
-            "file:///tmp/webull",
-            "https://",
-            "http://gateway.example.test/",
-            "http://127.0.0.1.example.test/",
-        ] {
-            assert!(matches!(
-                Endpoints::custom(invalid),
-                Err(Error::Configuration(
-                    ConfigurationError::InvalidEndpoint
-                        | ConfigurationError::InsecureEndpoint
-                        | ConfigurationError::SensitiveEndpointComponents
-                ))
-            ));
+        let cases = [
+            (
+                "https://user:password@example.test/",
+                ConfigurationError::SensitiveEndpointComponents,
+            ),
+            (
+                "https://example.test/?tenant=secret",
+                ConfigurationError::SensitiveEndpointComponents,
+            ),
+            (
+                "https://example.test/#fragment",
+                ConfigurationError::SensitiveEndpointComponents,
+            ),
+            ("file:///tmp/webull", ConfigurationError::InvalidEndpoint),
+            ("https://", ConfigurationError::InvalidEndpoint),
+            (
+                "http://gateway.example.test/",
+                ConfigurationError::InsecureEndpoint,
+            ),
+            (
+                "http://127.0.0.1.example.test/",
+                ConfigurationError::InsecureEndpoint,
+            ),
+        ];
+        for (invalid, expected) in cases {
+            let error = Endpoints::custom(invalid)
+                .err()
+                .unwrap_or_else(|| panic!("{invalid:?} must be rejected"));
+            assert!(
+                matches!(&error, Error::Configuration(observed) if *observed == expected),
+                "{invalid:?}: expected {expected:?}, got {error:?}"
+            );
         }
     }
 
@@ -534,6 +566,24 @@ mod tests {
             url.as_str(),
             "https://example.test/my%20prefix/openapi/config"
         );
+    }
+
+    #[test]
+    fn resolved_route_cannot_escape_the_configured_deployment_or_base_path() {
+        let endpoints = Endpoints::custom("https://example.test/fixture/")
+            .expect("fixture endpoint must be valid");
+        for route in [
+            "https://other.test/endpoint",
+            "../endpoint",
+            "%2e%2e/endpoint",
+            "openapi/config?unexpected=query",
+            "openapi/config#fragment",
+        ] {
+            assert!(matches!(
+                endpoints.url(route),
+                Err(Error::Configuration(ConfigurationError::InvalidEndpoint))
+            ));
+        }
     }
 
     #[test]

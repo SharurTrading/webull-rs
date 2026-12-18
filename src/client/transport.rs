@@ -5,6 +5,7 @@
 
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
+use bytes::Bytes;
 use futures_util::StreamExt as _;
 use reqwest::{
     Method,
@@ -23,8 +24,8 @@ use crate::{
         SIGNATURE_ALGORITHM, SIGNATURE_VERSION, SigningInputs, canonical_query, sign,
     },
     core::{
-        Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded, RateLimitKind, RatePermit,
-        TransportFailure, ValidationError, VenueMessage,
+        Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded, RateLimitKind, RateLimiter,
+        RatePermit, TransportFailure, ValidationError, VenueMessage,
     },
 };
 
@@ -63,7 +64,9 @@ pub(super) struct SignedRequest<'a> {
     pub(super) path: &'static str,
     pub(super) version: &'static str,
     pub(super) query: &'a BTreeMap<String, Vec<String>>,
-    pub(super) body: Option<&'a [u8]>,
+    /// Request body bytes. Token create/check bodies are encoded into
+    /// zeroizing storage and handed to the HTTP client without a further copy.
+    pub(super) body: Option<Zeroizing<Vec<u8>>>,
 }
 
 pub(super) struct TransportContext<'a> {
@@ -71,9 +74,36 @@ pub(super) struct TransportContext<'a> {
     pub(super) endpoints: &'a Endpoints,
     pub(super) http: &'a reqwest::Client,
     pub(super) response_limit: usize,
+    pub(super) rate_limiter: &'a RateLimiter,
     pub(super) clock: &'a dyn Clock,
     pub(super) nonce_source: &'a (dyn Fn() -> Result<String, Error> + Send + Sync),
     pub(super) access_token: Option<&'a AccessToken>,
+    pub(super) auth_superseded: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+}
+
+/// Complete HTTP success response, retaining transport evidence until the
+/// product-specific parser has accepted the body.
+pub(super) struct SignedResponse {
+    operation: &'static str,
+    status: u16,
+    request_id: Option<VenueMessage>,
+    retry_after: Option<Duration>,
+    body: Zeroizing<Vec<u8>>,
+}
+
+impl SignedResponse {
+    pub(super) fn decode<T>(
+        self,
+        decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        decoder(self.operation, &self.body).map_err(|source| Error::HttpDecode {
+            operation: self.operation,
+            status: self.status,
+            request_id: self.request_id,
+            retry_after: self.retry_after,
+            source: Box::new(source),
+        })
+    }
 }
 
 pub(super) fn rate_limit_error(operation: &'static str, refused: RateLimitExceeded) -> Error {
@@ -96,9 +126,9 @@ fn append_query_pairs(url: &mut url::Url, query: &[(&str, Vec<&str>)]) {
 
 pub(super) async fn execute_signed(
     context: &TransportContext<'_>,
-    request: SignedRequest<'_>,
+    mut request: SignedRequest<'_>,
     permit: RatePermit,
-) -> Result<Zeroizing<Vec<u8>>, Error> {
+) -> Result<SignedResponse, Error> {
     let mut url = context.endpoints.url(request.path)?;
     let canonical = canonical_query(request.query);
     // Keep the base URL treatment: a non-empty query map marks the query even
@@ -119,7 +149,7 @@ pub(super) async fn execute_signed(
             host: &host,
             path: url.path(),
             query: &canonical,
-            body: request.body,
+            body: request.body.as_ref().map(|body| body.as_slice()),
             timestamp: &timestamp_text,
             nonce: &nonce,
         },
@@ -136,8 +166,11 @@ pub(super) async fn execute_signed(
         },
     )?;
     let mut builder = context.http.request(request.method, url).headers(headers);
-    if let Some(body) = request.body {
-        builder = builder.body(body.to_vec());
+    if let Some(body) = request.body.take() {
+        // Preserve the zeroizing allocation until all transport-owned Bytes
+        // references drop. The HTTP/TLS implementations can still copy bytes
+        // into internal transmission buffers (tracked in issue #2).
+        builder = builder.body(Bytes::from_owner(body));
     }
     // Recheck the observed token after local preparation and immediately
     // before committing admission or sending. If it expired during signing or
@@ -152,6 +185,14 @@ pub(super) async fn execute_signed(
                 now,
             });
         }
+    }
+    // Explicitly clearing a token during local preparation supersedes its
+    // authentication attempt. Recheck authority before committing admission.
+    if context
+        .auth_superseded
+        .is_some_and(|superseded| superseded())
+    {
+        return Err(Error::AuthenticationSuperseded { token: None });
     }
     // Commit the rate admission immediately before the outbound attempt. Any
     // earlier return drops the uncommitted permit and refunds its window entry;
@@ -173,10 +214,23 @@ pub(super) async fn execute_signed(
         .headers()
         .get(HEADER_REQUEST_ID)
         .and_then(|value| value.to_str().ok())
-        .map(str::to_owned);
+        .map(|value| VenueMessage::new(value.to_owned()));
     let retry_after = retry_after_header(response.headers(), context.clock.now());
+    // Observe the provider's cooldown immediately, even if reading the
+    // response body fails or the calling future is subsequently cancelled.
+    if let Some(delay) = retry_after {
+        context.rate_limiter.apply_cooldown(delay);
+    }
     match read_bounded_response(request.operation, response, context.response_limit).await {
-        Ok(body) if status.is_success() => Ok(body),
+        // The documented config/create/check operations return HTTP 200 on
+        // success. A different 2xx response is not their acceptance evidence.
+        Ok(body) if status == reqwest::StatusCode::OK => Ok(SignedResponse {
+            operation: request.operation,
+            status: status.as_u16(),
+            request_id,
+            retry_after,
+            body,
+        }),
         Ok(body) => Err(http_error(
             request.operation,
             status.as_u16(),
@@ -210,9 +264,13 @@ pub(super) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, Er
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
+        .connection_verbose(false)
         .http1_only()
-        .pool_idle_timeout(Duration::from_secs(90))
-        .pool_max_idle_per_host(4)
+        // hyper-util 0.1.22's legacy pooled client retries a disrupted
+        // pre-write request on a reused connection independently of reqwest's
+        // retry policy. Disabling the pool prevents that retry path; task
+        // teardown and residual transport buffers are tracked in issue #2.
+        .pool_max_idle_per_host(0)
         .timeout(timeout)
         .build()
         .map_err(|_| Error::Configuration(ConfigurationError::HttpClientBuild))
@@ -334,8 +392,13 @@ fn insert_header(
     value: &str,
     sensitive: bool,
 ) -> Result<(), Error> {
-    let mut header = HeaderValue::from_str(value)
-        .map_err(|_| Error::Validation(ValidationError::RequestHeader))?;
+    let mut header = if sensitive {
+        let bytes = Bytes::from_owner(Zeroizing::new(value.as_bytes().to_vec()));
+        HeaderValue::from_maybe_shared(bytes)
+    } else {
+        HeaderValue::from_str(value)
+    }
+    .map_err(|_| Error::Validation(ValidationError::RequestHeader))?;
     header.set_sensitive(sensitive);
     headers.insert(name, header);
     Ok(())
@@ -346,15 +409,15 @@ async fn read_bounded_response(
     response: reqwest::Response,
     limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
-    if response
-        .content_length()
-        .is_some_and(|length| length > limit_u64)
-    {
-        return Err(Error::ResponseTooLarge { operation, limit });
-    }
+    let length = match response.content_length() {
+        Some(length) => usize::try_from(length)
+            .ok()
+            .filter(|length| *length <= limit)
+            .ok_or(Error::ResponseTooLarge { operation, limit })?,
+        None => 0,
+    };
     let mut stream = response.bytes_stream();
-    let mut body = Zeroizing::new(Vec::new());
+    let mut body = allocate_response_buffer(operation, length)?;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| Error::Transport {
             operation,
@@ -371,9 +434,34 @@ async fn read_bounded_response(
         if next > limit {
             return Err(Error::ResponseTooLarge { operation, limit });
         }
+        if next > body.capacity() {
+            // Growing a Vec containing sensitive bytes may free the prior
+            // allocation without wiping it. Allocate empty storage, copy the
+            // initialized bytes, then let the prior zeroizing owner wipe its
+            // allocation before freeing it. Never grow beyond the size bound.
+            let requested = next.max(body.capacity().saturating_mul(2).min(limit));
+            let mut replacement = allocate_response_buffer(operation, requested)?;
+            replacement.extend_from_slice(body.as_slice());
+            body = replacement;
+        }
         body.extend_from_slice(&chunk);
     }
     Ok(body)
+}
+
+fn allocate_response_buffer(
+    operation: &'static str,
+    requested: usize,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
+    let mut buffer = Zeroizing::new(Vec::new());
+    buffer
+        .try_reserve_exact(requested)
+        .map_err(|source| Error::ResponseAllocationFailed {
+            operation,
+            requested,
+            source,
+        })?;
+    Ok(buffer)
 }
 
 fn retry_after_header(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Duration> {
@@ -553,14 +641,23 @@ impl<'de> Deserialize<'de> for HttpErrorEnvelope {
             {
                 let mut envelope = HttpErrorEnvelope::default();
                 while let Some(key) = map.next_key::<EnvelopeKey>()? {
-                    match key {
-                        EnvelopeKey::ErrorCode => envelope.error_code = Some(map.next_value()?),
-                        EnvelopeKey::Code => envelope.code = Some(map.next_value()?),
-                        EnvelopeKey::Message => envelope.message = Some(map.next_value()?),
-                        EnvelopeKey::Msg => envelope.msg = Some(map.next_value()?),
+                    let field = match key {
+                        EnvelopeKey::ErrorCode => &mut envelope.error_code,
+                        EnvelopeKey::Code => &mut envelope.code,
+                        EnvelopeKey::Message => &mut envelope.message,
+                        EnvelopeKey::Msg => &mut envelope.msg,
                         EnvelopeKey::Unknown => {
                             map.next_value::<IgnoredAny>()?;
+                            continue;
                         }
+                    };
+                    if field.is_some() {
+                        // Conflicting copies of a field cannot establish an
+                        // authoritative code or message. Keep other evidence.
+                        map.next_value::<IgnoredAny>()?;
+                        *field = Some(EnvelopeField::Other);
+                    } else {
+                        *field = Some(map.next_value()?);
                     }
                 }
                 Ok(envelope)
@@ -574,7 +671,7 @@ impl<'de> Deserialize<'de> for HttpErrorEnvelope {
 fn http_error(
     operation: &'static str,
     status: u16,
-    request_id: Option<String>,
+    request_id: Option<VenueMessage>,
     retry_after: Option<Duration>,
     body: &[u8],
 ) -> Error {
@@ -606,10 +703,10 @@ fn take_string(mut text: Zeroizing<String>) -> String {
     std::mem::take(&mut *text)
 }
 
-fn scalar_text(field: EnvelopeField) -> Option<String> {
+fn scalar_text(field: EnvelopeField) -> Option<VenueMessage> {
     match field {
-        EnvelopeField::String(text) => Some(take_string(text)),
-        EnvelopeField::Number(number) => Some(number.to_string()),
+        EnvelopeField::String(text) => Some(VenueMessage::new(take_string(text))),
+        EnvelopeField::Number(number) => Some(VenueMessage::new(number.to_string())),
         EnvelopeField::Other => None,
     }
 }
@@ -624,7 +721,6 @@ fn venue_message(field: EnvelopeField) -> Option<VenueMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::RateLimiter;
 
     fn envelope_parts(body: &[u8]) -> (Option<String>, Option<String>) {
         let error = http_error("create_token", 417, None, None, body);
@@ -634,7 +730,7 @@ mod tests {
                 message,
                 ..
             } => (
-                error_code,
+                error_code.map(|code| code.expose_sensitive_text().to_owned()),
                 message.map(|message| message.expose_sensitive_text().to_owned()),
             ),
             other => panic!("fixture must produce an HTTP error: {other:?}"),
@@ -669,7 +765,7 @@ mod tests {
         let error = http_error(
             "create_token",
             417,
-            Some("request-123".to_owned()),
+            Some(VenueMessage::new("request-123".to_owned())),
             Some(Duration::from_secs(120)),
             br#"{"error_code":"VERIFY_FAILURE_EXCEED_LIMIT","message":"sensitive detail"}"#,
         );
@@ -749,7 +845,11 @@ mod tests {
             envelope_parts(
                 br#"{"error_code":"E1","error_code":"E2","message":"m1","message":"m2"}"#
             ),
-            (Some("E2".to_owned()), Some("m2".to_owned()))
+            (None, None)
+        );
+        assert_eq!(
+            envelope_parts(br#"{"error_code":"E1","message":"m1","message":"m2"}"#),
+            (Some("E1".to_owned()), None)
         );
         for body in [
             br#"{"error_code":null,"code":"E2"}"#.as_slice(),
@@ -824,18 +924,82 @@ mod tests {
     struct CapturedRequest {
         target: String,
         headers: Vec<(String, String)>,
+        body: Vec<u8>,
     }
 
-    fn spawn_single_request_capture() -> (
+    fn read_captured_request(stream: &mut std::net::TcpStream) -> CapturedRequest {
+        use std::io::Read as _;
+
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 1024];
+        let header_end = loop {
+            let read = stream
+                .read(&mut buffer)
+                .unwrap_or_else(|error| panic!("fixture request read failed: {error}"));
+            assert!(
+                read != 0,
+                "fixture request ended before its header terminator"
+            );
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let text = String::from_utf8(request[..header_end].to_vec())
+            .unwrap_or_else(|error| panic!("fixture request headers must be UTF-8: {error}"));
+        let mut lines = text.split("\r\n");
+        let request_line = lines
+            .next()
+            .unwrap_or_else(|| panic!("fixture request must have a request line"));
+        let target = request_line
+            .split_whitespace()
+            .nth(1)
+            .unwrap_or_else(|| panic!("fixture request line must have a target"))
+            .to_owned();
+        let headers = lines
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| {
+                line.split_once(':').map(|(name, value)| {
+                    (name.trim().to_ascii_lowercase(), value.trim().to_owned())
+                })
+            })
+            .collect::<Vec<_>>();
+        let content_length = headers
+            .iter()
+            .find(|(name, _)| name == "content-length")
+            .map_or(0, |(_, value)| {
+                value
+                    .parse::<usize>()
+                    .unwrap_or_else(|error| panic!("fixture content-length must parse: {error}"))
+            });
+        let mut body = request[header_end..].to_vec();
+        while body.len() < content_length {
+            let read = stream
+                .read(&mut buffer)
+                .unwrap_or_else(|error| panic!("fixture request body read failed: {error}"));
+            assert!(
+                read != 0,
+                "fixture request ended before its declared body was read"
+            );
+            body.extend_from_slice(&buffer[..read]);
+        }
+        body.truncate(content_length);
+        CapturedRequest {
+            target,
+            headers,
+            body,
+        }
+    }
+
+    const EMPTY_JSON_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}";
+
+    fn spawn_single_request_capture(
+        response: &'static [u8],
+    ) -> (
         std::net::SocketAddr,
         std::thread::JoinHandle<CapturedRequest>,
     ) {
-        use std::{
-            io::{Read as _, Write as _},
-            net::TcpListener,
-            thread,
-            time::Instant as StdInstant,
-        };
+        use std::{io::Write as _, net::TcpListener, thread, time::Instant as StdInstant};
 
         let listener = TcpListener::bind("127.0.0.1:0")
             .unwrap_or_else(|error| panic!("fixture listener must bind: {error}"));
@@ -863,55 +1027,21 @@ mod tests {
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap_or_else(|error| panic!("fixture stream timeout must be set: {error}"));
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 1024];
-            loop {
-                let read = stream
-                    .read(&mut buffer)
-                    .unwrap_or_else(|error| panic!("fixture request read failed: {error}"));
-                if read == 0 {
-                    break;
-                }
-                request.extend_from_slice(&buffer[..read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let text = String::from_utf8(request)
-                .unwrap_or_else(|error| panic!("fixture request must be UTF-8: {error}"));
-            let mut lines = text.split("\r\n");
-            let request_line = lines
-                .next()
-                .unwrap_or_else(|| panic!("fixture request must have a request line"));
-            let target = request_line
-                .split_whitespace()
-                .nth(1)
-                .unwrap_or_else(|| panic!("fixture request line must have a target"))
-                .to_owned();
-            let headers = lines
-                .take_while(|line| !line.is_empty())
-                .filter_map(|line| {
-                    line.split_once(':').map(|(name, value)| {
-                        (name.trim().to_ascii_lowercase(), value.trim().to_owned())
-                    })
-                })
-                .collect::<Vec<_>>();
+            let captured = read_captured_request(&mut stream);
             stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
-                )
+                .write_all(response)
                 .unwrap_or_else(|error| panic!("fixture response write failed: {error}"));
             stream
                 .flush()
                 .unwrap_or_else(|error| panic!("fixture response flush failed: {error}"));
-            CapturedRequest { target, headers }
+            captured
         });
         (address, handle)
     }
 
     #[tokio::test]
     async fn query_bearing_signed_request_pins_url_order_to_signing_canonical_order() {
-        let (address, server) = spawn_single_request_capture();
+        let (address, server) = spawn_single_request_capture(EMPTY_JSON_RESPONSE);
         let host = address.to_string();
         let credentials = Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
@@ -924,21 +1054,23 @@ mod tests {
                 .unwrap_or_else(|error| panic!("fixture timestamp must be valid: {error}")),
         );
         let nonce_source = || Ok("fixed-nonce-123".to_owned());
+        let limiter = RateLimiter::default();
         let context = TransportContext {
             credentials: &credentials,
             endpoints: &endpoints,
             http: &http,
             response_limit: 1024,
+            rate_limiter: &limiter,
             clock: &clock,
             nonce_source: &nonce_source,
             access_token: None,
+            auth_superseded: None,
         };
 
         let mut query = BTreeMap::new();
         query.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
         query.insert("a".to_owned(), vec!["x".to_owned()]);
         query.insert("unused".to_owned(), Vec::new());
-        let limiter = RateLimiter::default();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         let permit = limiter
             .acquire_until(RateLimitKind::Auth, deadline)
@@ -959,7 +1091,7 @@ mod tests {
         )
         .await
         .unwrap_or_else(|error| panic!("fixture signed request must succeed: {error}"));
-        assert_eq!(body.as_slice(), b"{}");
+        assert_eq!(body.body.as_slice(), b"{}");
 
         let captured = server
             .join()
@@ -987,8 +1119,101 @@ mod tests {
                 |(_, value)| value.as_str(),
             );
         assert_eq!(
-            signature, expected_signature,
+            signature,
+            expected_signature.as_str(),
             "the transmitted URL order and signing canonical order must agree"
+        );
+    }
+
+    #[tokio::test]
+    async fn body_bearing_signed_request_sends_the_zeroizing_body_and_signs_it() {
+        let (address, server) = spawn_single_request_capture(EMPTY_JSON_RESPONSE);
+        let host = address.to_string();
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        let endpoints = Endpoints::custom(&format!("http://{address}/"))
+            .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"));
+        let http = build_http_client(Duration::from_secs(5))
+            .unwrap_or_else(|error| panic!("fixture HTTP client must build: {error}"));
+        let clock = FixedClock(
+            jiff::Timestamp::from_second(1_700_000_000)
+                .unwrap_or_else(|error| panic!("fixture timestamp must be valid: {error}")),
+        );
+        let nonce_source = || Ok("fixed-nonce-123".to_owned());
+        let limiter = RateLimiter::default();
+        let context = TransportContext {
+            credentials: &credentials,
+            endpoints: &endpoints,
+            http: &http,
+            response_limit: 1024,
+            rate_limiter: &limiter,
+            clock: &clock,
+            nonce_source: &nonce_source,
+            access_token: None,
+            auth_superseded: None,
+        };
+        let expected_body = br#"{"token":"33333333333333333333333333333333"}"#.to_vec();
+        let query = BTreeMap::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let permit = limiter
+            .acquire_until(RateLimitKind::Auth, deadline)
+            .await
+            .unwrap_or_else(|error| panic!("fixture admission must succeed: {error}"));
+        let response_body = execute_signed(
+            &context,
+            SignedRequest {
+                operation: "body_fixture",
+                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
+                method: Method::POST,
+                path: "/auth/tokens/check",
+                version: "v3",
+                query: &query,
+                body: Some(Zeroizing::new(expected_body.clone())),
+            },
+            permit,
+        )
+        .await
+        .unwrap_or_else(|error| panic!("fixture signed request must succeed: {error}"));
+        assert_eq!(response_body.body.as_slice(), b"{}");
+
+        let captured = server
+            .join()
+            .unwrap_or_else(|_| panic!("fixture capture thread must not panic"));
+        assert_eq!(captured.body, expected_body);
+        assert_eq!(
+            captured
+                .headers
+                .iter()
+                .find(|(name, _)| name == "content-type")
+                .map(|(_, value)| value.as_str()),
+            Some("application/json"),
+            "a body-bearing request must carry the JSON content type"
+        );
+        let expected_query: Vec<(&str, Vec<&str>)> = Vec::new();
+        let expected_signature = sign(
+            &credentials,
+            &SigningInputs {
+                host: &host,
+                path: "/auth/tokens/check",
+                query: &expected_query,
+                body: Some(expected_body.as_slice()),
+                timestamp: "2023-11-14T22:13:20Z",
+                nonce: "fixed-nonce-123",
+            },
+        )
+        .unwrap_or_else(|error| panic!("expected fixture signature must compute: {error}"));
+        let signature = captured
+            .headers
+            .iter()
+            .find(|(name, _)| name == "x-signature")
+            .map_or_else(
+                || panic!("fixture request must carry x-signature"),
+                |(_, value)| value.as_str(),
+            );
+        assert_eq!(
+            signature,
+            expected_signature.as_str(),
+            "the transmitted body and signing body must be the same bytes"
         );
     }
 
@@ -1008,5 +1233,90 @@ mod tests {
             Error::Validation(ValidationError::RequestHeader)
         ));
         assert!(headers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn truncated_success_response_retains_http_evidence() {
+        use crate::Client;
+
+        let (address, server) = spawn_single_request_capture(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nx-request-id: synthetic-id\r\nConnection: close\r\n\r\n{",
+        );
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .expect("fixture credentials must be valid");
+        let endpoints = Endpoints::custom(&format!("http://{address}/"))
+            .expect("fixture endpoint must be valid");
+        let client = Client::builder(credentials, endpoints)
+            .request_timeout(Duration::from_secs(5))
+            .build()
+            .expect("fixture client must be valid");
+        let error = client
+            .config()
+            .await
+            .expect_err("truncated response must fail");
+        let request = server.join().expect("fixture capture thread must join");
+        assert_eq!(request.target, "/openapi/config");
+        assert_eq!(error.request_id(), Some("synthetic-id"));
+        assert!(matches!(
+            error,
+            Error::HttpBodyUnreadable { status: 200, body_error, .. }
+                if matches!(body_error.as_ref(), Error::Transport {
+                    operation: "config",
+                    category: TransportFailure::ResponseBodyFailed,
+                })
+        ));
+    }
+
+    #[test]
+    fn unrepresentable_response_buffer_allocation_is_a_typed_failure() {
+        assert!(matches!(
+            allocate_response_buffer("config", usize::MAX),
+            Err(Error::ResponseAllocationFailed {
+                operation: "config",
+                requested: usize::MAX,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn split_chunk_response_obeys_streaming_size_bound() {
+        use crate::Client;
+
+        const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nx-request-id: synthetic-id\r\nConnection: close\r\n\r\ne\r\n{\"token_check_\r\nf\r\nenabled\":false}\r\n0\r\n\r\n";
+
+        for limit in [29, 28] {
+            let (address, server) = spawn_single_request_capture(RESPONSE);
+            let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+                .expect("fixture credentials must be valid");
+            let endpoints = Endpoints::custom(&format!("http://{address}/"))
+                .expect("fixture endpoint must be valid");
+            let client = Client::builder(credentials, endpoints)
+                .response_limit(limit)
+                .request_timeout(Duration::from_secs(5))
+                .build()
+                .expect("fixture client must be valid");
+            let result = client.config().await;
+            let request = server.join().expect("fixture capture thread must join");
+            assert_eq!(request.target, "/openapi/config");
+            if limit == 29 {
+                assert!(
+                    !result
+                        .expect("exactly bounded split response must decode")
+                        .token_check_enabled
+                );
+            } else {
+                let error = result.expect_err("streaming size bound must refuse");
+                assert_eq!(error.request_id(), Some("synthetic-id"));
+                assert!(matches!(
+                    error,
+                    Error::HttpBodyUnreadable { status: 200, body_error, .. }
+                        if matches!(body_error.as_ref(), Error::ResponseTooLarge {
+                            operation: "config",
+                            limit: 28,
+                        })
+                ));
+            }
+        }
     }
 }

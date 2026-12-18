@@ -20,8 +20,13 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 /// deployment, or [`RateLimitConfig::default`] (the US production defaults) for
 /// a custom or unknown endpoint. [`RateLimiter::default`] uses those defaults.
 ///
-/// Clones share the same counters, so requests across client clones and
-/// threads count against one set of provider budgets. Admission is atomic:
+/// Clones share the admission history, policy and provider cooldown, so
+/// requests across client clones and threads count against one set of budgets.
+/// Independently built clients targeting one normalized REST origin share
+/// process-wide admission history and cooldown. Loopback fixture clients have
+/// private pools, and an explicitly supplied limiter selects its own pool.
+/// Policies may differ by
+/// region or explicit configuration. Admission is atomic:
 /// up to `max_requests` aggregate attempts fit within each rolling window, and
 /// every later attempt is refused with the earliest retry delay. Ordinary
 /// order-mutation requests stop below the configured exit reserve, while the
@@ -32,9 +37,10 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 /// Async admission is first-in-first-out within each admission class: ordinary
 /// requests for one category queue together, and exit-class order mutations
 /// queue together. [`Self::try_acquire`] and [`Self::try_acquire_exit`] are
-/// non-waiting probes and refuse with `RateLimitReason::QueueBusy` while a
-/// waiter of the same class is queued, so a direct attempt cannot overtake
-/// queued work. Exit waiters are not blocked by ordinary waiters and may use
+/// non-waiting probes and, in the absence of a provider cooldown, refuse with
+/// `RateLimitReason::QueueBusy` while a waiter of the same class is queued, so
+/// a direct attempt cannot overtake queued work. Exit waiters are not blocked
+/// by ordinary waiters and may use
 /// reserve-protected capacity; ordinary waiters remain bounded by the ordinary
 /// capacity (`max_requests - exit_reserve`). The maximum reserve is configured
 /// on [`RateLimitConfig`] (default `DEFAULT_MAX_EXIT_RESERVE`, 50) and travels
@@ -57,9 +63,24 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 /// re-anchored to a later send. Deadlines are absolute instants on the Tokio
 /// monotonic clock (`tokio::time::Instant`), the same clock the limiter uses
 /// for rolling-window admission.
+///
+/// [`Self::apply_cooldown`] extends a provider-directed cooldown for this
+/// limiter. The cooldown applies to all categories, including exits. Commit
+/// rechecks this authority so an admitted but unsent request cannot bypass it.
+/// Newly configured policies whose window overlaps discarded admission history
+/// are refused until the missing prefix is outside that window.
+///
+/// # Runtime
+///
+/// The async admission methods use the Tokio timer to wait for capacity and
+/// deadlines. They require a caller-owned Tokio runtime with the time driver
+/// enabled; polling an admission that has to wait without a current timer
+/// panics inside `tokio::time::sleep`. The limiter starts no runtime and spawns
+/// no tasks.
 #[derive(Clone)]
 pub struct RateLimiter {
     state: Arc<State>,
+    policy: Arc<Mutex<RateLimitConfig>>,
 }
 
 struct State {
@@ -67,19 +88,19 @@ struct State {
 }
 
 struct Inner {
-    config: RateLimitConfig,
     windows: Windows,
     waiters: WaitQueues,
     next_id: u64,
+    cooldown: Option<Cooldown>,
 }
 
 impl Inner {
     fn new(config: RateLimitConfig) -> Self {
         Self {
-            config,
             windows: Windows::new(config),
             waiters: WaitQueues::new(),
             next_id: 0,
+            cooldown: None,
         }
     }
 
@@ -89,31 +110,79 @@ impl Inner {
         id
     }
 
-    /// Expires entries and returns the rolling-window delay for `admission`.
-    fn capacity_retry_after(&mut self, admission: Admission, now: Instant) -> Duration {
-        let (kind, limit, capacity) = admission_parameters(self.config, admission);
+    fn cooldown_retry_after(&self, now: Instant) -> Duration {
+        self.cooldown
+            .map_or(Duration::ZERO, |cooldown| cooldown.remaining_at(now))
+    }
+
+    /// Expires entries and returns the delay until both admission constraints allow sending.
+    fn capacity_retry_after(
+        &mut self,
+        config: RateLimitConfig,
+        admission: Admission,
+        now: Instant,
+    ) -> Duration {
+        let cooldown = self.cooldown_retry_after(now);
+        let (kind, limit, capacity) = admission_parameters(config, admission);
         let window = self.windows.for_kind(kind);
-        window.expire(now, limit.window());
-        window.retry_after(capacity, limit, now)
+        window.expire(now);
+        window
+            .retry_after(capacity, limit, now)
+            .max(cooldown)
+            .max(window.missing_history_delay(limit, now))
     }
 
     /// Pushes a window entry when capacity allows, or reports a full window.
-    fn try_admit(&mut self, admission: Admission, now: Instant) -> Result<u64, RateLimitExceeded> {
-        let (kind, limit, capacity) = admission_parameters(self.config, admission);
+    fn try_admit(
+        &mut self,
+        config: RateLimitConfig,
+        admission: Admission,
+        now: Instant,
+    ) -> Result<u64, RateLimitExceeded> {
+        let (kind, limit, capacity) = admission_parameters(config, admission);
+        let cooldown = self.cooldown_retry_after(now);
         let entry_id = self.allocate_id();
         let window = self.windows.for_kind(kind);
-        window.expire(now, limit.window());
-        if window.entries.len() < capacity {
+        window.expire(now);
+        let window_delay = window.retry_after(capacity, limit, now);
+        let missing_history = window.missing_history_delay(limit, now);
+        if !cooldown.is_zero() {
+            Err(RateLimitExceeded {
+                kind,
+                retry_after: window_delay.max(cooldown).max(missing_history),
+                reason: RateLimitReason::ProviderCooldown,
+            })
+        } else if !missing_history.is_zero() {
+            Err(RateLimitExceeded {
+                kind,
+                retry_after: window_delay.max(missing_history),
+                reason: RateLimitReason::HistoryUnavailable,
+            })
+        } else if window_delay.is_zero() {
             window.push(now, entry_id);
             Ok(entry_id)
         } else {
-            let retry_after = window.retry_after(capacity, limit, now);
             Err(RateLimitExceeded {
                 kind,
-                retry_after,
+                retry_after: window_delay,
                 reason: RateLimitReason::WindowFull,
             })
         }
+    }
+}
+
+/// Store duration relative to a monotonic sample so even an exceptionally
+/// large provider value cannot overflow an absolute deadline.
+#[derive(Clone, Copy)]
+struct Cooldown {
+    started_at: Instant,
+    duration: Duration,
+}
+
+impl Cooldown {
+    fn remaining_at(self, now: Instant) -> Duration {
+        self.duration
+            .saturating_sub(now.saturating_duration_since(self.started_at))
     }
 }
 
@@ -147,6 +216,21 @@ impl Windows {
     fn for_admission_mut(&mut self, admission: Admission) -> &mut Window {
         self.for_kind(admission.kind())
     }
+
+    fn retain_policy(&mut self, config: RateLimitConfig) {
+        self.market_data.retain_for(config.market_data().window());
+        self.order_mutation
+            .retain_for(config.order_mutation().window());
+        self.order_query.retain_for(config.order_query().window());
+        self.auth.retain_for(config.auth().window());
+    }
+
+    fn retain_all_for(&mut self, duration: Duration) {
+        self.market_data.retain_for(duration);
+        self.order_mutation.retain_for(duration);
+        self.order_query.retain_for(duration);
+        self.auth.retain_for(duration);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -158,25 +242,31 @@ struct Entry {
 #[derive(Debug)]
 struct Window {
     entries: VecDeque<Entry>,
+    retain_for: Duration,
+    last_discarded: Option<Instant>,
 }
 
 impl Window {
     fn new(limit: RateLimit) -> Self {
         Self {
             entries: VecDeque::with_capacity(window_capacity(limit)),
+            retain_for: limit.window(),
+            last_discarded: None,
         }
+    }
+
+    fn retain_for(&mut self, duration: Duration) {
+        self.retain_for = self.retain_for.max(duration);
     }
 
     /// Removes entries that have aged out of `window` and reports whether any
     /// were removed.
-    fn expire(&mut self, now: Instant, window: Duration) -> bool {
+    fn expire(&mut self, now: Instant) -> bool {
         let mut removed = false;
-        while self
-            .entries
-            .front()
-            .is_some_and(|entry| now.saturating_duration_since(entry.admitted_at) >= window)
-        {
-            self.entries.pop_front();
+        while let Some(entry) = self.entries.pop_front_if(|entry| {
+            now.saturating_duration_since(entry.admitted_at) >= self.retain_for
+        }) {
+            self.last_discarded = Some(entry.admitted_at);
             removed = true;
         }
         removed
@@ -186,11 +276,18 @@ impl Window {
         self.entries.push_back(Entry { admitted_at, id });
     }
 
-    fn remove(&mut self, id: u64) -> bool {
-        let Some(position) = self.entries.iter().position(|entry| entry.id == id) else {
-            return false;
-        };
-        self.entries.remove(position).is_some()
+    fn remove(&mut self, id: u64) -> Option<Entry> {
+        let position = self.entries.iter().position(|entry| entry.id == id)?;
+        self.entries.remove(position)
+    }
+
+    /// Newly widened policies cannot know the exact count in a discarded prefix.
+    fn missing_history_delay(&self, limit: RateLimit, now: Instant) -> Duration {
+        self.last_discarded.map_or(Duration::ZERO, |discarded| {
+            limit
+                .window()
+                .saturating_sub(now.saturating_duration_since(discarded))
+        })
     }
 
     /// Returns the rolling-window delay until `capacity` allows an admission.
@@ -267,7 +364,6 @@ fn ordinary_slot(kind: RateLimitKind) -> usize {
     }
 }
 
-#[derive(Clone)]
 struct Waiter {
     id: u64,
     notify: Arc<Notify>,
@@ -342,7 +438,7 @@ impl WaitQueues {
     }
 }
 
-fn wake_waiters(waiters: Vec<Arc<Notify>>) {
+fn wake_waiters(waiters: impl IntoIterator<Item = Arc<Notify>>) {
     for waiter in waiters {
         waiter.notify_one();
     }
@@ -375,7 +471,7 @@ impl Drop for WaiterGuard {
             let mut inner = self.state.inner.lock();
             inner.waiters.remove(self.admission, self.id)
         };
-        wake_waiters(next.into_iter().collect());
+        wake_waiters(next);
     }
 }
 
@@ -405,7 +501,7 @@ impl Drop for WaiterGuard {
 /// committed permit leaves the consumed entry in place.
 #[must_use = "dropping an uncommitted RatePermit refunds its admission; commit before sending or drop to refund"]
 pub struct RatePermit {
-    state: Arc<State>,
+    limiter: RateLimiter,
     admission: Admission,
     entry_id: u64,
     deadline: Option<Instant>,
@@ -479,58 +575,78 @@ impl RatePermit {
     /// [`RateLimitReason::DeadlineElapsed`] when the admission deadline has
     /// elapsed (whether or not the entry is still current), or with
     /// [`RateLimitReason::QueueBusy`] or [`RateLimitReason::WindowFull`] when
-    /// a stale entry cannot be re-admitted. On every error the entry is
+    /// a stale entry cannot be re-admitted, or
+    /// [`RateLimitReason::ProviderCooldown`] when a provider cooldown is active,
+    /// or [`RateLimitReason::HistoryUnavailable`] when the configured window
+    /// overlaps retired admission history. On every error the entry is
     /// refunded or is already absent, no capacity is consumed, and the caller
     /// must not send. A `DeadlineElapsed` error may be returned after admission
     /// was granted and after local preparation or signing ran, so it does not
     /// imply that the request was never prepared; it only refuses the send.
     pub fn commit(mut self) -> Result<(), RateLimitExceeded> {
         let (result, heads) = {
-            let mut inner = self.state.inner.lock();
+            let mut inner = self.limiter.state.inner.lock();
             // Sample the deadline under the same lock that owns the window
             // entry; a stale pre-lock timestamp could consume an expired
             // admission.
             let now = Instant::now();
             let new_entry_id = inner.allocate_id();
-            let (kind, limit, capacity) = admission_parameters(inner.config, self.admission);
+            let (kind, limit, capacity) =
+                admission_parameters(self.limiter.config(), self.admission);
             let queue_busy = !inner.waiters.is_empty(self.admission);
             let deadline_elapsed = self.deadline.is_some_and(|deadline| now >= deadline);
+            let cooldown = inner.cooldown_retry_after(now);
             let (result, needs_wake) = {
                 let window = inner.windows.for_kind(kind);
-                let expired = window.expire(now, limit.window());
+                let expired = window.expire(now);
                 // Remove the permit's own entry if it is still current. A
                 // successful commit always pushes an entry timestamped at
                 // `now`, so the rolling-window budget is anchored at commit
                 // (the send boundary), never at an earlier admission time.
-                let current = window.remove(self.entry_id);
+                let removed = window.remove(self.entry_id);
+                let current = removed.is_some_and(|entry| {
+                    now.saturating_duration_since(entry.admitted_at) < limit.window()
+                });
+                let delay = window.retry_after(capacity, limit, now);
+                let missing_history = window.missing_history_delay(limit, now);
+                let retry_after = delay.max(cooldown).max(missing_history);
                 // Expiring entries, removing the current entry, or finding the
                 // permit's entry already gone can free capacity for queued
                 // waiters of any class. Re-anchoring a current entry keeps the
                 // entry count unchanged, but expiration may still have freed
                 // older entries.
-                let needs_wake = expired || !current || deadline_elapsed;
+                let needs_wake = expired || !current || deadline_elapsed || !cooldown.is_zero();
                 let result = if deadline_elapsed {
-                    let retry_after = window.retry_after(capacity, limit, now);
                     Err(RateLimitExceeded {
                         kind,
                         retry_after,
                         reason: RateLimitReason::DeadlineElapsed,
                     })
+                } else if !cooldown.is_zero() {
+                    Err(RateLimitExceeded {
+                        kind,
+                        retry_after,
+                        reason: RateLimitReason::ProviderCooldown,
+                    })
+                } else if !missing_history.is_zero() {
+                    Err(RateLimitExceeded {
+                        kind,
+                        retry_after,
+                        reason: RateLimitReason::HistoryUnavailable,
+                    })
                 } else if current {
                     window.push(now, new_entry_id);
                     Ok(())
                 } else if queue_busy {
-                    let retry_after = window.retry_after(capacity, limit, now);
                     Err(RateLimitExceeded {
                         kind,
                         retry_after,
                         reason: RateLimitReason::QueueBusy,
                     })
-                } else if window.entries.len() < capacity {
+                } else if delay.is_zero() {
                     window.push(now, new_entry_id);
                     Ok(())
                 } else {
-                    let retry_after = window.retry_after(capacity, limit, now);
                     Err(RateLimitExceeded {
                         kind,
                         retry_after,
@@ -569,12 +685,12 @@ impl Drop for RatePermit {
         if self.committed {
             return;
         }
-        let mut inner = self.state.inner.lock();
+        let mut inner = self.limiter.state.inner.lock();
         let removed = inner
             .windows
             .for_admission_mut(self.admission)
             .remove(self.entry_id);
-        if !removed {
+        if removed.is_none() {
             return;
         }
         let heads = inner.waiters.front_notifies();
@@ -615,14 +731,53 @@ impl RateLimiter {
             state: Arc::new(State {
                 inner: Mutex::new(Inner::new(config)),
             }),
+            policy: Arc::new(Mutex::new(config)),
         }
+    }
+
+    pub(super) fn with_policy(&self, config: RateLimitConfig) -> Self {
+        self.state.inner.lock().windows.retain_policy(config);
+        Self {
+            state: Arc::clone(&self.state),
+            policy: Arc::new(Mutex::new(config)),
+        }
+    }
+
+    pub(super) fn retain_history_for(&self, duration: Duration) {
+        self.state.inner.lock().windows.retain_all_for(duration);
     }
 
     /// Returns the configured category budgets, including the live exit reserve
     /// and the configured maximum exit reserve.
     #[must_use]
     pub fn config(&self) -> RateLimitConfig {
-        self.state.inner.lock().config
+        *self.policy.lock()
+    }
+
+    /// Installs or extends a provider-directed cooldown shared by every limiter
+    /// using this admission pool.
+    ///
+    /// All categories, including exit requests, respect the cooldown. A
+    /// shorter duration cannot shorten an active cooldown. Queued callers
+    /// recheck admission; already-granted permits are refused at commit while
+    /// the cooldown is active, without consuming their reserved capacity.
+    /// The duration is measured on the limiter's monotonic clock from this
+    /// call. This holds for large durations without truncating the provider's
+    /// evidence. Applying the cooldown starts no task and makes no request.
+    pub fn apply_cooldown(&self, duration: Duration) {
+        let heads = {
+            let mut inner = self.state.inner.lock();
+            let now = Instant::now();
+            if duration <= inner.cooldown_retry_after(now) {
+                return;
+            }
+            inner.cooldown = Some(Cooldown {
+                started_at: now,
+                duration,
+            });
+            inner.waiters.front_notifies()
+        };
+        wake_waiters(heads);
     }
 
     /// Replaces the order-mutation exit reserve at runtime.
@@ -644,10 +799,11 @@ impl RateLimiter {
     /// unchanged.
     pub fn set_exit_reserve(&self, reserve: usize) -> Result<(), Error> {
         let heads = {
-            let mut inner = self.state.inner.lock();
-            let next = inner.config.with_exit_reserve(reserve)?;
-            let changed = next != inner.config;
-            inner.config = next;
+            let inner = self.state.inner.lock();
+            let mut config = self.policy.lock();
+            let next = config.with_exit_reserve(reserve)?;
+            let changed = next != *config;
+            *config = next;
             if changed {
                 inner.waiters.front_notifies()
             } else {
@@ -675,7 +831,8 @@ impl RateLimiter {
     ///
     /// # Errors
     ///
-    /// Returns [`RateLimitExceeded`] when the category's rolling window is full
+    /// Returns [`RateLimitExceeded`] when a provider cooldown is active, the
+    /// category's rolling window is full, the window overlaps retired history,
     /// or a waiter of the same class is queued. For
     /// `RateLimitReason::QueueBusy`, `retry_after` is the rolling-window
     /// delay at that moment (possibly zero); it does not estimate queue drain
@@ -700,8 +857,9 @@ impl RateLimiter {
     ///
     /// # Errors
     ///
-    /// Returns [`RateLimitExceeded`] when the aggregate order-mutation window
-    /// is full or an exit waiter is queued. For
+    /// Returns [`RateLimitExceeded`] when a provider cooldown is active, the
+    /// aggregate order-mutation window is full, the window overlaps retired
+    /// history or an exit waiter is queued. For
     /// `RateLimitReason::QueueBusy`, `retry_after` is the rolling-window
     /// delay at that moment (possibly zero); it does not estimate queue drain
     /// time and reserves no queue position. Use [`Self::acquire_exit_until`]
@@ -716,15 +874,23 @@ impl RateLimiter {
         // before a contended lock would record the admission earlier than it
         // happened and could expire it before a real rolling window elapses.
         let now = Instant::now();
+        let config = self.config();
+        if !inner.cooldown_retry_after(now).is_zero() {
+            return Err(RateLimitExceeded {
+                kind: admission.kind(),
+                retry_after: inner.capacity_retry_after(config, admission, now),
+                reason: RateLimitReason::ProviderCooldown,
+            });
+        }
         if !inner.waiters.is_empty(admission) {
-            let retry_after = inner.capacity_retry_after(admission, now);
+            let retry_after = inner.capacity_retry_after(config, admission, now);
             return Err(RateLimitExceeded {
                 kind: admission.kind(),
                 retry_after,
                 reason: RateLimitReason::QueueBusy,
             });
         }
-        inner.try_admit(admission, now).map(|_entry_id| ())
+        inner.try_admit(config, admission, now).map(|_entry_id| ())
     }
 
     /// Waits asynchronously until one ordinary request in `kind` may be admitted.
@@ -744,6 +910,12 @@ impl RateLimiter {
     ///
     /// Dropping the future while it is queued removes the waiter and leaves no
     /// reservation behind. Capacity is consumed only when admission succeeds.
+    ///
+    /// # Runtime
+    ///
+    /// Requires a caller-owned Tokio runtime with the time driver enabled. If
+    /// the admission must wait and no current timer is set, the wait panics
+    /// inside `tokio::time::sleep`.
     pub async fn acquire(&self, kind: RateLimitKind) {
         loop {
             let permit = self
@@ -767,6 +939,12 @@ impl RateLimiter {
     ///
     /// Dropping the future while it is queued removes the waiter and leaves no
     /// reservation behind.
+    ///
+    /// # Runtime
+    ///
+    /// Requires a caller-owned Tokio runtime with the time driver enabled. If
+    /// the admission must wait and no current timer is set, the wait panics
+    /// inside `tokio::time::sleep`.
     pub async fn acquire_exit(&self) {
         loop {
             let permit = self.acquire_permit_infinite(Admission::Exit).await;
@@ -785,8 +963,8 @@ impl RateLimiter {
     /// elapses while the request is queued or waiting for window capacity, the
     /// waiter is removed, no capacity is consumed, and the result is
     /// [`RateLimitExceeded`] with `RateLimitReason::DeadlineElapsed`; its
-    /// `retry_after` is the rolling-window delay at that moment (zero if the
-    /// window had capacity). Dropping the returned permit without committing
+    /// `retry_after` accounts for the provider cooldown and rolling-window
+    /// delay at that moment. Dropping the returned permit without committing
     /// refunds the entry; `RatePermit::commit` checks the deadline again and
     /// revalidates and re-anchors the window entry at commit time before
     /// consuming it (a stale permit may be re-admitted or refused; see
@@ -802,6 +980,12 @@ impl RateLimiter {
     ///
     /// Returns [`RateLimitExceeded`] with `RateLimitReason::DeadlineElapsed`
     /// when `deadline` has elapsed before admission.
+    ///
+    /// # Runtime
+    ///
+    /// Requires a caller-owned Tokio runtime with the time driver enabled. If
+    /// the admission must wait and no current timer is set, the wait panics
+    /// inside `tokio::time::sleep`.
     pub async fn acquire_until(
         &self,
         kind: RateLimitKind,
@@ -835,6 +1019,12 @@ impl RateLimiter {
     ///
     /// Returns [`RateLimitExceeded`] with `RateLimitReason::DeadlineElapsed`
     /// when `deadline` has elapsed before admission.
+    ///
+    /// # Runtime
+    ///
+    /// Requires a caller-owned Tokio runtime with the time driver enabled. If
+    /// the admission must wait and no current timer is set, the wait panics
+    /// inside `tokio::time::sleep`.
     pub async fn acquire_exit_until(
         &self,
         deadline: Instant,
@@ -874,11 +1064,11 @@ impl RateLimiter {
         let mut inner = self.state.inner.lock();
         let now = Instant::now();
         if inner.waiters.is_front(admission, waiter_id) {
-            match inner.try_admit(admission, now) {
+            match inner.try_admit(self.config(), admission, now) {
                 Ok(entry_id) => {
                     let next = guard.remove(&mut inner);
                     let permit = RatePermit {
-                        state: Arc::clone(&self.state),
+                        limiter: self.clone(),
                         admission,
                         entry_id,
                         deadline: None,
@@ -902,14 +1092,17 @@ impl RateLimiter {
             match self.infinite_step(&mut guard, admission, waiter_id) {
                 InfiniteStep::Admitted { permit, next } => {
                     drop(guard);
-                    wake_waiters(next.into_iter().collect());
+                    wake_waiters(next);
                     return permit;
                 }
                 InfiniteStep::Wait(duration) => match duration {
                     Some(duration) => {
                         tokio::select! {
                             () = &mut notified => {}
-                            () = tokio::time::sleep(duration) => {}
+                            // Recheck exceptionally long cooldowns periodically
+                            // without converting their full duration into an
+                            // unrepresentable absolute timer deadline.
+                            () = tokio::time::sleep(duration.min(Duration::from_hours(24))) => {}
                         }
                     }
                     None => notified.await,
@@ -927,7 +1120,7 @@ impl RateLimiter {
             let mut inner = self.state.inner.lock();
             let now = Instant::now();
             if now >= deadline {
-                let retry_after = inner.capacity_retry_after(admission, now);
+                let retry_after = inner.capacity_retry_after(self.config(), admission, now);
                 return Err(RateLimitExceeded {
                     kind: admission.kind(),
                     retry_after,
@@ -945,14 +1138,14 @@ impl RateLimiter {
                 let now = Instant::now();
                 if now >= deadline {
                     let next = guard.remove(&mut inner);
-                    let retry_after = inner.capacity_retry_after(admission, now);
+                    let retry_after = inner.capacity_retry_after(self.config(), admission, now);
                     UntilStep::TimedOut { next, retry_after }
                 } else if inner.waiters.is_front(admission, waiter_id) {
-                    match inner.try_admit(admission, now) {
+                    match inner.try_admit(self.config(), admission, now) {
                         Ok(entry_id) => {
                             let next = guard.remove(&mut inner);
                             let permit = RatePermit {
-                                state: Arc::clone(&self.state),
+                                limiter: self.clone(),
                                 admission,
                                 entry_id,
                                 deadline: Some(deadline),
@@ -972,12 +1165,12 @@ impl RateLimiter {
             match step {
                 UntilStep::Admitted { permit, next } => {
                     drop(guard);
-                    wake_waiters(next.into_iter().collect());
+                    wake_waiters(next);
                     return Ok(permit);
                 }
                 UntilStep::TimedOut { next, retry_after } => {
                     drop(guard);
-                    wake_waiters(next.into_iter().collect());
+                    wake_waiters(next);
                     return Err(RateLimitExceeded {
                         kind: admission.kind(),
                         retry_after,
@@ -2527,5 +2720,39 @@ mod tests {
             Duration::from_secs(6),
             "the re-anchored t=8 entry must be the oldest of the two current entries"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn widening_a_policy_waits_until_discarded_history_is_irrelevant() {
+        let short_limit = RateLimit::new(1, Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let short = RateLimiter::new(single_limit_config(short_limit));
+        assert!(short.try_acquire(RateLimitKind::Auth).is_ok());
+        tokio::time::advance(Duration::from_secs(11)).await;
+        assert!(short.try_acquire(RateLimitKind::Auth).is_ok());
+
+        let long_limit = RateLimit::new(2, Duration::from_secs(30))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let long = short.with_policy(single_limit_config(long_limit));
+        let refused = long
+            .try_acquire(RateLimitKind::Auth)
+            .expect_err("wide policy cannot disregard discarded history");
+        assert_eq!(refused.reason, RateLimitReason::HistoryUnavailable);
+        assert_eq!(refused.retry_after, Duration::from_secs(19));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let refused = long
+            .acquire_until(RateLimitKind::Auth, deadline)
+            .await
+            .expect_err("queue must expire before admission history becomes complete");
+        assert_eq!(refused.reason, RateLimitReason::DeadlineElapsed);
+        assert_eq!(refused.retry_after, Duration::from_secs(9));
+        tokio::time::advance(Duration::from_secs(9)).await;
+        assert!(long.try_acquire(RateLimitKind::Auth).is_ok());
+        let refused = long
+            .try_acquire(RateLimitKind::Auth)
+            .expect_err("the surviving previous attempt still consumes capacity");
+        assert_eq!(refused.reason, RateLimitReason::WindowFull);
+        assert_eq!(refused.retry_after, Duration::from_secs(11));
     }
 }

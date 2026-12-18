@@ -1,99 +1,171 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! Deliberately-invoked Webull authentication probe. Not part of offline tests.
-//!
-//! Loads repository-local `.env` credentials, contacts Webull, waits up to 30
-//! seconds for Webull app approval when required, and caches the verified
-//! token in `.webull-token.json` (mode `0600`) so repeated runs reuse it. An
-//! expired or malformed cache entry is ignored and zeroized. The library
-//! itself never reads `.env` files or persists secrets.
+//! Deliberately-invoked, read-only Webull configuration probe.
 //!
 //! Run: `cargo run --example live_auth --features live-tests`
-//! Optional: `WEBULL_REGION` (an official region id; this example defaults to
-//! `au` for convenience), `WEBULL_ENVIRONMENT=prod` (or `uat`),
-//! `WEBULL_TOKEN_WAIT_SECONDS`, and `WEBULL_TOKEN_FILE`. The library itself
-//! has no default region; the AU default exists only in this example.
+//!
+//! To request token creation/verification explicitly, append `-- --authenticate`.
+//! The example accepts caller-supplied `WEBULL_ACCESS_TOKEN` for reuse in that
+//! flow and never displays or persists a received token.
+//!
+//! Credentials are supplied through environment variables or `.env` by this
+//! standalone example. The library itself never reads `.env` or persists
+//! secrets. Optional settings: `WEBULL_REGION` (defaults to `au` in this
+//! example only), `WEBULL_ENVIRONMENT=prod` (or `uat`), and
+//! `WEBULL_TOKEN_WAIT_SECONDS` for an explicit authentication attempt.
 
-use std::{
-    env,
-    fs::{self, OpenOptions},
-    io::{ErrorKind, Write as _},
-    path::{Path, PathBuf},
-    process::ExitCode,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
-use serde::{Deserialize, Serialize};
-use webull_client::{
-    AccessToken, Authentication, Client, Credentials, Endpoints, Environment, Region, TokenStatus,
-};
+use webull_client::{Authentication, Client, Credentials, Endpoints, Environment, Error, Region};
 use zeroize::Zeroizing;
 
-const DEFAULT_TOKEN_FILE: &str = ".webull-token.json";
 const DEFAULT_TOKEN_WAIT_SECONDS: u64 = 30;
 
-#[derive(Deserialize)]
-struct CachedToken {
-    token: String,
-    expires_at_ms: i64,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Mode {
+    Config,
+    Authenticate,
 }
 
-#[derive(Serialize)]
-struct CachedTokenRef<'a> {
-    token: &'a str,
-    expires_at_ms: i64,
+fn parse_mode(args: impl IntoIterator<Item = OsString>) -> Result<Mode, &'static str> {
+    let mut args = args.into_iter();
+    match (args.next(), args.next()) {
+        (None, None) => Ok(Mode::Config),
+        (Some(arg), None) if arg == "--authenticate" => Ok(Mode::Authenticate),
+        _ => Err("usage: live_auth [--authenticate]"),
+    }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run().await {
+fn main() -> ExitCode {
+    let mode = match parse_mode(env::args_os().skip(1)) {
+        Ok(mode) => mode,
+        Err(usage) => {
+            eprintln!("{usage}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // dotenvy loads process environment variables. Complete that single-threaded
+    // startup step before building a Tokio runtime or starting any HTTP tasks.
+    let result = load_dotenv().and_then(|()| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| {
+                format!("failed to initialize live probe runtime ({})", error.kind())
+            })?;
+        runtime.block_on(run(mode))
+    });
+    match result {
         Ok(message) => {
             println!("{message}");
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("live authentication failed: {error}");
+            eprintln!("live authentication probe failed: {error}");
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run() -> Result<String, String> {
-    let _ = dotenvy::dotenv();
-    let timeout = token_wait_timeout()?;
-    let token_path = token_file_path();
+async fn run(mode: Mode) -> Result<String, String> {
     let mut builder = Client::builder(live_credentials()?, live_endpoints()?)
-        .request_timeout(Duration::from_secs(30))
-        .token_wait_timeout(timeout);
-    if let Some(token) = load_cached_token(&token_path) {
-        builder = builder.existing_access_token(token);
+        .request_timeout(Duration::from_secs(30));
+    if mode == Mode::Authenticate {
+        builder = builder.token_wait_timeout(token_wait_timeout()?);
+        if let Some(token) = caller_access_token()? {
+            builder = builder.existing_access_token(token.as_str());
+        }
     }
     let client = builder
         .build()
-        .map_err(|error| format!("live client configuration failed: {error}"))?;
-    let authentication = client
-        .authenticate()
-        .await
-        .map_err(|error| format!("live authentication failed: {error}"))?;
-    match authentication {
-        Authentication::TokenNotRequired => {
-            remove_cached_token(&token_path)?;
-            Ok("authenticated: token not required; signed requests only".to_owned())
-        }
-        Authentication::Token(token) => {
-            if token.status() != &TokenStatus::Normal {
-                return Err(format!("unexpected token status: {}", token.status()));
-            }
-            save_cached_token(&token_path, &token)
-                .map_err(|error| format!("failed to save the local token cache: {error}"))?;
+        .map_err(|error| describe_client_error(&error))?;
+    match mode {
+        Mode::Config => {
+            let config = client
+                .config()
+                .await
+                .map_err(|error| describe_client_error(&error))?;
             Ok(format!(
-                "authenticated: token status={} expires_at={}",
-                token.status(),
-                token.expires_at()
+                "config received: token checking enabled={}",
+                config.token_check_enabled
             ))
         }
-        _ => Err("unexpected authentication result".to_owned()),
+        Mode::Authenticate => {
+            let authentication = client
+                .authenticate()
+                .await
+                .map_err(|error| describe_client_error(&error))?;
+            match authentication {
+                Authentication::TokenNotRequired => {
+                    Ok("authenticated: token not required; signed requests only".to_owned())
+                }
+                Authentication::Token(token) => Ok(format!(
+                    "authenticated: token status={} expires_at={}",
+                    token.status(),
+                    token.expires_at()
+                )),
+                _ => Err("unexpected authentication result".to_owned()),
+            }
+        }
+    }
+}
+
+fn describe_client_error(error: &Error) -> String {
+    // Output only status and endpoint identity for remote error envelopes, even
+    // when a provider code or request identifier contains unexpected text.
+    match error {
+        Error::Http {
+            operation, status, ..
+        } => format!("{operation} returned HTTP {status}"),
+        Error::HttpBodyUnreadable {
+            operation, status, ..
+        } => {
+            format!("{operation} returned HTTP {status}; body unreadable")
+        }
+        Error::TokenCheckFailed { source, .. } => {
+            format!(
+                "verification failed after token creation: {}",
+                describe_client_error(source)
+            )
+        }
+        _ => error.to_string(),
+    }
+}
+
+fn caller_access_token() -> Result<Option<Zeroizing<String>>, String> {
+    match env::var("WEBULL_ACCESS_TOKEN") {
+        Ok(value) => Ok(Some(Zeroizing::new(value))),
+        Err(env::VarError::NotPresent) => Ok(None),
+        Err(env::VarError::NotUnicode(_)) => {
+            Err("WEBULL_ACCESS_TOKEN must contain valid Unicode".to_owned())
+        }
+    }
+}
+
+fn load_dotenv() -> Result<(), String> {
+    check_dotenv(dotenvy::dotenv())
+}
+
+fn check_dotenv(result: Result<PathBuf, dotenvy::Error>) -> Result<(), String> {
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) if error.not_found() => Ok(()),
+        Err(error) => Err(format!(
+            "failed to load .env: {}",
+            describe_dotenv_error(&error)
+        )),
+    }
+}
+
+fn describe_dotenv_error(error: &dotenvy::Error) -> String {
+    match error {
+        dotenvy::Error::LineParse(_, error_index) => {
+            format!("parse failure at index {error_index}; line contents withheld")
+        }
+        dotenvy::Error::Io(error) => format!("I/O failure ({})", error.kind()),
+        dotenvy::Error::EnvVar(_) => "an environment variable value could not be loaded".to_owned(),
+        _ => "unrecognized load failure".to_owned(),
     }
 }
 
@@ -110,15 +182,19 @@ fn token_wait_timeout() -> Result<Duration, String> {
 }
 
 fn live_credentials() -> Result<Credentials, String> {
-    let app_key = env::var("WEBULL_KEY")
-        .or_else(|_| env::var("WEBULL_APP_KEY"))
-        .map_err(|_| "WEBULL_KEY or WEBULL_APP_KEY must be supplied deliberately".to_owned())?;
-    let app_secret = env::var("WEBULL_SECRET")
-        .or_else(|_| env::var("WEBULL_APP_SECRET"))
-        .map_err(|_| {
-            "WEBULL_SECRET or WEBULL_APP_SECRET must be supplied deliberately".to_owned()
-        })?;
-    Credentials::new(app_key, app_secret)
+    let app_key = Zeroizing::new(
+        env::var("WEBULL_KEY")
+            .or_else(|_| env::var("WEBULL_APP_KEY"))
+            .map_err(|_| "WEBULL_KEY or WEBULL_APP_KEY must be supplied deliberately".to_owned())?,
+    );
+    let app_secret = Zeroizing::new(
+        env::var("WEBULL_SECRET")
+            .or_else(|_| env::var("WEBULL_APP_SECRET"))
+            .map_err(|_| {
+                "WEBULL_SECRET or WEBULL_APP_SECRET must be supplied deliberately".to_owned()
+            })?,
+    );
+    Credentials::new(app_key.as_str(), app_secret.as_str())
         .map_err(|error| format!("live credential shape is invalid: {error}"))
 }
 
@@ -127,7 +203,7 @@ fn live_endpoints() -> Result<Endpoints, String> {
     // explicit region and environment.
     let region = match env::var("WEBULL_REGION") {
         Ok(value) => Region::from_id(&value)
-            .ok_or_else(|| format!("WEBULL_REGION must be a supported region id, got {value:?}"))?,
+            .ok_or_else(|| "WEBULL_REGION must be a supported region id".to_owned())?,
         Err(env::VarError::NotPresent) => Region::Au,
         Err(env::VarError::NotUnicode(_)) => {
             return Err("WEBULL_REGION must contain valid Unicode".to_owned());
@@ -142,10 +218,8 @@ fn live_endpoints() -> Result<Endpoints, String> {
         Ok(value) if value.eq_ignore_ascii_case("uat") || value.eq_ignore_ascii_case("test") => {
             Environment::Test
         }
-        Ok(value) => {
-            return Err(format!(
-                "WEBULL_ENVIRONMENT must be `prod` or `uat`, got {value:?}"
-            ));
+        Ok(_) => {
+            return Err("WEBULL_ENVIRONMENT must be `prod` or `uat`".to_owned());
         }
         Err(env::VarError::NotPresent) => Environment::Production,
         Err(env::VarError::NotUnicode(_)) => {
@@ -156,53 +230,44 @@ fn live_endpoints() -> Result<Endpoints, String> {
         .map_err(|error| format!("live endpoint configuration failed: {error}"))
 }
 
-fn token_file_path() -> PathBuf {
-    env::var_os("WEBULL_TOKEN_FILE")
-        .map_or_else(|| PathBuf::from(DEFAULT_TOKEN_FILE), PathBuf::from)
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn load_cached_token(path: &Path) -> Option<String> {
-    let bytes = Zeroizing::new(fs::read(path).ok()?);
-    let cached: CachedToken = serde_json::from_slice(&bytes).ok()?;
-    if cached.token.trim().is_empty() || cache_is_expired(cached.expires_at_ms) {
-        drop(Zeroizing::new(cached.token));
-        return None;
+    #[test]
+    fn default_probe_requires_explicit_opt_in_to_token_creation() {
+        assert_eq!(parse_mode([]), Ok(Mode::Config));
+        assert_eq!(
+            parse_mode([OsString::from("--authenticate")]),
+            Ok(Mode::Authenticate)
+        );
+        assert!(parse_mode([OsString::from("--unrecognized")]).is_err());
+        assert!(parse_mode([OsString::from("--authenticate"), OsString::from("other")]).is_err());
     }
-    Some(cached.token)
-}
 
-fn cache_is_expired(expires_at_ms: i64) -> bool {
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
-    now_ms.is_some_and(|now| expires_at_ms <= now)
-}
-
-fn save_cached_token(path: &Path, token: &AccessToken) -> std::io::Result<()> {
-    let serialized = Zeroizing::new(
-        serde_json::to_vec(&CachedTokenRef {
-            token: token.expose_sensitive_token(),
-            expires_at_ms: token.expires_at().as_millisecond(),
-        })
-        .map_err(std::io::Error::other)?,
-    );
-    let mut options = OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path)?;
-    file.write_all(&serialized)?;
-    file.sync_all()
-}
-
-fn remove_cached_token(path: &Path) -> Result<(), String> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(format!("failed to remove cached token: {error}")),
+    #[test]
+    fn dotenv_not_found_is_ignored_and_other_failures_do_not_echo_line_contents() {
+        assert!(check_dotenv(Err(dotenvy::Error::Io(std::io::ErrorKind::NotFound.into()))).is_ok());
+        let line_secret = "WEBULL_SECRET=super-secret-value";
+        let result = check_dotenv(Err(dotenvy::Error::LineParse(line_secret.to_owned(), 7)));
+        let message = result
+            .err()
+            .unwrap_or_else(|| panic!("line parse failure must be reported"));
+        assert!(message.contains("index 7"));
+        assert!(!message.contains("WEBULL_SECRET"));
+        assert!(!message.contains("super-secret-value"));
+        assert!(
+            check_dotenv(Err(dotenvy::Error::Io(
+                std::io::ErrorKind::PermissionDenied.into()
+            )))
+            .is_err()
+        );
+        let var_error =
+            std::env::VarError::NotUnicode(std::ffi::OsString::from("super-secret-value"));
+        let result = check_dotenv(Err(dotenvy::Error::EnvVar(var_error)));
+        let message = result
+            .err()
+            .unwrap_or_else(|| panic!("environment variable failure must be reported"));
+        assert!(!message.contains("super-secret-value"));
     }
 }

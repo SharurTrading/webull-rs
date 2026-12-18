@@ -7,7 +7,7 @@ use std::{fmt, time::Duration};
 
 use thiserror::Error;
 
-use crate::auth::TokenStatus;
+use crate::auth::{AccessToken, TokenStatus};
 use crate::core::rate::{RateLimitKind, RateLimitReason};
 use crate::core::venue_message::VenueMessage;
 
@@ -64,7 +64,7 @@ pub enum ConfigurationError {
     #[error("token polling interval must be greater than zero")]
     InvalidTokenPollInterval,
     /// A configured rate limit had zero requests or a zero/unrepresentable window.
-    #[error("rate limit must have a positive request count and window")]
+    #[error("rate limit must have a positive request count and a positive representable window")]
     InvalidRateLimit,
     /// The exit reserve exceeded the configured maximum exit reserve, or a
     /// configured maximum was lowered below the current reserve.
@@ -73,11 +73,14 @@ pub enum ConfigurationError {
     /// The exit reserve would leave no ordinary order-mutation capacity.
     #[error("exit reserve must be smaller than the order-mutation request limit")]
     ExitReserveExhaustsCapacity,
-    /// The token wait deadline could not be represented.
-    #[error("token wait duration is out of range")]
+    /// The token wait timeout was zero or could not be represented on the
+    /// monotonic clock used for the wait deadline.
+    #[error(
+        "token wait timeout must be greater than zero and representable on the monotonic clock"
+    )]
     InvalidTokenWaitDuration,
-    /// A supplied existing access token was empty or contained a character
-    /// outside visible ASCII, so it could not be sent as a header value.
+    /// A supplied existing access token did not match the provider's
+    /// required shape of 32 ASCII hexadecimal characters.
     #[error("existing access token is invalid")]
     InvalidExistingToken,
     /// The TLS trust configuration could not be built.
@@ -130,13 +133,18 @@ pub enum ValidationError {
     RequestHeader,
 }
 
-/// Client errors never retain request headers, tokens, or raw response bodies.
+/// Client errors never retain request headers, token values, or raw response
+/// bodies, except a redacted, zeroizing [`AccessToken`] explicitly preserved
+/// for recovery by [`Self::TokenCheckFailed`], [`Self::TokenWaitTimeout`],
+/// and [`Self::AuthenticationSuperseded`].
 ///
-/// Provider error text is retained only as a redacted, zeroizing
+/// Untrusted provider response text is retained in a redacted, zeroizing
 /// [`VenueMessage`]. HTTP errors retain the safe status, venue error code,
 /// request identifier, and parsed `Retry-After` timing when the provider
 /// supplied them; a body that could not be read keeps its status and the typed
-/// read failure as [`Self::HttpBodyUnreadable`]. Rate-admission failures retain
+/// read failure as [`Self::HttpBodyUnreadable`]. A successful HTTP response
+/// whose body cannot be decoded retains its evidence as [`Self::HttpDecode`].
+/// Rate-admission failures retain
 /// the operation, category, reason, and advisory retry delay. A refused or
 /// queued-expired admission is neither signed nor sent; a permit refused at
 /// commit may follow local signing but is never sent and consumes no capacity.
@@ -148,10 +156,10 @@ pub enum ValidationError {
 pub enum Error {
     /// Invalid client or endpoint configuration.
     #[error("configuration error: {0}")]
-    Configuration(ConfigurationError),
+    Configuration(#[source] ConfigurationError),
     /// A request value failed validation before the request was sent.
     #[error("invalid request value: {0}")]
-    Validation(ValidationError),
+    Validation(#[source] ValidationError),
     /// A request body could not be encoded before any request was sent.
     #[error("{operation} request body could not be encoded")]
     Encode {
@@ -176,11 +184,16 @@ pub enum Error {
         /// Safe transport failure category.
         category: TransportFailure,
     },
-    /// The provider answered with a non-success HTTP status.
+    /// The provider answered with an HTTP status outside the operation's
+    /// documented success contract, including unsupported 2xx responses.
     ///
-    /// The variant is non-exhaustive so additional safe provider evidence can
-    /// be retained without breaking pattern matches.
-    #[error("{operation} returned HTTP {status}{}", HttpCodeSuffix(error_code.as_deref()))]
+    /// The provider error envelope is parsed best-effort: a malformed or
+    /// unsupported envelope shape leaves `error_code` and `message` absent while
+    /// the HTTP status, request identifier, and retry timing are retained.
+    /// Repeated fields cannot establish an authoritative code or message. The
+    /// variant is non-exhaustive so additional safe provider evidence can be
+    /// retained without breaking pattern matches.
+    #[error("{operation} returned HTTP {status}")]
     #[non_exhaustive]
     Http {
         /// Operation identity, never a signed URL.
@@ -189,9 +202,10 @@ pub enum Error {
         status: u16,
         /// Provider error code, when the response carried one. Unknown future
         /// codes are preserved verbatim and do not imply definitive rejection.
-        error_code: Option<String>,
-        /// Provider request identifier, when present.
-        request_id: Option<String>,
+        /// The provider may echo sensitive data, so formatting is redacted.
+        error_code: Option<VenueMessage>,
+        /// Provider request identifier, when present, redacted in formatting.
+        request_id: Option<VenueMessage>,
         /// Retry timing parsed from the provider's `Retry-After` header, when
         /// the header was present and parseable as delta-seconds or an
         /// HTTP-date. `None` when the header was absent or unparseable.
@@ -215,8 +229,8 @@ pub enum Error {
         operation: &'static str,
         /// HTTP status code.
         status: u16,
-        /// Provider request identifier, when present.
-        request_id: Option<String>,
+        /// Provider request identifier, when present, redacted in formatting.
+        request_id: Option<VenueMessage>,
         /// Retry timing parsed from the provider's `Retry-After` header, when
         /// the header was present and parseable.
         retry_after: Option<Duration>,
@@ -224,9 +238,27 @@ pub enum Error {
         #[source]
         body_error: Box<Error>,
     },
+    /// A successful HTTP response was fully read but its body could not be
+    /// decoded. The HTTP status, identifier and retry timing remain available
+    /// alongside the typed decoder failure. No raw body is retained.
+    #[error("{operation} returned HTTP {status}; the response could not be decoded: {source}")]
+    #[non_exhaustive]
+    HttpDecode {
+        /// Operation identity, never a signed URL.
+        operation: &'static str,
+        /// Successful HTTP status code.
+        status: u16,
+        /// Provider request identifier, redacted in formatting.
+        request_id: Option<VenueMessage>,
+        /// Parsed `Retry-After` timing, when available.
+        retry_after: Option<Duration>,
+        /// Underlying typed decoding failure.
+        #[source]
+        source: Box<Error>,
+    },
     /// Rate admission was not completed for an outbound request.
     ///
-    /// Three cases produce this error:
+    /// The following cases produce this error:
     ///
     /// - Admission was refused or the queued admission deadline elapsed before
     ///   a permit was granted: the request is neither signed nor sent, and no
@@ -242,6 +274,12 @@ pub enum Error {
     ///   admission class has no spare capacity. The request may already be
     ///   signed, the stale entry is never consumed, no capacity is consumed,
     ///   and the request is never sent.
+    /// - Provider cooldown evidence blocks admission or invalidates permission
+    ///   at commit (`RateLimitReason::ProviderCooldown`). A refused commit
+    ///   refunds its window entry and sends nothing.
+    /// - A policy's requested window overlaps discarded shared history
+    ///   (`RateLimitReason::HistoryUnavailable`). Admission stays closed until
+    ///   the missing history is outside that window.
     ///
     /// A successful commit revalidates the entry under the window lock and
     /// always leaves an entry timestamped at commit time: a current entry is
@@ -253,8 +291,9 @@ pub enum Error {
     /// window entry that cannot be re-admitted is refused with `QueueBusy` or
     /// `WindowFull`, not `DeadlineElapsed`.
     ///
-    /// `retry_after` is the advisory rolling-window delay at refusal and may be
-    /// zero when capacity was available.
+    /// `retry_after` is the advisory delay at refusal, accounting for the
+    /// provider cooldown, retained history, and rolling window. It may be zero
+    /// when capacity was available and no cooldown or history restriction applied.
     #[error(
         "{operation} rate admission was not completed: {reason} ({kind}); retry after {retry_after:?}"
     )]
@@ -266,8 +305,9 @@ pub enum Error {
         kind: RateLimitKind,
         /// Why admission was not completed.
         reason: RateLimitReason,
-        /// Advisory rolling-window delay after which the same admission class
-        /// could next fit at the time of refusal.
+        /// Advisory delay after which the same admission class could next fit
+        /// at the time of refusal, accounting for provider cooldown, retained
+        /// history, and the rolling window.
         retry_after: Duration,
     },
     /// The response exceeded the configured streaming size bound.
@@ -282,6 +322,18 @@ pub enum Error {
         /// Configured maximum response bytes.
         limit: usize,
     },
+    /// A response buffer could not be allocated within the configured size
+    /// bound. Any already-read plaintext is zeroized on the error path.
+    #[error("{operation} could not allocate a {requested}-byte response buffer")]
+    ResponseAllocationFailed {
+        /// Operation identity, never a signed URL.
+        operation: &'static str,
+        /// Requested allocation size in bytes.
+        requested: usize,
+        /// Safe allocation failure evidence.
+        #[source]
+        source: std::collections::TryReserveError,
+    },
     /// A successful response did not match the expected wire model.
     ///
     /// The response body is not retained; only the safe failure category is
@@ -293,13 +345,46 @@ pub enum Error {
         /// Safe decode failure category.
         failure: DecodeFailure,
     },
-    /// Token verification remained pending until the wait deadline elapsed.
+    /// Another call to authenticate is already in progress on this client or a clone.
+    #[error("authentication is already in progress")]
+    AuthenticationInProgress,
+    /// The token state was explicitly cleared during authentication, preventing
+    /// the attempt from installing a token or changing the cleared state.
+    #[error("authentication was superseded by a token state change")]
+    #[non_exhaustive]
+    AuthenticationSuperseded {
+        /// Token from the superseded operation, if one was observed.
+        /// Its value is redacted in formatting and zeroized on drop.
+        token: Option<AccessToken>,
+    },
+    /// Token verification was not confirmed before the wait deadline elapsed.
+    ///
+    /// The last observed token is preserved so the
+    /// caller can retry authentication with the same token rather than starting
+    /// another 2FA flow. Its value is redacted in `Debug` and zeroized on drop.
     #[error("token verification did not complete within {timeout:?} (last status: {last_status})")]
+    #[non_exhaustive]
     TokenWaitTimeout {
         /// Configured wait deadline.
         timeout: Duration,
         /// Last observed token status.
         last_status: TokenStatus,
+        /// Last observed token retained for recovery.
+        token: AccessToken,
+    },
+    /// Verification of a newly created token failed before it completed.
+    ///
+    /// The create request succeeded, so the token is preserved for recovery
+    /// instead of being silently dropped with the failed check. Its value is
+    /// redacted in `Debug` and zeroized on drop.
+    #[error("token verification failed after creating a token: {source}")]
+    #[non_exhaustive]
+    TokenCheckFailed {
+        /// Created token retained for recovery.
+        token: AccessToken,
+        /// Underlying check-request failure.
+        #[source]
+        source: Box<Error>,
     },
     /// Token lifecycle status is not usable for authenticated requests.
     ///
@@ -333,25 +418,57 @@ pub enum Error {
 }
 
 impl Error {
-    /// Returns the safe provider error code for an [`Self::Http`] failure.
+    /// Explicitly exposes the provider error code for an [`Self::Http`] failure.
+    /// The remote value is untrusted and may contain sensitive data; do not log
+    /// or persist it automatically.
     #[must_use]
     pub fn error_code(&self) -> Option<&str> {
         match self {
-            Self::Http { error_code, .. } => error_code.as_deref(),
+            Self::Http { error_code, .. } => {
+                error_code.as_ref().map(VenueMessage::expose_sensitive_text)
+            }
+            _ => None,
+        }
+    }
+
+    /// Explicitly exposes a provider request identifier from an HTTP failure.
+    /// The remote value is untrusted and may contain sensitive data; do not log
+    /// or persist it automatically.
+    #[must_use]
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            Self::Http { request_id, .. }
+            | Self::HttpBodyUnreadable { request_id, .. }
+            | Self::HttpDecode { request_id, .. } => {
+                request_id.as_ref().map(VenueMessage::expose_sensitive_text)
+            }
             _ => None,
         }
     }
 }
 
-#[derive(Clone, Copy)]
-struct HttpCodeSuffix<'a>(Option<&'a str>);
+#[cfg(test)]
+mod tests {
+    use std::error::Error as _;
 
-impl fmt::Display for HttpCodeSuffix<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(code) = self.0 {
-            write!(formatter, " ({code})")
-        } else {
-            Ok(())
-        }
+    use super::*;
+
+    #[test]
+    fn wrapped_configuration_and_validation_errors_expose_typed_sources() {
+        let configuration = Error::Configuration(ConfigurationError::InvalidRequestTimeout);
+        assert!(
+            configuration
+                .source()
+                .and_then(|source| source.downcast_ref::<ConfigurationError>())
+                .is_some_and(|source| *source == ConfigurationError::InvalidRequestTimeout)
+        );
+
+        let validation = Error::Validation(ValidationError::Nonce);
+        assert!(
+            validation
+                .source()
+                .and_then(|source| source.downcast_ref::<ValidationError>())
+                .is_some_and(|source| *source == ValidationError::Nonce)
+        );
     }
 }

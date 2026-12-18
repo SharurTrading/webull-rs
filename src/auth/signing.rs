@@ -23,8 +23,11 @@ pub(crate) const HEADER_HOST: &str = "host";
 
 /// Deterministic signing inputs shared with headers outside the signature.
 ///
-/// `query` must already be in [`canonical_query`] order so transport and
-/// signing use one canonicalization of the transmitted query.
+/// `query` may be in any order: [`sign`] sorts keys and each key's values,
+/// drops keys with no values, and merges duplicate key entries before building
+/// the signing string, so caller ordering cannot diverge from the canonical
+/// query used for transmission. Query names that collide with signing header
+/// names are rejected.
 pub(crate) struct SigningInputs<'a> {
     pub(crate) host: &'a str,
     pub(crate) path: &'a str,
@@ -34,9 +37,11 @@ pub(crate) struct SigningInputs<'a> {
     pub(crate) nonce: &'a str,
 }
 
-/// Returns query pairs in the canonical order shared by signing and the
-/// transmitted URL: keys in `BTreeMap` order, each key's values sorted, and
-/// keys with no values omitted because transport sends no pair for them.
+/// Returns query pairs in the canonical order used for the transmitted URL:
+/// keys in `BTreeMap` order, each key's values sorted, and keys with no values
+/// omitted because transport sends no pair for them. [`sign`] applies the same
+/// normalization internally, so a noncanonical input slice still signs as the
+/// canonical one.
 pub(crate) fn canonical_query(query: &BTreeMap<String, Vec<String>>) -> Vec<(&str, Vec<&str>)> {
     query
         .iter()
@@ -51,27 +56,37 @@ pub(crate) fn canonical_query(query: &BTreeMap<String, Vec<String>>) -> Vec<(&st
 
 /// Computes the documented Webull signature and returns it as standard base64.
 ///
-/// Follows the [signature documentation](https://developer.webull.com/apis/docs/authentication/signature):
+/// Follows the [AU signature documentation](https://developer.webull.com.au/apis/docs/authentication/signature):
 /// HMAC-SHA256 over the URL-encoded signing string, with the uppercase SHA256
-/// body hash. The AU copy of the page currently shows an MD5 body hash and a
-/// different result in its worked example while its own algorithm text
-/// specifies SHA256; the US page's SHA256 example is the one this function and
-/// its test pin.
-pub(crate) fn sign(credentials: &Credentials, inputs: &SigningInputs<'_>) -> Result<String, Error> {
+/// body hash. The AU page currently shows an MD5 body hash and a different
+/// result in its worked example while its own algorithm text specifies SHA256;
+/// this function and its test pin the SHA256 algorithm text against the US
+/// page's SHA256 worked example.
+pub(crate) fn sign(
+    credentials: &Credentials,
+    inputs: &SigningInputs<'_>,
+) -> Result<Zeroizing<String>, Error> {
     if inputs.path.is_empty() {
         return Err(Error::Signing);
     }
 
     let parameters = {
-        // `inputs.query` already carries the canonical key order and sorted
-        // values; merge signing headers into that sorted view without sorting
-        // the query again. A signing header that collides with a query name
-        // keeps the same combined sorted order.
-        let mut parameters: BTreeMap<&str, Vec<&str>> = inputs
-            .query
-            .iter()
-            .map(|(name, values)| (*name, values.clone()))
-            .collect();
+        // Normalize the caller's query here rather than trusting its order:
+        // drop empty value vectors (transport sends no pair for them), merge
+        // duplicate key entries and sort every key's values.
+        let mut parameters: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for (name, values) in inputs.query {
+            if values.is_empty() {
+                continue;
+            }
+            parameters
+                .entry(*name)
+                .or_default()
+                .extend(values.iter().copied());
+        }
+        for values in parameters.values_mut() {
+            values.sort_unstable();
+        }
         for (name, value) in [
             (HEADER_APP_KEY, credentials.app_key()),
             (HEADER_TIMESTAMP, inputs.timestamp),
@@ -80,54 +95,62 @@ pub(crate) fn sign(credentials: &Credentials, inputs: &SigningInputs<'_>) -> Res
             (HEADER_NONCE, inputs.nonce),
             (HEADER_HOST, inputs.host),
         ] {
-            let values = parameters.entry(name).or_default();
-            let position = values.partition_point(|existing| *existing < value);
-            values.insert(position, value);
+            // The official Python SDK's `calc_signature` prepends header
+            // values to colliding queries:
+            // https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/core/auth/composer/default_signature_composer.py
+            // No supported route needs this ambiguous combination; reject it
+            // before sending rather than inventing a signing order.
+            if parameters.keys().any(|key| key.eq_ignore_ascii_case(name)) {
+                return Err(Error::Signing);
+            }
+            parameters.insert(name, vec![value]);
         }
         parameters
     };
 
-    let str1 = {
-        let mut str1 = String::new();
-        for (name, values) in parameters {
-            if !str1.is_empty() {
-                str1.push('&');
-            }
-            str1.push_str(name);
-            str1.push('=');
-            let mut values = values.iter();
-            if let Some(first) = values.next() {
-                str1.push_str(first);
-                for value in values {
-                    str1.push('&');
-                    str1.push_str(value);
-                }
-            }
-        }
-        str1
-    };
-
-    let mut string_to_sign = String::with_capacity(
-        inputs.path.len() + str1.len() + if inputs.body.is_some() { 66 } else { 0 },
-    );
+    // The canonical string includes the app key. Allocate enough space before
+    // writing credentials so growing the string cannot leave stale copies.
+    let parameters_len: usize = parameters
+        .iter()
+        .map(|(name, values)| {
+            name.len()
+                + 2
+                + values.iter().map(|value| value.len()).sum::<usize>()
+                + values.len().saturating_sub(1)
+        })
+        .sum();
+    let mut string_to_sign = Zeroizing::new(String::with_capacity(
+        inputs.path.len() + parameters_len + if inputs.body.is_some() { 65 } else { 0 },
+    ));
     string_to_sign.push_str(inputs.path);
-    string_to_sign.push('&');
-    string_to_sign.push_str(&str1);
+    for (name, values) in parameters {
+        string_to_sign.push('&');
+        string_to_sign.push_str(name);
+        string_to_sign.push('=');
+        for (index, value) in values.into_iter().enumerate() {
+            if index != 0 {
+                string_to_sign.push('&');
+            }
+            string_to_sign.push_str(value);
+        }
+    }
     if let Some(body) = inputs.body.filter(|body| !body.is_empty()) {
         let hash = digest::digest(&digest::SHA256, body);
-        let mut uppercase = String::with_capacity(hash.as_ref().len() * 2);
-        for byte in hash.as_ref() {
-            push_hex_uppercase(&mut uppercase, *byte);
-        }
         string_to_sign.push('&');
-        string_to_sign.push_str(&uppercase);
+        for byte in hash.as_ref() {
+            push_hex_uppercase(&mut string_to_sign, *byte);
+        }
     }
 
     let encoded = percent_encode_unreserved(&string_to_sign);
-    let signing_key = Zeroizing::new(format!("{}&", credentials.app_secret()));
+    let mut signing_key = Zeroizing::new(String::with_capacity(credentials.app_secret().len() + 1));
+    signing_key.push_str(credentials.app_secret());
+    signing_key.push('&');
     let key = hmac::Key::new(hmac::HMAC_SHA256, signing_key.as_bytes());
     let tag = hmac::sign(&key, encoded.as_bytes());
-    Ok(base64::engine::general_purpose::STANDARD.encode(tag.as_ref()))
+    Ok(Zeroizing::new(
+        base64::engine::general_purpose::STANDARD.encode(tag.as_ref()),
+    ))
 }
 
 fn push_hex_uppercase(output: &mut String, byte: u8) {
@@ -136,16 +159,22 @@ fn push_hex_uppercase(output: &mut String, byte: u8) {
     output.push(char::from(HEX[usize::from(byte & 0x0f)]));
 }
 
-fn percent_encode_unreserved(value: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut output = String::with_capacity(value.len());
+fn is_unreserved(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~')
+}
+
+fn percent_encode_unreserved(value: &str) -> Zeroizing<String> {
+    let capacity: usize = value
+        .bytes()
+        .map(|byte| if is_unreserved(byte) { 1 } else { 3 })
+        .sum();
+    let mut output = Zeroizing::new(String::with_capacity(capacity));
     for byte in value.as_bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+        if is_unreserved(*byte) {
             output.push(char::from(*byte));
         } else {
             output.push('%');
-            output.push(char::from(HEX[usize::from(byte >> 4)]));
-            output.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            push_hex_uppercase(&mut output, *byte);
         }
     }
     output
@@ -156,7 +185,7 @@ mod tests {
     use super::*;
 
     // The US signature page's worked example (SHA256 body hash, result
-    // WmKFp...). The AU copy of the page currently shows an MD5 body hash
+    // WmKFp...). The AU signature page currently shows an MD5 body hash
     // E296... and result kvlS6... in its worked example, contradicting its own
     // HMAC-SHA256 algorithm text; do not change this fixture to match the
     // inconsistent AU example.
@@ -187,7 +216,10 @@ mod tests {
             },
         )
         .unwrap_or_else(|error| panic!("documented example must sign: {error}"));
-        assert_eq!(signature, "WmKFpDtQMSUhCYjmgA66EX5dQo+pS4qOwu3Kl0tb6KU=");
+        assert_eq!(
+            signature.as_str(),
+            "WmKFpDtQMSUhCYjmgA66EX5dQo+pS4qOwu3Kl0tb6KU="
+        );
     }
 
     #[test]
@@ -221,7 +253,10 @@ mod tests {
         assert_eq!(first, second);
     }
 
-    fn sign_with_query(credentials: &Credentials, query: &BTreeMap<String, Vec<String>>) -> String {
+    fn sign_with_query(
+        credentials: &Credentials,
+        query: &BTreeMap<String, Vec<String>>,
+    ) -> Zeroizing<String> {
         let query = canonical_query(query);
         sign(
             credentials,
@@ -240,10 +275,10 @@ mod tests {
     #[test]
     fn percent_encoding_leaves_only_unreserved_characters() {
         assert_eq!(
-            percent_encode_unreserved("/p?a=1&a=2"),
+            percent_encode_unreserved("/p?a=1&a=2").as_str(),
             "%2Fp%3Fa%3D1%26a%3D2"
         );
-        assert_eq!(percent_encode_unreserved("-._~"), "-._~");
+        assert_eq!(percent_encode_unreserved("-._~").as_str(), "-._~");
     }
 
     #[test]
@@ -269,39 +304,88 @@ mod tests {
         );
     }
 
-    // Expected values below were computed independently from the documented
-    // algorithm with Python's `hmac`/`hashlib` and RFC 3986 percent-encoding
-    // (confirmed with OpenSSL), using the synthetic credentials and the fixed
-    // host, path, timestamp, and nonce supplied by `sign_with_query`.
-    //
-    // In the collision case the canonical query values "aa", "zz" for `host`
-    // merge with the signing `host` value "api.webull.com" as:
-    //   host=aa&api.webull.com&zz
-    // Appending the signing value after the query values instead would produce
-    // host=aa&zz&api.webull.com and the different signature asserted against
-    // below.
     #[test]
-    fn signing_header_collision_merges_query_and_header_values_in_sorted_order() {
+    fn unsorted_query_inputs_are_normalized_before_signing() {
         let credentials = Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
-        let mut collision = BTreeMap::new();
-        collision.insert("host".to_owned(), vec!["zz".to_owned(), "aa".to_owned()]);
-        collision.insert("a".to_owned(), vec!["1".to_owned()]);
-        let collision_signature = sign_with_query(&credentials, &collision);
+        let sorted = [("a", vec!["1", "2"])];
+        let unsorted = [("a", vec!["2", "1"])];
+        let duplicate_key = [("a", vec!["2"]), ("a", vec!["1"])];
+        let with_empty_vector = [("unused", Vec::<&str>::new()), ("a", vec!["2", "1"])];
+        let empty_only = [("unused", Vec::<&str>::new())];
+        let no_query: [(&str, Vec<&str>); 0] = [];
+        let signature = |query: &[(&str, Vec<&str>)]| {
+            sign(
+                &credentials,
+                &SigningInputs {
+                    host: "api.webull.com",
+                    path: "/openapi/config",
+                    query,
+                    body: None,
+                    timestamp: "2026-01-01T00:00:00Z",
+                    nonce: "0123456789abcdef0123456789abcdef",
+                },
+            )
+            .unwrap_or_else(|error| panic!("fixture request must sign: {error}"))
+        };
+        let sorted_signature = signature(&sorted);
         assert_eq!(
-            collision_signature,
-            "5KTWgbNy4bm9bQIGwBfAyqy9DEh61XLo6+fsED0BsGw="
+            signature(&unsorted),
+            sorted_signature,
+            "sign must normalize each key's value order"
         );
-        assert_ne!(
-            collision_signature, "Ul1demQChQf13QPooHVkQahDVe4Iv+zv3b1LDII10dk=",
-            "the signing-header value must be merged in sorted order, not appended"
+        assert_eq!(
+            signature(&duplicate_key),
+            sorted_signature,
+            "duplicate query key entries must merge rather than overwrite"
         );
+        assert_eq!(
+            signature(&with_empty_vector),
+            sorted_signature,
+            "sign must drop query keys with empty value vectors"
+        );
+        assert_eq!(
+            signature(&empty_only),
+            signature(&no_query),
+            "an empty query value vector must not contribute a name= pair"
+        );
+    }
 
+    #[test]
+    fn signing_refuses_queries_colliding_with_signing_header_names() {
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        for name in [
+            HEADER_HOST,
+            HEADER_APP_KEY,
+            HEADER_TIMESTAMP,
+            HEADER_SIGNATURE_ALGORITHM,
+            HEADER_SIGNATURE_VERSION,
+            HEADER_NONCE,
+            "Host",
+            "X-App-Key",
+        ] {
+            let query = [(name, vec!["query-value"])];
+            let result = sign(
+                &credentials,
+                &SigningInputs {
+                    host: "api.webull.com",
+                    path: "/openapi/config",
+                    query: &query,
+                    body: None,
+                    timestamp: "2026-01-01T00:00:00Z",
+                    nonce: "0123456789abcdef0123456789abcdef",
+                },
+            );
+            assert!(matches!(result, Err(Error::Signing)));
+        }
+
+        // An independent RFC 3986/HMAC-SHA256 vector for ordinary queries.
         let mut non_collision = BTreeMap::new();
         non_collision.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
         non_collision.insert("a".to_owned(), vec!["z".to_owned()]);
         assert_eq!(
-            sign_with_query(&credentials, &non_collision),
+            sign_with_query(&credentials, &non_collision).as_str(),
             "Kx2CfT0iF3MtGwWMZe+yKDDiPeverrzOBBf5Vhkqmx4="
         );
     }
