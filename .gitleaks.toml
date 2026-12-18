@@ -8,8 +8,11 @@ useDefault = true
 description = "Ignore local Rust build artifacts"
 paths = ['''^target/''']
 
+# The initial commit still contains the removed `.kache.toml`, whose public cache
+# namespace trips the generic API key rule during full-history scans. The value is
+# not an authentication credential; no active kache configuration remains.
 [[allowlists]]
-description = "Public Kache cache namespace, not an authentication credential"
+description = "Historical public Kache cache namespace, not an authentication credential"
 ruleIDs = ["generic-api-key"]
 regexTarget = "secret"
 regexes = ['''^sharurtrading-kache-prepass-2026-10-11$''']
