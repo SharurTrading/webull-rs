@@ -83,6 +83,12 @@ operation is required.
   safe diagnostics. Callers acquire secrets; the library never loads `.env` files.
   HTTPS/WSS is required except exact loopback fixture hosts. Ignore ambient proxy
   variables; proxy use is explicit. Never ship partner-wide credentials to users.
+  The operator-approved dependency boundary in [SECURITY.md](SECURITY.md)
+  permits audited transient dependency-owned protocol/parser buffers only;
+  the crate zeroizes every sensitive allocation it controls. Production token
+  persistence belongs to consumers. Explicitly invoked test-only executables
+  may use the operator-enabled, ignored private local token cache; ordinary CI
+  and library code must never read or write it.
 - **WB-RUNTIME-01:** The caller owns the async runtime. No hidden runtime, blocking
   executor work, or synchronization guard across `.await`. Every task has a named
   owner, cancellation, and joined teardown. Dropping a task handle is not shutdown.

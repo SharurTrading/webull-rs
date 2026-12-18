@@ -5,23 +5,24 @@
 
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+use http::Method;
 use parking_lot::Mutex;
-use reqwest::Method;
 use secrecy::{ExposeSecret, SecretString};
 use tokio::sync::Notify;
+use zeroize::Zeroizing;
 
 use crate::{
     auth::{self, AccessToken, ApiConfig, Authentication, Credentials, TokenStatus},
     client::{
         builder::ClientBuilder,
         transport::{
-            AdmissionClass, SignedRequest, SignedResponse, TransportContext, execute_signed,
-            rate_limit_error,
+            AdmissionClass, HttpClient, SignedRequest, SignedResponse, TransportContext,
+            execute_signed, format_timestamp, insert_header, rate_limit_error,
         },
     },
     core::{
-        Clock, ConfigurationError, DecodeFailure, Endpoints, Error, RateLimitExceeded,
-        RateLimitKind, RateLimiter, RatePermit,
+        AddressResolver, Clock, ConfigurationError, DecodeFailure, Endpoints, Error,
+        RateLimitExceeded, RateLimitKind, RateLimiter, RatePermit,
     },
 };
 
@@ -45,9 +46,29 @@ async fn acquire_admission(
 /// reading the reuse hint are observed atomically.
 #[derive(Default)]
 pub(super) struct TokenState {
-    installed: Option<Arc<AccessToken>>,
+    authorized: Option<Arc<ProductAuthorization>>,
     pending_existing: Option<SecretString>,
     authentication: AuthenticationState,
+}
+
+/// One successful authentication observation. The shared allocation is also
+/// the identity of this authority, even when the provider requires no token.
+pub(crate) struct ProductAuthorization {
+    token: Option<Arc<AccessToken>>,
+}
+
+enum RequestAuthority<'a, 'state> {
+    Authentication(Option<&'a AuthenticationAttempt<'state>>),
+    Product(Arc<ProductAuthorization>),
+}
+
+/// Route metadata selected by the owning product module. It is never exposed
+/// as a general-purpose public request interface.
+pub(crate) struct MutationRoute {
+    pub(crate) operation: &'static str,
+    pub(crate) path: &'static str,
+    pub(crate) version: &'static str,
+    pub(crate) extra_headers: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Default)]
@@ -61,15 +82,19 @@ enum AuthenticationState {
 impl TokenState {
     pub(super) fn with_pending_existing(existing: Option<SecretString>) -> Self {
         Self {
-            installed: None,
+            authorized: None,
             pending_existing: existing,
             authentication: AuthenticationState::Idle,
         }
     }
 
     fn clear_tokens(&mut self) {
-        self.installed = None;
+        self.authorized = None;
         self.pending_existing = None;
+    }
+
+    fn installed(&self) -> Option<&Arc<AccessToken>> {
+        self.authorized.as_ref()?.token.as_ref()
     }
 }
 
@@ -111,11 +136,11 @@ impl<'a> AuthenticationAttempt<'a> {
             return false;
         }
         if !token.is_usable_at(now)
-            && state.installed.as_ref().is_some_and(|installed| {
+            && state.installed().is_some_and(|installed| {
                 installed.expose_sensitive_token() == token.expose_sensitive_token()
             })
         {
-            state.installed = None;
+            state.authorized = None;
         }
         true
     }
@@ -152,12 +177,14 @@ impl<'a> AuthenticationAttempt<'a> {
             return Err(Error::AuthenticationSuperseded { token });
         }
         state.clear_tokens();
-        match token {
-            Some(token) => {
-                state.installed = Some(Arc::new(token.clone()));
-                Ok(Authentication::Token(token))
-            }
-            None => Ok(Authentication::TokenNotRequired),
+        if let Some(token) = token {
+            state.authorized = Some(Arc::new(ProductAuthorization {
+                token: Some(Arc::new(token.clone())),
+            }));
+            Ok(Authentication::Token(token))
+        } else {
+            state.authorized = Some(Arc::new(ProductAuthorization { token: None }));
+            Ok(Authentication::TokenNotRequired)
         }
     }
 }
@@ -173,9 +200,9 @@ impl Drop for AuthenticationAttempt<'_> {
 ///
 /// Clones share the HTTP client, the token lifecycle state (installed token
 /// and pending reuse hint), and the rate-limit budgets. The caller owns the
-/// Tokio runtime, including its I/O and time drivers. The client implements
-/// no automatic retries and disables the transport's retry policy and idle
-/// connection reuse.
+/// Tokio runtime, including its I/O and time drivers. Each REST request owns
+/// its HTTP/1 connection and has no automatic retry or idle connection reuse.
+/// Remote hostname resolution is explicitly supplied by the caller.
 ///
 /// Rate admission is awaited before a request is signed, so the request
 /// timestamp and signature are produced after any queue wait. Admission is
@@ -220,10 +247,9 @@ impl Drop for AuthenticationAttempt<'_> {
 /// [`Error::TokenExpired`] with the uncommitted admission refunded and nothing
 /// is sent.
 ///
-/// Config and token requests use ordinary admission. Exit-class admission,
-/// which may use reserve-protected order-mutation capacity, is reserved for
-/// cancel and close order routes when the trading API is added; no such route
-/// is exposed yet.
+/// Config and token requests use ordinary admission. Exit-class admission
+/// may use reserve-protected order-mutation capacity for cancellation or an
+/// explicitly caller-designated closing order.
 ///
 /// # Cancellation
 ///
@@ -242,7 +268,8 @@ impl Drop for AuthenticationAttempt<'_> {
 pub struct Client {
     pub(super) credentials: Arc<Credentials>,
     pub(super) endpoints: Endpoints,
-    pub(super) http: reqwest::Client,
+    pub(super) http: HttpClient,
+    pub(super) resolver: Option<Arc<dyn AddressResolver>>,
     pub(super) admission_timeout: Duration,
     pub(super) response_limit: usize,
     pub(super) clock: Arc<dyn Clock>,
@@ -272,6 +299,10 @@ impl Client {
         &self.endpoints
     }
 
+    pub(crate) fn resolver(&self) -> Option<&dyn AddressResolver> {
+        self.resolver.as_deref()
+    }
+
     /// Returns the installed access token's last observed lifecycle status
     /// without exposing its value.
     ///
@@ -284,18 +315,17 @@ impl Client {
     pub fn token_status(&self) -> Option<TokenStatus> {
         self.token_state
             .lock()
-            .installed
-            .as_ref()
+            .installed()
             .map(|token| token.status().clone())
     }
 
-    /// Removes the installed token and any pending existing-token hint as one
-    /// observation.
+    /// Removes the installed token, authentication authority, and any pending
+    /// existing-token hint as one observation.
     ///
     /// A request still waiting for rate admission reads token state after
     /// admission, so it observes the cleared state and does not send the
-    /// removed token. A request that already read the token state may still
-    /// carry the token it observed. An in-progress authentication is marked
+    /// removed token. A request that already committed its outbound attempt
+    /// may still complete using the authority it observed. An in-progress authentication is marked
     /// superseded and cannot install a late token.
     pub fn clear_access_token(&self) {
         let superseded = {
@@ -319,7 +349,7 @@ impl Client {
     /// Ordinary order-mutation requests stop below
     /// `order_mutation.max_requests() - reserve`; exit-class requests may use
     /// the full order-mutation limit. Exit-class admission is reserved for
-    /// cancel and close order routes when the trading API is added; config and
+    /// cancel and caller-designated close order operations; config and
     /// token requests are ordinary. Zero releases the reserve. Every clone and
     /// every independently built client sharing the limiter observes the
     /// latest replacement, and waiting ordinary requests are rechecked
@@ -384,9 +414,11 @@ impl Client {
                     version: API_VERSION,
                     query: &query,
                     body: None,
+                    extra_headers: &[],
+                    retain_failure_body: false,
                 },
                 None,
-                attempt,
+                RequestAuthority::Authentication(attempt),
             )
             .await?;
         body.decode(auth::decode_config)
@@ -589,9 +621,11 @@ impl Client {
                     version: API_VERSION,
                     query: &query,
                     body: Some(body),
+                    extra_headers: &[],
+                    retain_failure_body: false,
                 },
                 None,
-                Some(attempt),
+                RequestAuthority::Authentication(Some(attempt)),
             )
             .await?;
         response.decode(auth::decode_token)
@@ -618,9 +652,11 @@ impl Client {
                     version: API_VERSION,
                     query: &query,
                     body: Some(body),
+                    extra_headers: &[],
+                    retain_failure_body: false,
                 },
                 Some(deadline),
-                Some(attempt),
+                RequestAuthority::Authentication(Some(attempt)),
             )
             .await?;
         // The check route reports the status of the supplied token. A response
@@ -642,17 +678,16 @@ impl Client {
         let now = self.clock.now();
         let mut state = self.token_state.lock();
         let expired = state
-            .installed
-            .as_ref()
+            .installed()
             .is_some_and(|token| !token.is_usable_at(now));
         if expired {
-            state.installed = None;
+            state.authorized = None;
         }
     }
 
     fn existing_token_for_create(&self) -> Option<SecretString> {
         let state = self.token_state.lock();
-        if let Some(token) = &state.installed {
+        if let Some(token) = state.installed() {
             return Some(SecretString::from(
                 token.expose_sensitive_token().to_owned(),
             ));
@@ -664,7 +699,7 @@ impl Client {
         &self,
         request: SignedRequest<'_>,
         operation_deadline: Option<tokio::time::Instant>,
-        attempt: Option<&AuthenticationAttempt<'_>>,
+        authority: RequestAuthority<'_, '_>,
     ) -> Result<SignedResponse, Error> {
         let deadline = tokio::time::Instant::now()
             .checked_add(self.admission_timeout)
@@ -672,10 +707,32 @@ impl Client {
                 ConfigurationError::InvalidAdmissionTimeout,
             ))?;
         let deadline = operation_deadline.map_or(deadline, |operation| deadline.min(operation));
-        let auth_superseded = || attempt.is_some_and(AuthenticationAttempt::is_superseded);
-        if auth_superseded() {
-            return Err(Error::AuthenticationSuperseded { token: None });
-        }
+        let attempt = match &authority {
+            RequestAuthority::Authentication(attempt) => *attempt,
+            RequestAuthority::Product(_) => None,
+        };
+        let check_authority = || match &authority {
+            RequestAuthority::Authentication(attempt) => {
+                if attempt.is_some_and(AuthenticationAttempt::is_superseded) {
+                    Err(Error::AuthenticationSuperseded { token: None })
+                } else {
+                    Ok(())
+                }
+            }
+            RequestAuthority::Product(authorization) => {
+                let state = self.token_state.lock();
+                if state
+                    .authorized
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, authorization))
+                {
+                    Ok(())
+                } else {
+                    Err(Error::AuthenticationRequired)
+                }
+            }
+        };
+        check_authority()?;
         let admission = acquire_admission(&self.rate_limiter, request.admission, deadline);
         let permit = if let Some(attempt) = attempt {
             tokio::select! {
@@ -687,30 +744,59 @@ impl Client {
         } else {
             admission.await
         };
-        if auth_superseded() {
-            return Err(Error::AuthenticationSuperseded { token: None });
-        }
+        check_authority()?;
         let permit = permit.map_err(|refused| rate_limit_error(request.operation, refused))?;
-        let token = self.active_token()?;
+        let token = match &authority {
+            RequestAuthority::Authentication(_) => self.active_token()?,
+            RequestAuthority::Product(authorization) => {
+                let token = authorization.token.clone();
+                if let Some(token) = &token {
+                    self.check_token_expiry(token)?;
+                }
+                token
+            }
+        };
+        let pre_send_authority = || {
+            check_authority()?;
+            if matches!(&authority, RequestAuthority::Authentication(_))
+                && let Some(observed) = &token
+                && !self
+                    .token_state
+                    .lock()
+                    .installed()
+                    .is_some_and(|current| Arc::ptr_eq(current, observed))
+            {
+                return Err(Error::AuthenticationSuperseded { token: None });
+            }
+            Ok(())
+        };
         let context = TransportContext {
             credentials: self.credentials.as_ref(),
             endpoints: &self.endpoints,
             http: &self.http,
+            resolver: self.resolver(),
             response_limit: self.response_limit,
             clock: self.clock.as_ref(),
             nonce_source: self.nonce_source.as_ref(),
             access_token: token.as_deref(),
             rate_limiter: &self.rate_limiter,
-            auth_superseded: attempt.map(|_| &auth_superseded as &(dyn Fn() -> bool + Send + Sync)),
+            pre_send_authority: Some(&pre_send_authority),
+            extra_headers: request.extra_headers,
+            retain_failure_body: request.retain_failure_body,
         };
         execute_signed(&context, request, permit).await
     }
 
     fn active_token(&self) -> Result<Option<Arc<AccessToken>>, Error> {
-        let token = self.token_state.lock().installed.as_ref().map(Arc::clone);
+        let token = self.token_state.lock().installed().map(Arc::clone);
         let Some(token) = token else {
             return Ok(None);
         };
+        self.check_token_expiry(&token)?;
+        Ok(Some(token))
+    }
+
+    fn check_token_expiry(&self, token: &AccessToken) -> Result<(), Error> {
         let now = self.clock.now();
         if !token.is_usable_at(now) {
             return Err(Error::TokenExpired {
@@ -719,7 +805,283 @@ impl Client {
                 now,
             });
         }
-        Ok(Some(token))
+        Ok(())
+    }
+
+    fn product_authorization(&self) -> Result<Arc<ProductAuthorization>, Error> {
+        let authorization = self
+            .token_state
+            .lock()
+            .authorized
+            .clone()
+            .ok_or(Error::AuthenticationRequired)?;
+        if let Some(token) = &authorization.token {
+            self.check_token_expiry(token)?;
+        }
+        Ok(authorization)
+    }
+
+    pub(crate) fn event_authority(&self) -> Result<Arc<ProductAuthorization>, Error> {
+        self.product_authorization()
+    }
+
+    pub(crate) fn check_event_authority(
+        &self,
+        observed: &Arc<ProductAuthorization>,
+    ) -> Result<(), Error> {
+        let current = self.product_authorization()?;
+        if Arc::ptr_eq(&current, observed) {
+            Ok(())
+        } else {
+            Err(Error::AuthenticationRequired)
+        }
+    }
+
+    pub(crate) fn event_app_key(&self) -> Result<&str, Error> {
+        self.stream_app_key()
+    }
+
+    pub(crate) fn event_time(&self) -> jiff::Timestamp {
+        self.clock.now()
+    }
+
+    pub(crate) fn event_headers(
+        &self,
+        body: &[u8],
+        timestamp: jiff::Timestamp,
+        sse: bool,
+    ) -> Result<http::HeaderMap, Error> {
+        use http::header::{self, HeaderName};
+
+        let _authorization = self.product_authorization()?;
+        let timestamp = format_timestamp(timestamp)?;
+        let nonce = (self.nonce_source)()?;
+        if nonce.is_empty() || nonce.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
+            return Err(Error::Validation(crate::ValidationError::Nonce));
+        }
+        let signature = auth::sign_event_body(&self.credentials, body, &timestamp, &nonce)?;
+        let mut headers = http::HeaderMap::new();
+        for (name, value, sensitive) in [
+            (auth::HEADER_APP_KEY, self.credentials.app_key(), true),
+            (auth::HEADER_TIMESTAMP, timestamp.as_str(), false),
+            (
+                auth::HEADER_SIGNATURE_ALGORITHM,
+                auth::SIGNATURE_ALGORITHM,
+                false,
+            ),
+            (
+                auth::HEADER_SIGNATURE_VERSION,
+                auth::SIGNATURE_VERSION,
+                false,
+            ),
+            (auth::HEADER_NONCE, nonce.as_str(), false),
+            ("x-signature", signature.as_str(), true),
+        ] {
+            insert_header(
+                &mut headers,
+                HeaderName::from_static(name),
+                value,
+                sensitive,
+            )?;
+        }
+        if sse {
+            let request_id = (self.nonce_source)()?;
+            if request_id.is_empty()
+                || request_id
+                    .bytes()
+                    .any(|byte| !(0x21..=0x7e).contains(&byte))
+            {
+                return Err(Error::Validation(crate::ValidationError::Nonce));
+            }
+            insert_header(
+                &mut headers,
+                HeaderName::from_static("x-request-id"),
+                &request_id,
+                false,
+            )?;
+            insert_header(
+                &mut headers,
+                header::CONTENT_TYPE,
+                "application/json",
+                false,
+            )?;
+            insert_header(&mut headers, header::ACCEPT, "text/event-stream", false)?;
+        } else {
+            insert_header(
+                &mut headers,
+                header::CONTENT_TYPE,
+                "application/grpc",
+                false,
+            )?;
+            insert_header(&mut headers, header::TE, "trailers", false)?;
+        }
+        Ok(headers)
+    }
+
+    async fn product_request<T>(
+        &self,
+        request: SignedRequest<'_>,
+        decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let authorization = self.product_authorization()?;
+        self.send_signed(request, None, RequestAuthority::Product(authorization))
+            .await?
+            .decode(decoder)
+    }
+
+    pub(crate) async fn market_data_get<T>(
+        &self,
+        operation: &'static str,
+        path: &'static str,
+        version: &'static str,
+        query: &BTreeMap<String, Vec<String>>,
+        decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.product_request(
+            SignedRequest {
+                operation,
+                admission: AdmissionClass::Ordinary(RateLimitKind::MarketData),
+                method: Method::GET,
+                path,
+                version,
+                query,
+                body: None,
+                extra_headers: &[],
+                retain_failure_body: false,
+            },
+            decoder,
+        )
+        .await
+    }
+
+    pub(crate) async fn trading_get<T>(
+        &self,
+        operation: &'static str,
+        path: &'static str,
+        version: &'static str,
+        kind: RateLimitKind,
+        query: &BTreeMap<String, Vec<String>>,
+        decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.product_request(
+            SignedRequest {
+                operation,
+                admission: AdmissionClass::Ordinary(kind),
+                method: Method::GET,
+                path,
+                version,
+                query,
+                body: None,
+                extra_headers: &[],
+                retain_failure_body: false,
+            },
+            decoder,
+        )
+        .await
+    }
+
+    pub(crate) async fn trading_post<T>(
+        &self,
+        operation: &'static str,
+        path: &'static str,
+        version: &'static str,
+        admission: AdmissionClass,
+        body: Zeroizing<Vec<u8>>,
+        decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.product_request(
+            SignedRequest {
+                operation,
+                admission,
+                method: Method::POST,
+                path,
+                version,
+                query: &BTreeMap::new(),
+                body: Some(body),
+                extra_headers: &[],
+                retain_failure_body: false,
+            },
+            decoder,
+        )
+        .await
+    }
+
+    pub(crate) async fn trading_mutation_post(
+        &self,
+        route: MutationRoute,
+        admission: AdmissionClass,
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<SignedResponse, Error> {
+        let authorization = self.product_authorization()?;
+        self.send_signed(
+            SignedRequest {
+                operation: route.operation,
+                admission,
+                method: Method::POST,
+                path: route.path,
+                version: route.version,
+                extra_headers: route.extra_headers,
+                retain_failure_body: true,
+                query: &BTreeMap::new(),
+                body: Some(body),
+            },
+            None,
+            RequestAuthority::Product(authorization),
+        )
+        .await
+    }
+
+    pub(crate) async fn market_data_post<T>(
+        &self,
+        operation: &'static str,
+        path: &'static str,
+        version: &'static str,
+        body: Zeroizing<Vec<u8>>,
+        decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        self.product_request(
+            SignedRequest {
+                operation,
+                admission: AdmissionClass::Ordinary(RateLimitKind::MarketData),
+                method: Method::POST,
+                path,
+                version,
+                query: &BTreeMap::new(),
+                body: Some(body),
+                extra_headers: &[],
+                retain_failure_body: false,
+            },
+            decoder,
+        )
+        .await
+    }
+
+    pub(crate) fn stream_app_key(&self) -> Result<&str, Error> {
+        self.product_authorization()?;
+        Ok(self.credentials.app_key())
+    }
+
+    pub(crate) async fn stream_subscriptions_post(
+        &self,
+        operation: &'static str,
+        path: &'static str,
+        body: Zeroizing<Vec<u8>>,
+    ) -> Result<(), Error> {
+        self.product_request(
+            SignedRequest {
+                operation,
+                admission: AdmissionClass::Ordinary(RateLimitKind::MarketStreaming),
+                method: Method::POST,
+                path,
+                version: API_VERSION,
+                query: &BTreeMap::new(),
+                body: Some(body),
+                extra_headers: &[],
+                retain_failure_body: false,
+            },
+            |_, _| Ok(()),
+        )
+        .await
     }
 }
 

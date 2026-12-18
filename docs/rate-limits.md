@@ -22,33 +22,36 @@ SPDX-License-Identifier: MIT-0
 authorization. A rate budget does not imply that a market, order type, endpoint,
 permission, or event channel is supported or implemented. The operator's product
 scope is Webull Australia (AU); see
-[docs/product-scope.md](product-scope.md). The client currently implements
-authentication, token, config, transport, and rate handling only.
+[docs/product-scope.md](product-scope.md) for the actual implementation status.
 
 ## Categories the client applies
 
-`RateLimitConfig` budgets four coarse request categories:
+`RateLimitConfig` budgets the following request categories.
 
 | Category | Provider requests mapped to it | Scope notes |
 | --- | --- | --- |
-| `RateLimitKind::MarketData` | Market Data API HTTP (Data API) requests | Streaming/MQTT limits are not covered. |
-| `RateLimitKind::OrderMutation` | Order place, replace, and cancel requests | Preview and batch order limits are not covered. |
-| `RateLimitKind::OrderQuery` | Order history, open orders, and order detail requests | Account and instrument limits are not covered. |
+| `RateLimitKind::MarketData` | Market Data API HTTP (Data API) requests | Shared 60/60s AU data budget. |
+| `RateLimitKind::MarketStreaming` | Streaming HTTP subscribe/unsubscribe | Independent 60/60s AU streaming subscription budget. |
+| `RateLimitKind::Instruments` | Stock instrument profiles | 60/60s AU production. |
+| `RateLimitKind::AccountList` | Account discovery | 10/30s AU production. |
+| `RateLimitKind::AccountBalance` | Account balance | 10/30s AU production. |
+| `RateLimitKind::AccountPositions` | Account positions | 10/30s AU production. |
+| `RateLimitKind::OrderPreview` | Order preview | 15/1s AU production. |
+| `RateLimitKind::OrderMutation` | Order place, replace, and cancel requests | Reserved exit capacity shares this budget. |
+| `RateLimitKind::OrderQuery` | Order history, open orders, and order detail requests | Shared conservative AU order-query budget. |
 | `RateLimitKind::Auth` | Token create and check requests | The client also admits its config request under `Auth`; see below. |
 
-The client currently exposes only the config and token create/check flow. Those
-requests are admitted as `Auth`; the other three categories are the budget model
-for trading and market-data routes added later. A future route must be assigned
-to the category that represents its provider endpoint without assuming an
-unrelated endpoint shares its limit. Category budgets are deliberately separate:
-the provider's per-endpoint limits cannot be represented exactly by four shared
-counters.
-
-Preview orders, batch orders, account and instrument endpoints, streaming and
-market-data push subscriptions, and other endpoint families are outside these
-four classes today. Their documented limits must not be folded into a less
-restrictive category; add a category or a separately documented budget when a
-route for one of them is implemented.
+The [AU market-data FAQ](https://developer.webull.com.au/apis/docs/market-data-api/faq.md)
+documents separate Data API and streaming subscription budgets. MQTT heartbeat,
+connection, and protocol-control traffic follows the documented connection and
+protocol requirements rather than consuming that HTTP subscription budget. The
+[AU trade overview](https://developer.webull.com.au/apis/docs/trade-api/overview/)
+documents instrument, account, preview, mutation, and query rates. The additional
+categories use the conservative [US reference](https://developer.webull.com/apis/docs/rate-limits/)
+fallback for unpublished regional values, including 30/60s for test deployments.
+Production fallback values are 60/60s instruments, 10/30s account list,
+2/2s balance and positions, 150/10s preview, and 60/60s streaming subscriptions.
+Batch order products remain outside AU scope.
 
 ## Rolling-window semantics
 
@@ -131,10 +134,10 @@ changed.
   with an explicit budget and reserve policy while sharing the
   origin's admission history and cooldown. Build the replacement
   from `RateLimitConfig::for_region(region, environment)` when changing only one
-  category, or from `RateLimitConfig::new(...)` for a complete configuration.
-  The `new` arguments are positional (market data, order mutation, order query,
-  authentication); prefer the named `with_*` category setters when transposition
-  is a risk.
+  category. `RateLimitConfig::new(...)` accepts the original four categories
+  (market data, order mutation, order query, authentication) and initializes the
+  other six to the US production fallback. Use the named `with_*` category
+  setters for explicit overrides to any category.
 - `ClientBuilder::rate_limiter(shared)` takes precedence over the builder's
   regional defaults, `.rate_limits(...)`, and `.max_exit_reserve(...)`. The
   shared limiter keeps its own budgets and maximum exit reserve and is never
@@ -390,12 +393,12 @@ These gaps are the reason the guide says limits are **not 100% known**:
   for unpublished HK/JP/ZA auth and non-US/EU test environments is also the US
   default. Those values are a client policy choice, not a claim about a venue,
   and may overestimate a real limit.
-- **Provider limits are per endpoint and can change.** The client's four
-  categories and per-process limiter cannot enforce per-endpoint, per-account,
-  or provider-side behavior. Streaming, preview, batch, account, instrument, and
-  other endpoint families are outside these four classes. Re-verify the official
-  pages before relying on any number; a provider 429 or account restriction is
-  authoritative. The client does not automatically retry.
+- **Provider limits are per endpoint and can change.** The ten client categories
+  cover the implemented AU HTTP routes, grouping related routes conservatively
+  where appropriate. A process limiter cannot control activity from other
+  processes or devices, or guarantee provider-side account enforcement.
+  Re-verify the official pages before relying on any number. Provider 429 and
+  account restrictions are authoritative. The client does not automatically retry.
 
 ## Sources
 

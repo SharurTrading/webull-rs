@@ -1,0 +1,469 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+//! AU trading instrument and account HTTP contracts using synthetic fixtures.
+
+use httpmock::prelude::*;
+use serde_json::json;
+use std::time::Duration;
+
+use webull_client::{
+    Client, Credentials, Decimal, Endpoints, Error, RateLimit, RateLimitConfig, RateLimitKind,
+    RateLimiter,
+    market_data::{StockCategory, StockSymbol},
+    trading_account::{
+        AccountClass, AccountId, AccountRequestError, AccountType, InstrumentPaginationKey,
+        InstrumentStatus, InstrumentSubCategory, StockInstrumentRequest,
+    },
+};
+
+async fn fixture_client(server: &MockServer) -> Client {
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled":false}));
+        })
+        .await;
+    let client = Client::builder(
+        Credentials::new("fixture-app-key", "fixture-app-secret").expect("fixture credentials"),
+        Endpoints::custom(&server.base_url()).expect("fixture endpoints"),
+    )
+    .build()
+    .expect("fixture client");
+    client.authenticate().await.expect("fixture authentication");
+    config.assert_async().await;
+    client
+}
+
+fn account() -> AccountId {
+    AccountId::new("0001234567890123456789").expect("fixture account ID")
+}
+
+fn decimal(value: &str) -> Decimal {
+    Decimal::from_str_exact(value).expect("fixture exact decimal")
+}
+
+fn instrument(symbol: &str, id: &str) -> serde_json::Value {
+    json!({
+        "name":"Example stock", "instrument_id":id, "exchange_code":"NSQ",
+        "category":"US_STOCK", "symbol":symbol, "status":"OC",
+        "shortable":false, "fractionable":true, "marginable":true,
+        "overnight_trading_supported":false, "margin_requirement_long":"0.500000000001",
+        "margin_requirement_short":"0.55", "intraday_margin_long":"0.3",
+        "intraday_margin_short":"0.4", "maintenance_margin_long":"0.65",
+        "maintenance_margin_short":"0.7", "easy_to_borrow":false,
+        "lot_size":"1", "currency":"USD", "sub_category":"COMMON_STOCK"
+    })
+}
+
+#[tokio::test]
+async fn instrument_symbol_query_preserves_order_precision_and_cursor() {
+    let server = MockServer::start_async().await;
+    let client = fixture_client(&server).await;
+    let page_key = InstrumentPaginationKey::new("synthetic+/page==").expect("fixture key");
+    let mock=server.mock_async(|when,then|{
+        when.method(GET).path("/trading/instruments/stocks/profiles/list")
+            .header("x-version","v3").header("x-signature-algorithm","HMAC-SHA256")
+            .query_param("category","US_STOCK").query_param("symbols","ZZZA,ZZZB")
+            .query_param("status","OC").query_param("pagination_key",page_key.as_str())
+            .query_param_missing("sub_category");
+        then.status(200).json_body(json!({"data":[instrument("ZZZB","0002"), instrument("ZZZA","0001")], "pagination_key":"next+/page=="}));
+    }).await;
+    let symbols = [
+        StockSymbol::new("ZZZA").expect("fixture symbol"),
+        StockSymbol::new("ZZZB").expect("fixture symbol"),
+    ];
+    let request = StockInstrumentRequest::builder()
+        .symbols(&symbols)
+        .status(InstrumentStatus::Tradable)
+        .pagination_key(&page_key)
+        .build()
+        .expect("fixture request");
+    let page = client
+        .stock_instruments(&request)
+        .await
+        .expect("fixture page");
+    assert_eq!(page.data.len(), 2);
+    let row = &page.data[0];
+    assert_eq!(row.instrument_id.as_str(), "0002");
+    assert_eq!(row.symbol.as_str(), "ZZZB");
+    assert_eq!(row.category, StockCategory::UsStock);
+    assert_eq!(row.margin_requirement_long, Some(decimal("0.500000000001")));
+    assert_eq!(row.maintenance_margin_short, Some(decimal("0.7")));
+    assert_eq!(row.overnight_trading_supported, Some(false));
+    assert_eq!(
+        page.pagination_key
+            .as_ref()
+            .map(InstrumentPaginationKey::as_str),
+        Some("next+/page==")
+    );
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn instrument_directory_filter_does_not_invent_symbols_or_next_page() {
+    let server = MockServer::start_async().await;
+    let client = fixture_client(&server).await;
+    let mock=server.mock_async(|when,then|{
+        when.method(GET).path("/trading/instruments/stocks/profiles/list")
+            .query_param("category","US_STOCK").query_param("sub_category","ETF")
+            .query_param_missing("symbols").query_param_missing("pagination_key");
+        then.status(200).json_body(json!({"data":[{"instrument_id":"0003","symbol":"ZZZC","category":"US_STOCK","sub_category":"ETF"}]}));
+    }).await;
+    let request = StockInstrumentRequest::builder()
+        .sub_category(InstrumentSubCategory::Etf)
+        .build()
+        .expect("fixture directory");
+    let page = client
+        .stock_instruments(&request)
+        .await
+        .expect("fixture page");
+    assert!(page.pagination_key.is_none());
+    assert_eq!(page.data[0].sub_category, Some(InstrumentSubCategory::Etf));
+    assert_eq!(page.data[0].status, None);
+    mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn account_routes_preserve_account_metadata_exact_balances_and_positions() {
+    let server = MockServer::start_async().await;
+    let client = fixture_client(&server).await;
+    let requested = account();
+    let list=server.mock_async(|when,then|{
+        when.method(GET).path("/trading/accounts/list").header("x-version","v3");
+        then.status(200).json_body(json!([{"user_id":"00042","account_id":requested.as_str(),"account_number":"SYNTH-001","account_type":"CASH","account_class":"INDIVIDUAL_CASH"}]));
+    }).await;
+    let balance=server.mock_async(|when,then|{
+        when.method(GET).path("/trading/assets/balances/get").header("x-version","v3").query_param("account_id",requested.as_str());
+        then.status(200).json_body(json!({
+            "total_asset_currency":"USD", "total_cash_balance":"9007199254740993.123456789",
+            "total_market_value":"10.5", "total_unrealized_profit_loss":"-1.005",
+            "account_currency_assets":[{"currency":"USD","cash_balance":"11.005","market_value":"10.5","buying_power":"22.05","unrealized_profit_loss":"-1.005"}]
+        }));
+    }).await;
+    let positions=server.mock_async(|when,then|{
+        when.method(GET).path("/trading/assets/positions/list").header("x-version","v3").query_param("account_id",requested.as_str());
+        then.status(200).json_body(json!([{"position_id":"position-0001","currency":"USD","quantity":"0.125000000001","symbol":"ZZZA","instrument_type":"EQUITY","last_price":"123.000000000012","cost_price":"124","unrealized_profit_loss":"-0.125"}]));
+    }).await;
+    let accounts = client.account_list().await.expect("fixture account list");
+    let row = &accounts[0];
+    assert_eq!(row.account_id, requested);
+    assert_eq!(
+        row.user_id
+            .as_ref()
+            .map(webull_client::trading_account::UserId::as_str),
+        Some("00042")
+    );
+    assert_eq!(
+        row.account_number
+            .as_ref()
+            .map(webull_client::trading_account::AccountNumber::as_str),
+        Some("SYNTH-001")
+    );
+    assert_eq!(row.account_type, Some(AccountType::Cash));
+    assert_eq!(row.account_class, Some(AccountClass::IndividualCash));
+    let result = client
+        .account_balance(&requested)
+        .await
+        .expect("fixture account balance");
+    assert_eq!(result.account_id, requested);
+    assert_eq!(result.balance.total_asset_currency.as_str(), "USD");
+    assert_eq!(
+        result.balance.total_cash_balance,
+        decimal("9007199254740993.123456789")
+    );
+    assert_eq!(
+        result.balance.account_currency_assets[0].buying_power,
+        decimal("22.05")
+    );
+    let result = client
+        .account_positions(&requested)
+        .await
+        .expect("fixture positions");
+    assert_eq!(result.account_id, requested);
+    assert_eq!(result.positions[0].position_id.as_str(), "position-0001");
+    assert_eq!(result.positions[0].quantity, decimal("0.125000000001"));
+    assert_eq!(result.positions[0].last_price, decimal("123.000000000012"));
+    assert_eq!(
+        result.positions[0].unrealized_profit_loss,
+        decimal("-0.125")
+    );
+    list.assert_async().await;
+    balance.assert_async().await;
+    positions.assert_async().await;
+}
+
+#[test]
+fn request_validation_refuses_ineffective_filters_and_unusable_identities() {
+    assert!(AccountId::new("").is_err());
+    assert!(AccountId::new("id with whitespace").is_err());
+    assert!(InstrumentPaginationKey::new("").is_err());
+    assert!(serde_json::from_str::<AccountId>("123").is_err());
+    assert!(serde_json::from_str::<AccountId>(r#"""#).is_err());
+    assert_eq!(
+        serde_json::to_value(account()).expect("identity serialization"),
+        json!(account().as_str())
+    );
+    let symbol = StockSymbol::new("ZZZA").expect("fixture symbol");
+    assert!(matches!(
+        StockInstrumentRequest::builder()
+            .symbols(&[symbol.clone(), symbol.clone()])
+            .build(),
+        Err(AccountRequestError::DuplicateSymbol)
+    ));
+    assert!(matches!(
+        StockInstrumentRequest::builder().symbols(&[]).build(),
+        Err(AccountRequestError::SymbolCount)
+    ));
+    assert!(matches!(
+        StockInstrumentRequest::builder()
+            .symbols(&[symbol])
+            .sub_category(InstrumentSubCategory::Etf)
+            .build(),
+        Err(AccountRequestError::ConflictingInstrumentFilters)
+    ));
+    let too_many = (0..101)
+        .map(|index| StockSymbol::new(format!("SYM{index}")).expect("fixture symbol"))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        StockInstrumentRequest::builder().symbols(&too_many).build(),
+        Err(AccountRequestError::SymbolCount)
+    ));
+}
+
+#[tokio::test]
+async fn account_routes_require_authority_and_charge_documented_route_budgets() {
+    let server = MockServer::start_async().await;
+    let limit = RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate limit");
+    let limiter = RateLimiter::new(
+        RateLimitConfig::default()
+            .with_instruments(limit)
+            .with_account_list(limit)
+            .with_account_balance(limit)
+            .with_account_positions(limit),
+    );
+    let client = Client::builder(
+        Credentials::new("fixture-app-key", "fixture-app-secret").expect("fixture credentials"),
+        Endpoints::custom(&server.base_url()).expect("fixture endpoints"),
+    )
+    .rate_limiter(limiter.clone())
+    .build()
+    .expect("fixture client");
+    let accounts = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/trading/accounts/list");
+            then.status(200).json_body(json!([]));
+        })
+        .await;
+    assert!(matches!(
+        client.account_list().await,
+        Err(Error::AuthenticationRequired)
+    ));
+    accounts.assert_calls_async(0).await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(json!({"token_check_enabled":false}));
+        })
+        .await;
+    let instruments = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/instruments/stocks/profiles/list")
+                .query_param("category", "US_STOCK");
+            then.status(200).json_body(json!({"data":[]}));
+        })
+        .await;
+    let balance = server.mock_async(|when,then| {
+        when.method(GET).path("/trading/assets/balances/get").query_param("account_id",account().as_str());
+        then.status(200).json_body(json!({"total_asset_currency":"USD","total_cash_balance":"0","total_market_value":"0","total_unrealized_profit_loss":"0","account_currency_assets":[]}));
+    }).await;
+    let positions = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/assets/positions/list")
+                .query_param("account_id", account().as_str());
+            then.status(200).json_body(json!([]));
+        })
+        .await;
+    client.authenticate().await.expect("fixture authentication");
+    assert_eq!(
+        client.account_list().await.expect("fixture accounts"),
+        [] as [webull_client::trading_account::Account; 0]
+    );
+    assert!(limiter.try_acquire(RateLimitKind::AccountList).is_err());
+    assert_eq!(
+        client
+            .account_balance(&account())
+            .await
+            .expect("fixture balance")
+            .balance
+            .total_cash_balance,
+        Decimal::ZERO
+    );
+    assert!(limiter.try_acquire(RateLimitKind::AccountBalance).is_err());
+    assert_eq!(
+        client
+            .account_positions(&account())
+            .await
+            .expect("fixture positions")
+            .positions,
+        [] as [webull_client::trading_account::AccountPosition; 0]
+    );
+    assert!(
+        limiter
+            .try_acquire(RateLimitKind::AccountPositions)
+            .is_err()
+    );
+    let request = StockInstrumentRequest::builder()
+        .build()
+        .expect("fixture request");
+    assert_eq!(
+        client
+            .stock_instruments(&request)
+            .await
+            .expect("fixture instrument profiles")
+            .data,
+        [] as [webull_client::trading_account::StockInstrument; 0]
+    );
+    assert!(limiter.try_acquire(RateLimitKind::Instruments).is_err());
+    config.assert_async().await;
+    accounts.assert_async().await;
+    positions.assert_async().await;
+    balance.assert_async().await;
+    instruments.assert_async().await;
+}
+
+#[tokio::test]
+async fn malformed_money_and_identity_responses_are_decode_failures() {
+    let server = MockServer::start_async().await;
+    let client = fixture_client(&server).await;
+    let requested = account();
+    for amount in [
+        json!(0.5),
+        json!("0.123456789012345678901234567890123"),
+        json!("not-a-number"),
+        json!(null),
+    ] {
+        let mock=server.mock_async(|when,then|{
+            when.method(GET).path("/trading/assets/balances/get").query_param("account_id",requested.as_str());
+            then.status(200).json_body(json!({"total_asset_currency":"USD","total_cash_balance":amount,"total_market_value":"1","total_unrealized_profit_loss":"1","account_currency_assets":[]}));
+        }).await;
+        assert!(matches!(
+            client.account_balance(&requested).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+        mock.assert_async().await;
+        mock.delete_async().await;
+    }
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/trading/accounts/list");
+            then.status(200).json_body(json!([{"account_id":""}]));
+        })
+        .await;
+    assert!(matches!(
+        client.account_list().await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+    mock.assert_async().await;
+    let unsolicited = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/instruments/stocks/profiles/list");
+            then.status(200)
+                .json_body(json!({"data":[instrument("ZZZB","0002")]}));
+        })
+        .await;
+    let request = StockInstrumentRequest::builder()
+        .symbols(&[StockSymbol::new("ZZZA").expect("fixture symbol")])
+        .build()
+        .expect("fixture request");
+    assert!(matches!(
+        client.stock_instruments(&request).await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+    unsolicited.assert_async().await;
+}
+
+#[tokio::test]
+async fn named_account_and_instrument_objects_cannot_decode_from_positional_arrays() {
+    let server = MockServer::start_async().await;
+    let client = fixture_client(&server).await;
+    let requested = account();
+    let list = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/trading/accounts/list");
+            then.status(200).json_body(json!([[
+                "user",
+                requested.as_str(),
+                "number",
+                "CASH",
+                "INDIVIDUAL_CASH"
+            ]]));
+        })
+        .await;
+    assert!(matches!(
+        client.account_list().await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+    list.assert_async().await;
+    let positions = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/trading/assets/positions/list");
+            then.status(200).json_body(json!([[
+                "position", "USD", "1", "ZZZA", "EQUITY", "2", "1", "1"
+            ]]));
+        })
+        .await;
+    assert!(matches!(
+        client.account_positions(&requested).await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+    positions.assert_async().await;
+    for body in [
+        json!(["USD", "1", "2", "3", []]),
+        json!({"total_asset_currency":"USD","total_cash_balance":"1","total_market_value":"2","total_unrealized_profit_loss":"3","account_currency_assets":[["USD","1","2","3","4"]]}),
+    ] {
+        let endpoint = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/trading/assets/balances/get");
+                then.status(200).json_body(body.clone());
+            })
+            .await;
+        assert!(matches!(
+            client.account_balance(&requested).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+        endpoint.assert_async().await;
+        endpoint.delete_async().await;
+    }
+    let request = StockInstrumentRequest::builder()
+        .build()
+        .expect("fixture request");
+    let mut row = vec![
+        json!(null),
+        json!("0001"),
+        json!(null),
+        json!("US_STOCK"),
+        json!("ZZZA"),
+    ];
+    row.resize(20, serde_json::Value::Null);
+    for body in [json!([[], null]), json!({"data":[row]})] {
+        let endpoint = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/instruments/stocks/profiles/list");
+                then.status(200).json_body(body.clone());
+            })
+            .await;
+        assert!(matches!(
+            client.stock_instruments(&request).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+        endpoint.assert_async().await;
+        endpoint.delete_async().await;
+    }
+}

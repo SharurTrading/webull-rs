@@ -9,6 +9,20 @@ use webull_client::{
     Instant, RateLimit, RateLimitConfig, RateLimitKind, RateLimitReason, RateLimiter,
 };
 
+#[test]
+fn market_streaming_subscription_admission_is_independent_of_data_queries() {
+    let budget = RateLimit::new(1, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("fixture rate: {error}"));
+    let config = RateLimitConfig::default()
+        .with_market_data(budget)
+        .with_market_streaming(budget);
+    let limiter = RateLimiter::new(config);
+    assert!(limiter.try_acquire(RateLimitKind::MarketData).is_ok());
+    assert!(limiter.try_acquire(RateLimitKind::MarketData).is_err());
+    assert!(limiter.try_acquire(RateLimitKind::MarketStreaming).is_ok());
+    assert!(limiter.try_acquire(RateLimitKind::MarketStreaming).is_err());
+}
+
 fn limiter() -> RateLimiter {
     let limit = RateLimit::new(1, Duration::from_secs(10))
         .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
@@ -26,6 +40,7 @@ async fn provider_cooldown_blocks_all_admissions_and_cannot_be_shortened() {
     for kind in [
         RateLimitKind::Auth,
         RateLimitKind::MarketData,
+        RateLimitKind::MarketStreaming,
         RateLimitKind::OrderMutation,
         RateLimitKind::OrderQuery,
     ] {

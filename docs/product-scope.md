@@ -38,9 +38,11 @@ scope as of that date.
 
 ## Current implementation status
 
-The repository currently implements authentication, token lifecycle, config,
-transport, endpoint selection, and rate admission. It does **not** yet implement
-the AU Trading API or Market Data API product routes listed below.
+The repository implements the listed AU product routes and shared client
+foundation. Verification is performed against synthetic loopback fixtures and
+read-only AU market data probes. Live execution verification is deferred to the
+operator's demo account. Remaining live verification is tracked in
+[issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 | Area | Current status |
 | --- | --- |
@@ -48,12 +50,17 @@ the AU Trading API or Market Data API product routes listed below.
 | Token lifecycle and `GET /openapi/config` | Implemented |
 | Endpoint selection (`Region`/`Environment`) and regional rate defaults | Implemented; infrastructure is region-generic |
 | Rate admission, exit reserve, and rate config | Implemented |
-| AU Trading API instruments, accounts, orders, and trade events | Not implemented |
-| AU Market Data API data and streaming routes | Not implemented |
+| AU stock instruments, account list, balance, and positions | Typed bindings and local contract tests |
+| Preview, place, replace, cancel, order history, open orders, order detail | Typed bindings and local synthetic execution contracts; live execution deferred |
+| Trade events gRPC and SSE | Typed server-stream bindings and local HTTP/2 tests; live execution deferred |
+| Tick, snapshot, depth quotes, historical bars single and batch | Typed bindings, local contract tests and successful AU live reads |
+| Footprint | Typed binding and local contract tests; AU probe reported missing entitlement |
+| MQTT subscribe/unsubscribe and streaming event models | Secure WebSocket transport, local protocol tests, live quote/snapshot/tick delivery and successful cleanup |
 
-Product scope declarations in this document are not implementation claims. Add
-the corresponding tests, fixtures, and implementation before claiming coverage;
-follow WB-FOLLOWUP-01 when work is deferred.
+Product scope declarations in this document do not extend implementation or
+permission evidence. See the route-specific contract documents for semantics and
+verification. On 2026-12-18 the read-only AU probe observed all three
+subscribed streaming event types. The Footprint permission was unavailable.
 
 ## Trading API (AU)
 
@@ -128,7 +135,9 @@ operations:
 | Data API (HTTP) | Tick, Snapshot, Quotes, Footprint, Historical Bars (Single Symbol), Historical Bars (Batch) |
 | Real-Time Streaming | Subscribe, Unsubscribe (MQTT) |
 
-The Data API is HTTP-based. Real-time streaming is MQTT over WebSocket/TCP.
+The Data API is HTTP-based. Real-time streaming uses MQTT 3.1.1 over the
+documented secure WebSocket channel. Remote cleartext transports remain outside
+the security contract.
 Other market-data modules or permissions are not listed by the current AU
 Market Data API Overview and are outside this product scope unless reviewed and
 added here.

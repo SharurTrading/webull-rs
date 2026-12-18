@@ -7,7 +7,8 @@
 //!
 //! To request token creation/verification explicitly, append `-- --authenticate`.
 //! The example accepts caller-supplied `WEBULL_ACCESS_TOKEN` for reuse in that
-//! flow and never displays or persists a received token.
+//! flow and never displays a received token. For local testing only,
+//! `WEBULL_TEST_TOKEN_CACHE=1` enables the ignored private file cache.
 //!
 //! Credentials are supplied through environment variables or `.env` by this
 //! standalone example. The library itself never reads `.env` or persists
@@ -17,8 +18,12 @@
 
 use std::{env, ffi::OsString, path::PathBuf, process::ExitCode, time::Duration};
 
-use webull_client::{Authentication, Client, Credentials, Endpoints, Environment, Error, Region};
+use webull_client::{
+    Authentication, Client, Credentials, Endpoints, Environment, Error, Region, StaticResolver,
+};
 use zeroize::Zeroizing;
+
+mod test_support;
 
 const DEFAULT_TOKEN_WAIT_SECONDS: u64 = 30;
 
@@ -48,13 +53,9 @@ fn main() -> ExitCode {
     // dotenvy loads process environment variables. Complete that single-threaded
     // startup step before building a Tokio runtime or starting any HTTP tasks.
     let result = load_dotenv().and_then(|()| {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|error| {
-                format!("failed to initialize live probe runtime ({})", error.kind())
-            })?;
-        runtime.block_on(run(mode))
+        let endpoints = live_endpoints()?;
+        let resolver = test_support::resolve_before_runtime(&[endpoints.api_base()])?;
+        run(mode, endpoints, resolver)
     });
     match result {
         Ok(message) => {
@@ -68,23 +69,27 @@ fn main() -> ExitCode {
     }
 }
 
-async fn run(mode: Mode) -> Result<String, String> {
-    let mut builder = Client::builder(live_credentials()?, live_endpoints()?)
+fn run(mode: Mode, endpoints: Endpoints, resolver: StaticResolver) -> Result<String, String> {
+    let mut builder = Client::builder(live_credentials()?, endpoints)
+        .resolver(resolver)
         .request_timeout(Duration::from_secs(30));
     if mode == Mode::Authenticate {
         builder = builder.token_wait_timeout(token_wait_timeout()?);
-        if let Some(token) = caller_access_token()? {
+        if let Some(token) = test_support::caller_access_token()? {
             builder = builder.existing_access_token(token.as_str());
         }
     }
     let client = builder
         .build()
         .map_err(|error| describe_client_error(&error))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| format!("failed to initialize live probe runtime ({})", error.kind()))?;
     match mode {
         Mode::Config => {
-            let config = client
-                .config()
-                .await
+            let config = runtime
+                .block_on(client.config())
                 .map_err(|error| describe_client_error(&error))?;
             Ok(format!(
                 "config received: token checking enabled={}",
@@ -92,19 +97,21 @@ async fn run(mode: Mode) -> Result<String, String> {
             ))
         }
         Mode::Authenticate => {
-            let authentication = client
-                .authenticate()
-                .await
+            let authentication = runtime
+                .block_on(client.authenticate())
                 .map_err(|error| describe_client_error(&error))?;
             match authentication {
                 Authentication::TokenNotRequired => {
                     Ok("authenticated: token not required; signed requests only".to_owned())
                 }
-                Authentication::Token(token) => Ok(format!(
-                    "authenticated: token status={} expires_at={}",
-                    token.status(),
-                    token.expires_at()
-                )),
+                Authentication::Token(token) => {
+                    test_support::save_test_token(&token)?;
+                    Ok(format!(
+                        "authenticated: token status={} expires_at={}",
+                        token.status(),
+                        token.expires_at()
+                    ))
+                }
                 _ => Err("unexpected authentication result".to_owned()),
             }
         }
@@ -130,16 +137,6 @@ fn describe_client_error(error: &Error) -> String {
             )
         }
         _ => error.to_string(),
-    }
-}
-
-fn caller_access_token() -> Result<Option<Zeroizing<String>>, String> {
-    match env::var("WEBULL_ACCESS_TOKEN") {
-        Ok(value) => Ok(Some(Zeroizing::new(value))),
-        Err(env::VarError::NotPresent) => Ok(None),
-        Err(env::VarError::NotUnicode(_)) => {
-            Err("WEBULL_ACCESS_TOKEN must contain valid Unicode".to_owned())
-        }
     }
 }
 

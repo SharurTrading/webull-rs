@@ -98,6 +98,18 @@ pub(super) const RATE_600_60: RateLimit = RateLimit::trusted(600, Duration::from
 pub enum RateLimitKind {
     /// Market-data requests.
     MarketData,
+    /// Streaming HTTP subscribe and unsubscribe requests.
+    MarketStreaming,
+    /// Stock instrument profile queries.
+    Instruments,
+    /// Account discovery requests.
+    AccountList,
+    /// Account balance queries.
+    AccountBalance,
+    /// Account position queries.
+    AccountPositions,
+    /// Order preview requests; these do not place an order.
+    OrderPreview,
     /// Order place, replace, and cancel requests.
     OrderMutation,
     /// Order-query requests.
@@ -110,10 +122,46 @@ impl fmt::Display for RateLimitKind {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::MarketData => "market_data",
+            Self::MarketStreaming => "market_streaming",
+            Self::Instruments => "instruments",
+            Self::AccountList => "account_list",
+            Self::AccountBalance => "account_balance",
+            Self::AccountPositions => "account_positions",
+            Self::OrderPreview => "order_preview",
             Self::OrderMutation => "order_mutation",
             Self::OrderQuery => "order_query",
             Self::Auth => "auth",
         })
+    }
+}
+
+impl RateLimitKind {
+    pub(super) const ALL: [Self; 10] = [
+        Self::MarketData,
+        Self::MarketStreaming,
+        Self::Instruments,
+        Self::AccountList,
+        Self::AccountBalance,
+        Self::AccountPositions,
+        Self::OrderPreview,
+        Self::OrderMutation,
+        Self::OrderQuery,
+        Self::Auth,
+    ];
+
+    pub(super) const fn index(self) -> usize {
+        match self {
+            Self::MarketData => 0,
+            Self::MarketStreaming => 1,
+            Self::Instruments => 2,
+            Self::AccountList => 3,
+            Self::AccountBalance => 4,
+            Self::AccountPositions => 5,
+            Self::OrderPreview => 6,
+            Self::OrderMutation => 7,
+            Self::OrderQuery => 8,
+            Self::Auth => 9,
+        }
     }
 }
 
@@ -152,6 +200,12 @@ impl fmt::Display for RateLimitKind {
 #[non_exhaustive]
 pub struct RateLimitConfig {
     market_data: RateLimit,
+    market_streaming: RateLimit,
+    instruments: RateLimit,
+    account_list: RateLimit,
+    account_balance: RateLimit,
+    account_positions: RateLimit,
+    order_preview: RateLimit,
     order_mutation: RateLimit,
     order_query: RateLimit,
     auth: RateLimit,
@@ -160,13 +214,15 @@ pub struct RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    /// Creates a configuration from all four category limits.
+    /// Creates a configuration from the original four category limits.
     ///
     /// The four arguments are positional in the order market data, order
     /// mutation, order query, then authentication. When the caller does not
     /// have all four values at hand or the distinction is easy to transpose,
     /// prefer the named `with_*` category setters. The exit reserve defaults to
     /// zero and the maximum exit reserve defaults to `DEFAULT_MAX_EXIT_RESERVE`.
+    /// The remaining categories use the US production fallback until set with
+    /// their named setters; use [`Self::for_region`] for regional defaults.
     #[must_use]
     pub const fn new(
         market_data: RateLimit,
@@ -176,6 +232,12 @@ impl RateLimitConfig {
     ) -> Self {
         Self {
             market_data,
+            market_streaming: RATE_60_60,
+            instruments: RATE_60_60,
+            account_list: RATE_10_30,
+            account_balance: RATE_2_2,
+            account_positions: RATE_2_2,
+            order_preview: RATE_150_10,
             order_mutation,
             order_query,
             auth,
@@ -246,6 +308,48 @@ impl RateLimitConfig {
         self
     }
 
+    /// Replaces the independent streaming subscribe/unsubscribe HTTP budget.
+    #[must_use]
+    pub const fn with_market_streaming(mut self, limit: RateLimit) -> Self {
+        self.market_streaming = limit;
+        self
+    }
+
+    /// Replaces the stock instrument profile query budget.
+    #[must_use]
+    pub const fn with_instruments(mut self, limit: RateLimit) -> Self {
+        self.instruments = limit;
+        self
+    }
+
+    /// Replaces the account discovery budget.
+    #[must_use]
+    pub const fn with_account_list(mut self, limit: RateLimit) -> Self {
+        self.account_list = limit;
+        self
+    }
+
+    /// Replaces the account balance query budget.
+    #[must_use]
+    pub const fn with_account_balance(mut self, limit: RateLimit) -> Self {
+        self.account_balance = limit;
+        self
+    }
+
+    /// Replaces the account position query budget.
+    #[must_use]
+    pub const fn with_account_positions(mut self, limit: RateLimit) -> Self {
+        self.account_positions = limit;
+        self
+    }
+
+    /// Replaces the order preview budget.
+    #[must_use]
+    pub const fn with_order_preview(mut self, limit: RateLimit) -> Self {
+        self.order_preview = limit;
+        self
+    }
+
     /// Replaces the order place/replace/cancel budget.
     ///
     /// # Errors
@@ -284,6 +388,42 @@ impl RateLimitConfig {
         self.market_data
     }
 
+    /// Returns the streaming subscribe/unsubscribe HTTP budget.
+    #[must_use]
+    pub const fn market_streaming(self) -> RateLimit {
+        self.market_streaming
+    }
+
+    /// Returns the stock instrument profile budget.
+    #[must_use]
+    pub const fn instruments(self) -> RateLimit {
+        self.instruments
+    }
+
+    /// Returns the account discovery budget.
+    #[must_use]
+    pub const fn account_list(self) -> RateLimit {
+        self.account_list
+    }
+
+    /// Returns the account balance query budget.
+    #[must_use]
+    pub const fn account_balance(self) -> RateLimit {
+        self.account_balance
+    }
+
+    /// Returns the account position query budget.
+    #[must_use]
+    pub const fn account_positions(self) -> RateLimit {
+        self.account_positions
+    }
+
+    /// Returns the order preview budget.
+    #[must_use]
+    pub const fn order_preview(self) -> RateLimit {
+        self.order_preview
+    }
+
     /// Returns the order place/replace/cancel budget.
     #[must_use]
     pub const fn order_mutation(self) -> RateLimit {
@@ -305,6 +445,12 @@ impl RateLimitConfig {
     pub(crate) const fn limit(self, kind: RateLimitKind) -> RateLimit {
         match kind {
             RateLimitKind::MarketData => self.market_data,
+            RateLimitKind::MarketStreaming => self.market_streaming,
+            RateLimitKind::Instruments => self.instruments,
+            RateLimitKind::AccountList => self.account_list,
+            RateLimitKind::AccountBalance => self.account_balance,
+            RateLimitKind::AccountPositions => self.account_positions,
+            RateLimitKind::OrderPreview => self.order_preview,
             RateLimitKind::OrderMutation => self.order_mutation,
             RateLimitKind::OrderQuery => self.order_query,
             RateLimitKind::Auth => self.auth,

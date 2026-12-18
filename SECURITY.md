@@ -10,7 +10,10 @@ Do not post credentials, signing material, signed URLs, account identities, or r
 provider captures in public issues.
 
 Callers acquire and store credentials. The library never reads environment variables
-or credential files. Credentials and sensitive provider strings use zeroizing storage
+or credential files. Production token persistence belongs to the consumer. An
+explicitly invoked local test example may opt into an ignored mode-0600 token
+cache using `WEBULL_TEST_TOKEN_CACHE=1`. Ordinary tests and CI never use it.
+Credentials and sensitive provider strings use zeroizing storage
 and redact `Debug`. Explicit access/serialization can reveal their contents and must
 not be logged. Ordinary financial DTOs contain private account data; their debug
 representation is not a safe logging format.
@@ -21,6 +24,53 @@ in endpoint configuration are refused. Ambient proxies, automatic redirects, and
 mutation retries are disabled. Transport dependency logging is audited to avoid raw
 handshake, frame, or request logging. Errors retain safe operation evidence, not
 sensitive URLs or raw bodies. Re-audit transport dependencies when changing versions.
+
+## Audited dependency boundary
+
+The operator delegated the dependency-boundary decision to `gpt-6.3-astra` in
+the review of [issue #2](https://github.com/SharurTrading/webull-rs/issues/2).
+The decision permits transient plaintext in protocol and parser buffers owned
+by audited dependencies. The client zeroizes controlled credentials, signature
+strings and output tags, request body storage, sensitive header allocations and
+owned response buffers, including old allocations during growth. Dependency
+buffers are not persisted or deliberately logged. This boundary does not
+authorize an implicit task, retry, credential cache, or plaintext trace.
+
+The reviewed lockfile resolves the following relevant packages.
+
+| Dependency | Reviewed version | Ownership and review scope |
+| --- | --- | --- |
+| `hyper` | 1.13.1 | Low-level HTTP/1 driver polled by the request future; intermediate header and body framing. |
+| `h2` | 0.4.21 | Caller-polled HTTP/2 connection and HPACK framing; sensitive metadata marked sensitive. |
+| `rustls` | 0.23.49 | TLS record plaintext and cryptographic state; explicit roots and provider. |
+| `tokio-rustls` | 0.26.6 | TLS I/O adapter driven by the request or stream owner. |
+| `serde_json` | 1.0.157 | Escaped JSON string parsing scratch space; no raw parse errors exposed. |
+| `aws-lc-rs` | 1.20.0 | HMAC key state; caller-provided zeroizing output buffer. |
+| `bytes` / `http` | 1.12.2 / 1.6.0 | Owner-backed request bytes and sensitive header storage. |
+| `tokio` | 1.54.2 | Numeric socket connection and timers; no implicit hostname resolution. |
+| `tracing` | 0.1.45 | Scoped no-subscriber dispatch for dependency HTTP/2 diagnostics. |
+
+`h2` 0.4.21 can include peer-supplied GOAWAY debug data in frame diagnostics.
+The HTTP/2 owner disables these dependency diagnostics within its scoped
+operations. The audited production tracing feature set enables `std` and does
+not enable `log-always`. Consumer feature unification with `tracing/log-always`
+is outside this audited configuration because it can emit unconditional `log`
+events independently of the scoped tracing dispatch. A consumer requesting
+that feature must resolve the logging behavior through dependency review
+before using the trade-event channels.
+
+Check the actual resolved feature graph when updating any dependency or changing
+consumer feature unification. Review tracing and logging call sites, internal
+buffer retention and teardown, sensitive header handling, crypto buffer ownership,
+and retry/task behavior. An update or unification that can expose signing material
+or introduces a detached task requires renewed review under `PROC-DEP-DECIDE`.
+Relevant source evidence and the final disposition are maintained in issue #2.
+
+Hostname resolution is caller-owned through `AddressResolver`. A static mapping
+or caller-owned asynchronous resolver supplies numeric addresses; the client
+preserves the URL authority for TLS SNI, peer verification, and HTTP Host. Exact
+loopback and numeric addresses require no resolver. No blocking OS DNS work runs
+inside the client-owned connection future.
 
 Consumers own socket driver tasks and must close/drain/join them. Dropping or
 aborting a driver is not orderly retirement. Actual transport loss is explicit;

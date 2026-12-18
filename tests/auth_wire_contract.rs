@@ -110,3 +110,50 @@ async fn conflicting_token_status_cannot_install_a_token() {
     create.assert_async().await;
     assert_eq!(check.calls_async().await, 0);
 }
+
+#[tokio::test]
+async fn escaped_token_text_installs_only_valid_authority_and_errors_redact_echoes() {
+    let server = MockServer::start_async().await;
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200).body(r#"{"token_check_enabled":true}"#);
+        })
+        .await;
+    let create = server.mock_async(|when, then| {
+        when.method(POST).path("/auth/tokens/create");
+        then.status(200).body(r#"{"token":"\u00311111111111111111111111111111111","expires_at":4102444800000,"status":"NORMAL"}"#);
+    }).await;
+    let client = fixture_client(&server);
+    let result = client
+        .authenticate()
+        .await
+        .unwrap_or_else(|error| panic!("escaped fixture: {error}"));
+    assert_eq!(
+        result
+            .token()
+            .map(webull_client::AccessToken::expose_sensitive_token),
+        Some("11111111111111111111111111111111")
+    );
+    assert!(!format!("{result:?}").contains("11111111111111111111111111111111"));
+    create.assert_async().await;
+    create.delete_async().await;
+    client.clear_access_token();
+    let malformed = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/auth/tokens/create");
+            then.status(200).body(
+                r#"{"token":"synthetic\u002dsecret","expires_at":4102444800000,"status":"NORMAL"}"#,
+            );
+        })
+        .await;
+    let error = client
+        .authenticate()
+        .await
+        .expect_err("escaped credential echo is not a token");
+    assert!(matches!(&error, Error::HttpDecode { .. }));
+    assert!(!format!("{error} {error:?}").contains("synthetic-secret"));
+    assert_eq!(client.token_status(), None);
+    malformed.assert_async().await;
+    assert_eq!(config.calls_async().await, 2);
+}

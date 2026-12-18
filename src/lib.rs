@@ -26,10 +26,10 @@
 //! for the regional tables and fallback policy.
 //!
 //! The crate is asynchronous and targets a caller-owned Tokio runtime. It
-//! starts no runtime. Request transport disables retry policy and idle
-//! HTTP connection reuse. Transport-owned connection task teardown and
-//! intermediate sensitive buffers remain tracked in
-//! [issue #2](https://github.com/SharurTrading/webull-rs/issues/2).
+//! starts no runtime. Each REST request owns its HTTP connection and uses no
+//! automatic retries. Remote hostname resolution is explicit through
+//! [`AddressResolver`]. The dependency-memory and runtime boundary is
+//! documented in `SECURITY.md`.
 //!
 //! Webull authenticates each request with an HMAC-SHA256 signature and, when
 //! token checking is enabled for the application, an additional access token
@@ -38,12 +38,12 @@
 //! token, and waits for a pending token to become `NORMAL`.
 //!
 //! ```no_run
-//! use webull_client::{Client, Credentials, Endpoints, Environment, Region};
+//! use webull_client::{AddressResolver, Client, Credentials, Endpoints, Environment, Region};
 //!
-//! # async fn example() -> Result<(), webull_client::Error> {
+//! # async fn example(resolver: impl AddressResolver + 'static) -> Result<(), webull_client::Error> {
 //! let credentials = Credentials::new("app-key", "app-secret")?;
 //! let endpoints = Endpoints::new(Region::Au, Environment::Production)?;
-//! let client = Client::builder(credentials, endpoints).build()?;
+//! let client = Client::builder(credentials, endpoints).resolver(resolver).build()?;
 //! client.authenticate().await?;
 //! # Ok(())
 //! # }
@@ -55,6 +55,11 @@
 mod auth;
 mod client;
 mod core;
+pub mod market_data;
+pub mod market_stream;
+pub mod trade_events;
+pub mod trading_account;
+pub mod trading_orders;
 
 /// Caller-supplied app key and app secret credentials.
 pub use auth::Credentials;
@@ -64,6 +69,8 @@ pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus, UnknownToken
 pub use client::{Client, ClientBuilder};
 /// Untrusted provider text retained in errors with redacted formatting.
 pub use core::VenueMessage;
+/// Caller-owned hostname resolution and explicit numeric address mappings.
+pub use core::{AddressResolver, ResolveError, ResolveFuture, StaticResolver};
 /// Time source abstraction for deterministic request signing.
 pub use core::{Clock, SystemClock};
 /// Client errors, configuration failures, validation failures, and transport categories.

@@ -43,28 +43,39 @@ name = "live_auth"
 path = "examples/live_auth.rs"
 required-features = ["live-tests"]
 
+[[example]]
+name = "live_market_data"
+path = "examples/live_market_data.rs"
+required-features = ["live-tests"]
+
 [dependencies]
 aws-lc-rs = "1.18.1"
 base64 = "0.23.1"
 bytes = "1.12.2"
-futures-util = "0.3.34"
 getrandom = "0.4.3"
+h2 = "0.4.21"
+http = "1.6.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["tokio"] }
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 parking_lot = "0.13.0"
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
 rust_decimal = { version = "1.43.0", default-features = false, features = ["std"] }
 rustls = { version = "0.23.45", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["macros", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tracing = { version = "0.1.45", default-features = false, features = ["std"] }
 url = "2.5.9"
 webpki-roots = "1.0.9"
 zeroize = "1.9.0"
 
 [dev-dependencies]
 dotenvy = "0.15"
+futures-util = "0.3.34"
 httpmock = "0.9.0"
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "test-util", "time"] }
 

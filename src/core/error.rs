@@ -50,8 +50,9 @@ pub enum ConfigurationError {
     /// a character not permitted for that field.
     #[error("invalid credential: {0}")]
     InvalidCredential(CredentialField),
-    /// The configured request timeout was zero.
-    #[error("request timeout must be greater than zero")]
+    /// The configured request timeout was zero or not representable on the
+    /// monotonic clock used for transport deadlines.
+    #[error("request timeout must be greater than zero and representable on the monotonic clock")]
     InvalidRequestTimeout,
     /// The configured rate-admission timeout was zero or could not be
     /// represented on the monotonic clock used for admission deadlines.
@@ -95,6 +96,15 @@ pub enum ConfigurationError {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TransportFailure {
+    /// Caller-owned hostname resolution was unavailable or failed before
+    /// connecting. No signed HTTP request was sent and admission was refunded.
+    ResolutionFailed(crate::ResolveError),
+    /// Establishing the connection timed out before any signed HTTP request
+    /// was sent. The uncommitted rate permit was refunded.
+    ConnectionTimeout,
+    /// TCP or TLS preparation failed before any signed HTTP request was
+    /// sent. The uncommitted rate permit was refunded.
+    ConnectionFailed,
     /// The request timed out before complete response headers arrived.
     ResponseHeadersTimeout,
     /// The request failed before complete response headers arrived.
@@ -174,7 +184,9 @@ pub enum Error {
     Randomness,
     /// The HTTP request failed before complete response headers arrived.
     ///
-    /// Body-read failures after headers arrived are reported as
+    /// Connection-preparation failures certify that no signed HTTP request was
+    /// sent. Failures during the subsequent request or response-header phase
+    /// are ambiguous. Body-read failures after headers arrived are reported as
     /// [`Self::HttpBodyUnreadable`] with their HTTP status; no partial body is
     /// retained or exposed.
     #[error("{operation} failed during transport: {category:?}")]
@@ -204,6 +216,12 @@ pub enum Error {
         /// codes are preserved verbatim and do not imply definitive rejection.
         /// The provider may echo sensitive data, so formatting is redacted.
         error_code: Option<VenueMessage>,
+        /// Whether `error_code` was a single, unambiguous canonical string
+        /// field, without conflicting alias evidence.
+        canonical_error_code: bool,
+        /// Additional `code` alias evidence when the canonical field was also
+        /// present. An alias alone never establishes a definitive outcome.
+        alternate_error_code: Option<Box<VenueMessage>>,
         /// Provider request identifier, when present, redacted in formatting.
         request_id: Option<VenueMessage>,
         /// Retry timing parsed from the provider's `Retry-After` header, when
@@ -348,6 +366,12 @@ pub enum Error {
     /// Another call to authenticate is already in progress on this client or a clone.
     #[error("authentication is already in progress")]
     AuthenticationInProgress,
+    /// A product request lacked current authenticated authority or that
+    /// authority was explicitly revoked before the request could be sent.
+    /// No signed product request was submitted and uncommitted admission was
+    /// refunded.
+    #[error("product request requires current authenticated authority")]
+    AuthenticationRequired,
     /// The token state was explicitly cleared during authentication, preventing
     /// the attempt from installing a token or changing the cleared state.
     #[error("authentication was superseded by a token state change")]
@@ -427,6 +451,21 @@ impl Error {
             Self::Http { error_code, .. } => {
                 error_code.as_ref().map(VenueMessage::expose_sensitive_text)
             }
+            _ => None,
+        }
+    }
+
+    /// Exposes the provider's canonical error code only when it appeared as
+    /// one unambiguous string in `error_code`. Aliases, malformed fields and
+    /// conflicting values cannot establish a definitive provider outcome.
+    #[must_use]
+    pub fn canonical_error_code(&self) -> Option<&str> {
+        match self {
+            Self::Http {
+                canonical_error_code: true,
+                error_code,
+                ..
+            } => error_code.as_ref().map(VenueMessage::expose_sensitive_text),
             _ => None,
         }
     }

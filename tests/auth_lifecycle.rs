@@ -216,6 +216,67 @@ async fn clearing_during_signing_prevents_token_request_commit() {
 }
 
 #[tokio::test]
+async fn direct_config_rechecks_installed_token_after_signing_and_refunds_admission() {
+    let server = MockServer::start_async().await;
+    let unsigned = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/openapi/config")
+                .header_missing("x-access-token");
+            then.status(200)
+                .json_body(json!({"token_check_enabled":true}));
+        })
+        .await;
+    let signed = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/openapi/config")
+                .header("x-access-token", "11111111111111111111111111111111");
+            then.status(200)
+                .json_body(json!({"token_check_enabled":true}));
+        })
+        .await;
+    let create = server.mock_async(|when, then| {
+        when.method(POST).path("/auth/tokens/create");
+        then.status(200).json_body(json!({"token":"11111111111111111111111111111111","status":"NORMAL","expires_at":1_735_689_600_000_u64}));
+    }).await;
+    let slot = Arc::new(Mutex::new(None::<Client>));
+    let nonce_slot = Arc::clone(&slot);
+    let calls = AtomicUsize::new(0);
+    let limit = RateLimit::new(3, Duration::from_secs(60))
+        .unwrap_or_else(|error| panic!("fixture rate: {error}"));
+    let limiter = RateLimiter::new(RateLimitConfig::default().with_auth(limit));
+    let client = builder(&server)
+        .rate_limiter(limiter)
+        .nonce_source(move || {
+            let index = calls.fetch_add(1, Ordering::SeqCst);
+            if index == 2 {
+                let client = nonce_slot
+                    .lock()
+                    .unwrap_or_else(|error| panic!("fixture slot: {error}"))
+                    .take()
+                    .unwrap_or_else(|| panic!("fixture client missing"));
+                client.clear_access_token();
+            }
+            Ok(format!("nonce-{index}"))
+        })
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client: {error}"));
+    *slot
+        .lock()
+        .unwrap_or_else(|error| panic!("fixture slot: {error}")) = Some(client.clone());
+    assert!(client.authenticate().await.is_ok());
+    assert!(matches!(
+        client.config().await,
+        Err(Error::AuthenticationSuperseded { token: None, .. })
+    ));
+    assert_eq!(signed.calls_async().await, 0);
+    assert!(client.config().await.is_ok());
+    assert_eq!(unsigned.calls_async().await, 2);
+    create.assert_async().await;
+}
+
+#[tokio::test]
 async fn delayed_verification_preserves_pending_token_without_installing_late_response() {
     let server = MockServer::start_async().await;
     let config = server

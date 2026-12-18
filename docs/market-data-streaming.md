@@ -1,0 +1,87 @@
+<!--
+SPDX-FileCopyrightText: 2026 Kevin Monaghan
+SPDX-License-Identifier: MIT-0
+-->
+
+# AU market-data streaming
+
+The `market_stream` module covers the AU MQTT 3.1.1 stock and ETF channels
+`quote`, `snapshot`, `tick`, `notice`, and `echo`, over the documented secure
+WebSocket endpoint. Plain remote TCP is excluded by WB-SECRET-01. Plain WebSocket
+is permitted for exact loopback fixture hosts only. The subscription permissions
+(Nasdaq Basic, TotalView, and separately enabled overnight data) remain with the
+caller.
+
+## Connection and subscription contract
+
+- The AU production endpoint is `wss://data-api.webull.com.au:8883/mqtt` and
+  the test endpoint is `wss://data-api.uat.webullbroker.com:8883/mqtt`.
+- Connections select the MQTT WebSocket subprotocol, use MQTT level 4, clean
+  session, a newly generated session ID, the app key as the username, and a
+  fixed non-secret password. The REST app secret is never sent. TLS verification
+  uses public roots and ignores ambient proxies.
+- The documented application-key limit is five connections. Origin-shared
+  process admission accounts for active connections and the approximately
+  one-minute server retention period after attempted sessions. Error code 105
+  installs a one-minute connection cooldown. Unknown CONNACK codes retain
+  their numeric value.
+- `MarketStream::subscribe`, `unsubscribe`, and `unsubscribe_all` call the
+  documented signed HTTP v3 operations with the connection's session ID.
+  Subscribe includes the string `grab`, optional string `depth`, and optional
+  boolean `overnight_required`; selective unsubscribe identifies its category,
+  symbols and types. Unsubscribe-all omits the selection fields as the official
+  SDK permits. The HTTP rate limit is 60 operations per 60 seconds (AU
+  production); MQTT protocol control traffic has no published numeric budget.
+
+## Delivery and lifecycle
+
+`Client::connect_market_stream` returns a caller-owned socket generation. Poll
+`MarketStream::next_event` continuously to drive the connection. A subscription
+operation also polls the socket while awaiting the signed HTTP result. The
+client creates no background task and does not automatically reconnect, retry
+subscriptions, or infer sequence continuity. The MQTT session ID identifies
+that generation; its local record counter measures accepted ingress progress,
+not a provider sequence number.
+
+Every accepted record is retained in source order. The queue is not capacity
+limited, and diagnostics report its depth, oldest-item age, accepted count and
+delivered count. A terminal failure is explicit after the accepted prefix
+has drained. The provider's notice drop counter is evidence of remote loss;
+local queue age alone is not. Market records preserve the provider topic, the
+MQTT retained and duplicate flags, and delivery QoS. The order-book topic has
+no documented full/delta flag; the separate snapshot topic remains distinct.
+
+The transport responds to WebSocket pings and handles MQTT acknowledgement
+and keepalive packets. It advertises a 60-second MQTT keepalive and sends
+PINGREQ after 30 seconds without control traffic, allowing 30 seconds for a
+PINGRESP. These timers are client policy within the 60-second advertised MQTT
+keepalive, not an inferred provider outage threshold. Silence without a
+failed heartbeat does not itself prove disconnect.
+
+The protobuf messages follow the AU documented field tags. Financial strings
+are parsed with exact `Decimal` conversion; invalid present values and missing
+required identities fail explicitly. The official Python SDK explains the
+millisecond Basic timestamp, optional `trading_session` field and optional
+snapshot scalars. The tick's trade-time string is preserved because the
+streaming protobuf reference does not specify its format. Unknown provider
+notice text is stored in a redacted wrapper.
+
+## Verification
+
+Synthetic local fixtures exercise WebSocket negotiation, MQTT CONNECT and
+CONNACK, signed subscription/unsubscription bodies, fragmented frames,
+WebSocket control interleaving, MQTT QoS acknowledgements, buffered delivery
+and orderly shutdown, malformed precise values, explicit heartbeat timeout
+using controlled time, and connection-limit cooldown. On 2026-12-18 the AU
+read-only probe observed quote, snapshot and tick events and successfully
+unsubscribed, drained and shut down its streaming connection.
+
+## Sources
+
+- [AU Data Streaming API](https://developer.webull.com.au/apis/docs/market-data-api/data-streaming-api/)
+- [AU Subscribe](https://developer.webull.com.au/apis/docs/reference/subscribe/)
+- [AU Unsubscribe](https://developer.webull.com.au/apis/docs/reference/unsubscribe/)
+- [AU Market Data FAQ](https://developer.webull.com.au/apis/docs/market-data-api/faq/)
+- [Official Python SDK](https://github.com/webull-inc/webull-openapi-python-sdk/tree/main/webull/data)
+- [MQTT 3.1.1 protocol](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html)
+- [RFC 6455 WebSocket framing](https://www.rfc-editor.org/rfc/rfc6455)

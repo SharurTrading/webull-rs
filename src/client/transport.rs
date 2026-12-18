@@ -6,15 +6,26 @@
 use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
 
 use bytes::Bytes;
-use futures_util::StreamExt as _;
-use reqwest::{
-    Method,
+use http::{
+    Method, Request, Response, StatusCode,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
+use http_body_util::{BodyExt as _, Full};
+use hyper::{
+    body::{Body as _, Incoming},
+    client::conn::http1,
+};
+use hyper_util::rt::TokioIo;
 use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
+use tokio::{
+    io::{AsyncRead, AsyncWrite},
+    net::TcpStream,
+    time::{Instant, timeout_at},
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -24,8 +35,9 @@ use crate::{
         SIGNATURE_ALGORITHM, SIGNATURE_VERSION, SigningInputs, canonical_query, sign,
     },
     core::{
-        Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded, RateLimitKind, RateLimiter,
-        RatePermit, TransportFailure, ValidationError, VenueMessage,
+        AddressResolver, Clock, ConfigurationError, ConnectSocketError, Endpoints, Error,
+        RateLimitExceeded, RateLimitKind, RateLimiter, RatePermit, TransportFailure,
+        ValidationError, VenueMessage, connect_socket,
     },
 };
 
@@ -38,21 +50,14 @@ const USER_AGENT: &str = concat!("webull-client/", env!("CARGO_PKG_VERSION"));
 /// Rate-admission class for a signed request.
 ///
 /// Config and token requests are ordinary. Exit-class admission is reserved
-/// for order-mutation, cancel, and close routes when the trading API is added;
-/// it uses the full order-mutation limit including the reserve.
+/// for the documented eligible order-mutation routes and uses the full
+/// order-mutation limit including the reserve.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum AdmissionClass {
+pub(crate) enum AdmissionClass {
     /// Ordinary admission for the named category.
     Ordinary(RateLimitKind),
     /// Exit-class order-mutation admission using the reserve-protected
     /// capacity. The category is implied and is always order mutation.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "exit-class order-mutation routes arrive with the trading API; the narrow internal admission test exercises this branch"
-        )
-    )]
     Exit,
 }
 
@@ -63,6 +68,8 @@ pub(super) struct SignedRequest<'a> {
     pub(super) method: Method,
     pub(super) path: &'static str,
     pub(super) version: &'static str,
+    pub(super) extra_headers: &'static [(&'static str, &'static str)],
+    pub(super) retain_failure_body: bool,
     pub(super) query: &'a BTreeMap<String, Vec<String>>,
     /// Request body bytes. Token create/check bodies are encoded into
     /// zeroizing storage and handed to the HTTP client without a further copy.
@@ -72,18 +79,25 @@ pub(super) struct SignedRequest<'a> {
 pub(super) struct TransportContext<'a> {
     pub(super) credentials: &'a Credentials,
     pub(super) endpoints: &'a Endpoints,
-    pub(super) http: &'a reqwest::Client,
+    pub(super) http: &'a HttpClient,
+    pub(super) resolver: Option<&'a dyn AddressResolver>,
+    /// Endpoint-specific, compile-time routing headers outside the Webull
+    /// signing-header set. Product routes cannot override standard headers.
+    pub(super) extra_headers: &'static [(&'static str, &'static str)],
+    /// Preserve a complete non-success body only for a product parser that
+    /// must attribute partial mutation evidence before returning the HTTP error.
+    pub(super) retain_failure_body: bool,
     pub(super) response_limit: usize,
     pub(super) rate_limiter: &'a RateLimiter,
     pub(super) clock: &'a dyn Clock,
     pub(super) nonce_source: &'a (dyn Fn() -> Result<String, Error> + Send + Sync),
     pub(super) access_token: Option<&'a AccessToken>,
-    pub(super) auth_superseded: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+    pub(super) pre_send_authority: Option<&'a (dyn Fn() -> Result<(), Error> + Send + Sync)>,
 }
 
-/// Complete HTTP success response, retaining transport evidence until the
+/// Complete HTTP response, retaining transport evidence until the
 /// product-specific parser has accepted the body.
-pub(super) struct SignedResponse {
+pub(crate) struct SignedResponse {
     operation: &'static str,
     status: u16,
     request_id: Option<VenueMessage>,
@@ -92,15 +106,38 @@ pub(super) struct SignedResponse {
 }
 
 impl SignedResponse {
-    pub(super) fn decode<T>(
+    pub(crate) const fn status(&self) -> u16 {
+        self.status
+    }
+
+    pub(crate) fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub(crate) fn require_ok(self) -> Result<Self, Error> {
+        if self.status == StatusCode::OK.as_u16() {
+            Ok(self)
+        } else {
+            Err(http_error(
+                self.operation,
+                self.status,
+                self.request_id,
+                self.retry_after,
+                &self.body,
+            ))
+        }
+    }
+
+    pub(crate) fn decode<T>(
         self,
         decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
     ) -> Result<T, Error> {
-        decoder(self.operation, &self.body).map_err(|source| Error::HttpDecode {
-            operation: self.operation,
-            status: self.status,
-            request_id: self.request_id,
-            retry_after: self.retry_after,
+        let response = self.require_ok()?;
+        decoder(response.operation, &response.body).map_err(|source| Error::HttpDecode {
+            operation: response.operation,
+            status: response.status,
+            request_id: response.request_id,
+            retry_after: response.retry_after,
             source: Box::new(source),
         })
     }
@@ -126,7 +163,7 @@ fn append_query_pairs(url: &mut url::Url, query: &[(&str, Vec<&str>)]) {
 
 pub(super) async fn execute_signed(
     context: &TransportContext<'_>,
-    mut request: SignedRequest<'_>,
+    request: SignedRequest<'_>,
     permit: RatePermit,
 ) -> Result<SignedResponse, Error> {
     let mut url = context.endpoints.url(request.path)?;
@@ -165,13 +202,44 @@ pub(super) async fn execute_signed(
             has_body: request.body.is_some(),
         },
     )?;
-    let mut builder = context.http.request(request.method, url).headers(headers);
-    if let Some(body) = request.body.take() {
-        // Preserve the zeroizing allocation until all transport-owned Bytes
-        // references drop. The HTTP/TLS implementations can still copy bytes
-        // into internal transmission buffers (tracked in issue #2).
-        builder = builder.body(Bytes::from_owner(body));
+    let mut http_request = Request::builder()
+        .method(request.method)
+        .uri(&url[url::Position::BeforePath..])
+        .body(Full::new(
+            request.body.map_or_else(Bytes::new, Bytes::from_owner),
+        ))
+        .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))?;
+    *http_request.headers_mut() = headers;
+    // Each request has a dedicated socket. Explicit Connection: close also
+    // keeps the remote end informed even when it otherwise defaults to reuse.
+    http_request
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+
+    let operation = request.operation;
+    let deadline = Instant::now()
+        .checked_add(context.http.timeout)
+        .ok_or(Error::Configuration(
+            ConfigurationError::InvalidRequestTimeout,
+        ))?;
+    validate_send_authority(context)?;
+    let connection = context
+        .http
+        .connect(&url, context.resolver, operation, deadline)
+        .await?;
+    // The connection handshake exchanges no signed HTTP request. Its failure
+    // is a proven unsent refusal and never consumes an admission permit.
+    match connection {
+        Connected::Plain(stream) => {
+            send_on_connection(stream, context, operation, http_request, permit, deadline).await
+        }
+        Connected::Tls(stream) => {
+            send_on_connection(*stream, context, operation, http_request, permit, deadline).await
+        }
     }
+}
+
+fn validate_send_authority(context: &TransportContext<'_>) -> Result<(), Error> {
     // Recheck the observed token after local preparation and immediately
     // before committing admission or sending. If it expired during signing or
     // header construction, return the typed expiry error while the permit is
@@ -186,29 +254,77 @@ pub(super) async fn execute_signed(
             });
         }
     }
-    // Explicitly clearing a token during local preparation supersedes its
-    // authentication attempt. Recheck authority before committing admission.
-    if context
-        .auth_superseded
-        .is_some_and(|superseded| superseded())
-    {
-        return Err(Error::AuthenticationSuperseded { token: None });
+    // Recheck any observed authentication generation immediately before
+    // committing admission, including explicit clear or renewal.
+    if let Some(check) = context.pre_send_authority {
+        check()?;
+    }
+    Ok(())
+}
+
+async fn send_on_connection<I>(
+    stream: I,
+    context: &TransportContext<'_>,
+    operation: &'static str,
+    request: Request<Full<Bytes>>,
+    permit: RatePermit,
+    deadline: Instant,
+) -> Result<SignedResponse, Error>
+where
+    I: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    // The low-level handshake constructs a driver; it neither sends an HTTP
+    // request nor spawns a task. The driver is owned by this request future.
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| transport_failure(operation, TransportFailure::ConnectionFailed))?;
+    // Recheck after DNS/TCP/TLS preparation, immediately before sending.
+    validate_send_authority(context)?;
+    if Instant::now() >= deadline {
+        return Err(transport_failure(
+            operation,
+            TransportFailure::ConnectionTimeout,
+        ));
     }
     // Commit the rate admission immediately before the outbound attempt. Any
     // earlier return drops the uncommitted permit and refunds its window entry;
     // an elapsed admission deadline is refused here and never sent.
     permit
         .commit()
-        .map_err(|refused| rate_limit_error(request.operation, refused))?;
-    let response = builder.send().await.map_err(|error| Error::Transport {
-        operation: request.operation,
-        category: if error.is_timeout() {
-            TransportFailure::ResponseHeadersTimeout
-        } else {
-            TransportFailure::ResponseHeadersFailed
-        },
-    })?;
+        .map_err(|refused| rate_limit_error(operation, refused))?;
 
+    let exchange = async {
+        let response = timeout_at(deadline, sender.send_request(request))
+            .await
+            .map_err(|_| transport_failure(operation, TransportFailure::ResponseHeadersTimeout))?
+            .map_err(|_| transport_failure(operation, TransportFailure::ResponseHeadersFailed))?;
+        read_signed_response(context, operation, response, deadline).await
+    };
+    tokio::pin!(exchange);
+    // Drive both sides on the current task. On completion or cancellation of
+    // the exchange the connection future and socket drop in this same scope.
+    // If the driver finishes first, continue reading already-delivered frames
+    // or its typed body failure rather than discard known HTTP evidence.
+    tokio::select! {
+        biased;
+        result = &mut exchange => result,
+        _ = connection => exchange.await,
+    }
+}
+
+fn transport_failure(operation: &'static str, category: TransportFailure) -> Error {
+    Error::Transport {
+        operation,
+        category,
+    }
+}
+
+async fn read_signed_response(
+    context: &TransportContext<'_>,
+    operation: &'static str,
+    response: Response<Incoming>,
+    deadline: Instant,
+) -> Result<SignedResponse, Error> {
     let status = response.status();
     let request_id = response
         .headers()
@@ -221,25 +337,36 @@ pub(super) async fn execute_signed(
     if let Some(delay) = retry_after {
         context.rate_limiter.apply_cooldown(delay);
     }
-    match read_bounded_response(request.operation, response, context.response_limit).await {
+    let body = timeout_at(
+        deadline,
+        read_bounded_response(operation, response, context.response_limit),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(transport_failure(
+            operation,
+            TransportFailure::ResponseBodyTimeout,
+        ))
+    });
+    match body {
         // The documented config/create/check operations return HTTP 200 on
         // success. A different 2xx response is not their acceptance evidence.
-        Ok(body) if status == reqwest::StatusCode::OK => Ok(SignedResponse {
-            operation: request.operation,
+        Ok(body) if status == StatusCode::OK || context.retain_failure_body => Ok(SignedResponse {
+            operation,
             status: status.as_u16(),
             request_id,
             retry_after,
             body,
         }),
         Ok(body) => Err(http_error(
-            request.operation,
+            operation,
             status.as_u16(),
             request_id,
             retry_after,
             &body,
         )),
         Err(body_error) => Err(Error::HttpBodyUnreadable {
-            operation: request.operation,
+            operation,
             status: status.as_u16(),
             request_id,
             retry_after,
@@ -248,32 +375,81 @@ pub(super) async fn execute_signed(
     }
 }
 
-pub(super) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, Error> {
+/// REST requests open, drive, and close their own HTTP/1 connection.
+#[derive(Clone)]
+pub(super) struct HttpClient {
+    tls: TlsConnector,
+    timeout: Duration,
+}
+
+enum Connected {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl HttpClient {
+    async fn connect(
+        &self,
+        url: &url::Url,
+        resolver: Option<&dyn AddressResolver>,
+        operation: &'static str,
+        deadline: Instant,
+    ) -> Result<Connected, Error> {
+        let host = url
+            .host()
+            .ok_or(Error::Configuration(ConfigurationError::InvalidEndpoint))?;
+        let tcp = timeout_at(deadline, connect_socket(url, resolver))
+            .await
+            .map_err(|_| transport_failure(operation, TransportFailure::ConnectionTimeout))?
+            .map_err(|error| match error {
+                ConnectSocketError::InvalidEndpoint => {
+                    Error::Configuration(ConfigurationError::InvalidEndpoint)
+                }
+                ConnectSocketError::Resolution(reason) => {
+                    transport_failure(operation, TransportFailure::ResolutionFailed(reason))
+                }
+                ConnectSocketError::Io(_) => {
+                    transport_failure(operation, TransportFailure::ConnectionFailed)
+                }
+            })?;
+        if url.scheme() == "http" {
+            return Ok(Connected::Plain(tcp));
+        }
+        let name = match host {
+            url::Host::Domain(domain) => rustls::pki_types::ServerName::try_from(domain.to_owned())
+                .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))?,
+            url::Host::Ipv4(address) => std::net::IpAddr::V4(address).into(),
+            url::Host::Ipv6(address) => std::net::IpAddr::V6(address).into(),
+        };
+        let tls = timeout_at(deadline, self.tls.connect(name, tcp))
+            .await
+            .map_err(|_| transport_failure(operation, TransportFailure::ConnectionTimeout))?
+            .map_err(|_| transport_failure(operation, TransportFailure::ConnectionFailed))?;
+        Ok(Connected::Tls(Box::new(tls)))
+    }
+}
+
+pub(super) fn build_http_client(timeout: Duration) -> Result<HttpClient, Error> {
+    if Instant::now().checked_add(timeout).is_none() {
+        return Err(Error::Configuration(
+            ConfigurationError::InvalidRequestTimeout,
+        ));
+    }
     let roots = webpki_roots::TLS_SERVER_ROOTS
         .iter()
         .cloned()
         .collect::<rustls::RootCertStore>();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let tls = rustls::ClientConfig::builder_with_provider(provider)
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|_| Error::Configuration(ConfigurationError::TlsSetup))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    reqwest::Client::builder()
-        .tls_backend_preconfigured(tls)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .connection_verbose(false)
-        .http1_only()
-        // hyper-util 0.1.22's legacy pooled client retries a disrupted
-        // pre-write request on a reused connection independently of reqwest's
-        // retry policy. Disabling the pool prevents that retry path; task
-        // teardown and residual transport buffers are tracked in issue #2.
-        .pool_max_idle_per_host(0)
-        .timeout(timeout)
-        .build()
-        .map_err(|_| Error::Configuration(ConfigurationError::HttpClientBuild))
+    tls.alpn_protocols.push(b"http/1.1".to_vec());
+    Ok(HttpClient {
+        tls: TlsConnector::from(Arc::new(tls)),
+        timeout,
+    })
 }
 
 pub(super) fn generate_nonce() -> Result<String, Error> {
@@ -367,6 +543,19 @@ fn request_headers(
             false,
         )?;
     }
+    for (name, value) in context.extra_headers {
+        let name = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| Error::Validation(ValidationError::RequestHeader))?;
+        if headers.contains_key(&name)
+            || name == header::CONNECTION
+            || name == header::CONTENT_LENGTH
+            || name == header::TRANSFER_ENCODING
+            || name == header::UPGRADE
+        {
+            return Err(Error::Validation(ValidationError::RequestHeader));
+        }
+        insert_header(&mut headers, name, value, false)?;
+    }
     Ok(headers)
 }
 
@@ -382,11 +571,11 @@ fn host_header_value(url: &url::Url) -> Result<String, Error> {
     Ok(value)
 }
 
-fn format_timestamp(timestamp: jiff::Timestamp) -> Result<String, Error> {
+pub(super) fn format_timestamp(timestamp: jiff::Timestamp) -> Result<String, Error> {
     jiff::fmt::strtime::format("%Y-%m-%dT%H:%M:%SZ", timestamp).map_err(|_| Error::Signing)
 }
 
-fn insert_header(
+pub(super) fn insert_header(
     headers: &mut HeaderMap,
     name: HeaderName,
     value: &str,
@@ -406,27 +595,25 @@ fn insert_header(
 
 async fn read_bounded_response(
     operation: &'static str,
-    response: reqwest::Response,
+    response: Response<Incoming>,
     limit: usize,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let length = match response.content_length() {
+    let mut stream = response.into_body();
+    let length = match stream.size_hint().exact() {
         Some(length) => usize::try_from(length)
             .ok()
             .filter(|length| *length <= limit)
             .ok_or(Error::ResponseTooLarge { operation, limit })?,
         None => 0,
     };
-    let mut stream = response.bytes_stream();
     let mut body = allocate_response_buffer(operation, length)?;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| Error::Transport {
-            operation,
-            category: if error.is_timeout() {
-                TransportFailure::ResponseBodyTimeout
-            } else {
-                TransportFailure::ResponseBodyFailed
-            },
-        })?;
+    while let Some(frame) = stream.frame().await {
+        let frame = frame
+            .map_err(|_| transport_failure(operation, TransportFailure::ResponseBodyFailed))?;
+        let Ok(chunk) = frame.into_data() else {
+            // HTTP trailers carry no response-body bytes.
+            continue;
+        };
         let next = body
             .len()
             .checked_add(chunk.len())
@@ -681,9 +868,17 @@ fn http_error(
         message,
         msg,
     } = serde_json::from_slice::<HttpErrorEnvelope>(body).unwrap_or_default();
-    let error_code = match error_code {
-        Some(field) => scalar_text(field),
-        None => code.and_then(scalar_text),
+    let canonical_present = error_code.is_some();
+    let canonical_string = matches!(&error_code, Some(EnvelopeField::String(_)));
+    let alternate_present = code.is_some();
+    let canonical = error_code.and_then(scalar_text);
+    let alternate = code.and_then(scalar_text);
+    let canonical_error_code =
+        canonical_string && (!alternate_present || canonical.as_ref() == alternate.as_ref());
+    let (error_code, alternate_error_code) = if canonical_present {
+        (canonical, alternate)
+    } else {
+        (alternate, None)
     };
     let message = match message {
         Some(field) => venue_message(field),
@@ -693,6 +888,8 @@ fn http_error(
         operation,
         status,
         error_code,
+        canonical_error_code,
+        alternate_error_code: alternate_error_code.map(Box::new),
         request_id,
         retry_after,
         message,
@@ -721,6 +918,7 @@ fn venue_message(field: EnvelopeField) -> Option<VenueMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::SocketAddr;
 
     fn envelope_parts(body: &[u8]) -> (Option<String>, Option<String>) {
         let error = http_error("create_token", 417, None, None, body);
@@ -793,6 +991,43 @@ mod tests {
         } else {
             panic!("fixture error must retain the provider message");
         }
+    }
+
+    #[test]
+    fn only_unambiguous_canonical_string_codes_certify_rejection() {
+        for (body, expected) in [
+            (
+                br#"{"error_code":"UNAUTHORIZED"}"#.as_slice(),
+                Some("UNAUTHORIZED"),
+            ),
+            (
+                br#"{"error_code":"UNAUTHORIZED","code":"UNAUTHORIZED"}"#.as_slice(),
+                Some("UNAUTHORIZED"),
+            ),
+            (br#"{"code":"UNAUTHORIZED"}"#.as_slice(), None),
+            (
+                br#"{"error_code":"UNAUTHORIZED","code":"OTHER"}"#.as_slice(),
+                None,
+            ),
+            (br#"{"error_code":401}"#.as_slice(), None),
+            (
+                br#"{"error_code":"UNAUTHORIZED","error_code":"UNAUTHORIZED"}"#.as_slice(),
+                None,
+            ),
+        ] {
+            let error = http_error("fixture", 401, None, None, body);
+            assert_eq!(error.canonical_error_code(), expected);
+        }
+        let error = http_error(
+            "fixture",
+            401,
+            None,
+            None,
+            br#"{"error_code":"UNAUTHORIZED","code":"OTHER"}"#,
+        );
+        assert!(
+            matches!(error, Error::Http { alternate_error_code: Some(ref alternate), .. } if alternate.expose_sensitive_text() == "OTHER")
+        );
     }
 
     #[test]
@@ -1024,6 +1259,11 @@ mod tests {
                     Err(error) => panic!("fixture listener accept failed: {error}"),
                 }
             };
+            // Accepted sockets can inherit the listener's nonblocking mode
+            // on macOS. This fixture uses blocking I/O with a bounded timeout.
+            stream
+                .set_nonblocking(false)
+                .unwrap_or_else(|error| panic!("fixture stream must be blocking: {error}"));
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap_or_else(|error| panic!("fixture stream timeout must be set: {error}"));
@@ -1059,12 +1299,15 @@ mod tests {
             credentials: &credentials,
             endpoints: &endpoints,
             http: &http,
+            resolver: None,
+            extra_headers: &[],
+            retain_failure_body: false,
             response_limit: 1024,
             rate_limiter: &limiter,
             clock: &clock,
             nonce_source: &nonce_source,
             access_token: None,
-            auth_superseded: None,
+            pre_send_authority: None,
         };
 
         let mut query = BTreeMap::new();
@@ -1086,6 +1329,8 @@ mod tests {
                 version: "v3",
                 query: &query,
                 body: None,
+                extra_headers: &[],
+                retain_failure_body: false,
             },
             permit,
         )
@@ -1145,12 +1390,15 @@ mod tests {
             credentials: &credentials,
             endpoints: &endpoints,
             http: &http,
+            resolver: None,
+            extra_headers: &[],
+            retain_failure_body: false,
             response_limit: 1024,
             rate_limiter: &limiter,
             clock: &clock,
             nonce_source: &nonce_source,
             access_token: None,
-            auth_superseded: None,
+            pre_send_authority: None,
         };
         let expected_body = br#"{"token":"33333333333333333333333333333333"}"#.to_vec();
         let query = BTreeMap::new();
@@ -1169,6 +1417,8 @@ mod tests {
                 version: "v3",
                 query: &query,
                 body: Some(Zeroizing::new(expected_body.clone())),
+                extra_headers: &[],
+                retain_failure_body: false,
             },
             permit,
         )
@@ -1318,5 +1568,368 @@ mod tests {
                 ));
             }
         }
+    }
+
+    fn local_client(address: SocketAddr, limiter: RateLimiter) -> crate::Client {
+        crate::Client::builder(
+            Credentials::new("synthetic-key", "synthetic-secret")
+                .expect("fixture credentials must be valid"),
+            Endpoints::custom(&format!("http://{address}/"))
+                .expect("fixture endpoint must be valid"),
+        )
+        .rate_limiter(limiter)
+        .build()
+        .expect("fixture client must be valid")
+    }
+
+    #[tokio::test]
+    async fn refused_connection_never_consumes_rate_admission() {
+        use crate::{RateLimit, RateLimitConfig};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener must bind");
+        let address = listener.local_addr().expect("fixture listener address");
+        let limiter = RateLimiter::new(
+            RateLimitConfig::default()
+                .with_auth(RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate limit")),
+        );
+        let client = crate::Client::builder(
+            Credentials::new("synthetic-key", "synthetic-secret").expect("fixture credentials"),
+            Endpoints::custom(&format!("https://{address}/")).expect("fixture endpoint"),
+        )
+        .rate_limiter(limiter.clone())
+        .build()
+        .expect("fixture client");
+        // The rejected TLS handshake is a connection failure even though the
+        // TCP socket was established. No signed request could leave it.
+        let server = async {
+            let (socket, _) = listener.accept().await.expect("fixture TLS socket");
+            drop(socket);
+        };
+        let (result, ()) = tokio::join!(client.config(), server);
+        let error = result.expect_err("TLS handshake must not succeed against closed socket");
+        assert!(matches!(
+            error,
+            Error::Transport {
+                operation: "config",
+                category: TransportFailure::ConnectionFailed,
+            }
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_tls_handshake_closes_unsent_connection_and_refunds() {
+        use crate::{RateLimit, RateLimitConfig};
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener must bind");
+        let limiter = RateLimiter::new(
+            RateLimitConfig::default()
+                .with_auth(RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate limit")),
+        );
+        let address = listener.local_addr().expect("fixture address");
+        let client = crate::Client::builder(
+            Credentials::new("synthetic-key", "synthetic-secret").expect("fixture credentials"),
+            Endpoints::custom(&format!("https://{address}/")).expect("fixture endpoint"),
+        )
+        .rate_limiter(limiter.clone())
+        .build()
+        .expect("fixture client");
+        let mut attempt = Box::pin(client.config());
+        let (mut socket, _) = tokio::select! {
+            accepted = listener.accept() => accepted.expect("fixture accepts TLS connection"),
+            outcome = &mut attempt => panic!("request ended prior to fixture connection: {outcome:?}"),
+        };
+        let mut buffer = [0; 4096];
+        let read = tokio::select! {
+            read = socket.read(&mut buffer) => read.expect("fixture reads TLS handshake"),
+            outcome = &mut attempt => panic!("request ended before TLS handshake: {outcome:?}"),
+        };
+        assert_ne!(read, 0, "client must begin its TLS handshake");
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+        drop(attempt);
+        let remaining = tokio::time::timeout(Duration::from_secs(5), async {
+            while socket
+                .read(&mut buffer)
+                .await
+                .expect("fixture reads TLS socket")
+                != 0
+            {}
+        })
+        .await;
+        assert!(
+            remaining.is_ok(),
+            "dropping the request must close the TLS socket"
+        );
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cancellation_drops_active_socket_without_replay() {
+        use crate::{RateLimit, RateLimitConfig};
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener must bind");
+        let limiter = RateLimiter::new(
+            RateLimitConfig::default()
+                .with_auth(RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate limit")),
+        );
+        let client = local_client(
+            listener.local_addr().expect("fixture address"),
+            limiter.clone(),
+        );
+        let mut attempt = Box::pin(client.config());
+        let (mut socket, _) = tokio::select! {
+            accepted = listener.accept() => accepted.expect("fixture accepts connection"),
+            outcome = &mut attempt => panic!("request ended prior to fixture connection: {outcome:?}"),
+        };
+        let mut request = Vec::new();
+        tokio::select! {
+            () = async {
+                let mut chunk = [0; 1024];
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.expect("fixture reads request");
+                    assert_ne!(read, 0, "request ended before its headers arrived");
+                    request.extend_from_slice(&chunk[..read]);
+                }
+            } => {},
+            outcome = &mut attempt => panic!("request ended prior to complete headers: {outcome:?}"),
+        }
+        assert!(request.starts_with(b"GET /openapi/config HTTP/1.1\r\n"));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+        drop(attempt);
+        let mut buffer = [0; 1];
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), socket.read(&mut buffer))
+                .await
+                .expect("dropping owning future must close the socket promptly")
+                .expect("fixture reads socket EOF"),
+            0
+        );
+        let mut later_accept = std::pin::pin!(listener.accept());
+        assert!(futures_util::poll!(later_accept.as_mut()).is_pending());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_body_wait_preserves_observed_cooldown() {
+        use crate::{RateLimit, RateLimitConfig, RateLimitReason};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener must bind");
+        let limiter = RateLimiter::new(
+            RateLimitConfig::default()
+                .with_auth(RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate limit")),
+        );
+        let client = local_client(
+            listener.local_addr().expect("fixture address"),
+            limiter.clone(),
+        );
+        let mut attempt = Box::pin(client.config());
+        let (mut socket, _) = tokio::select! {
+            accepted = listener.accept() => accepted.expect("fixture accepts connection"),
+            outcome = &mut attempt => panic!("request ended before fixture connection: {outcome:?}"),
+        };
+        let mut request = Vec::new();
+        let mut chunk = [0; 1024];
+        tokio::select! {
+            () = async {
+                while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                    let read = socket.read(&mut chunk).await.expect("fixture reads request");
+                    assert_ne!(read, 0);
+                    request.extend_from_slice(&chunk[..read]);
+                }
+                socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 120\r\nContent-Length: 100\r\n\r\n{").await.expect("fixture sends headers and a partial body");
+                loop {
+                    let refused = limiter.try_acquire(RateLimitKind::Auth).expect_err("committed attempt consumes only slot");
+                    if refused.reason == RateLimitReason::ProviderCooldown {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            } => {},
+            outcome = &mut attempt => panic!("request ended before fixture sent complete headers: {outcome:?}"),
+        }
+        drop(attempt);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), socket.read(&mut chunk))
+                .await
+                .expect("dropping request must close partial response socket")
+                .expect("fixture reads socket EOF"),
+            0
+        );
+        let refused = limiter
+            .try_acquire(RateLimitKind::Auth)
+            .expect_err("observed cooldown survives request cancellation");
+        assert_eq!(refused.reason, RateLimitReason::ProviderCooldown);
+    }
+
+    fn remote_fixture_client(address: &str, limiter: RateLimiter) -> crate::ClientBuilder {
+        crate::Client::builder(
+            Credentials::new("synthetic-key", "synthetic-secret").expect("fixture credentials"),
+            Endpoints::custom(address).expect("fixture endpoint"),
+        )
+        .rate_limiter(limiter)
+    }
+
+    fn one_request_limiter() -> RateLimiter {
+        use crate::{RateLimit, RateLimitConfig};
+        RateLimiter::new(
+            RateLimitConfig::default()
+                .with_auth(RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate limit")),
+        )
+    }
+
+    #[tokio::test]
+    async fn missing_caller_resolver_refuses_unsent_without_spending_admission() {
+        let limiter = one_request_limiter();
+        let client = remote_fixture_client("https://provider.fixture.test/", limiter.clone())
+            .build()
+            .expect("fixture client");
+        let error = client
+            .config()
+            .await
+            .expect_err("DNS requires explicit resolver");
+        assert!(matches!(
+            error,
+            Error::Transport {
+                operation: "config",
+                category: TransportFailure::ResolutionFailed(crate::ResolveError::MissingResolver),
+            }
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test]
+    async fn caller_owned_resolution_cancels_by_drop_and_refunds() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::Notify;
+
+        struct PendingResolver {
+            started: Arc<Notify>,
+            dropped: Arc<AtomicBool>,
+        }
+        struct DropFlag<'a>(&'a AtomicBool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl AddressResolver for PendingResolver {
+            fn resolve<'a>(&'a self, hostname: &'a str) -> crate::ResolveFuture<'a> {
+                Box::pin(async move {
+                    assert_eq!(hostname, "provider.fixture.test");
+                    let _drop = DropFlag(&self.dropped);
+                    self.started.notify_one();
+                    std::future::pending().await
+                })
+            }
+        }
+
+        let limiter = one_request_limiter();
+        let started = Arc::new(Notify::new());
+        let dropped = Arc::new(AtomicBool::new(false));
+        let client = remote_fixture_client("https://provider.fixture.test/", limiter.clone())
+            .resolver(PendingResolver {
+                started: Arc::clone(&started),
+                dropped: Arc::clone(&dropped),
+            })
+            .build()
+            .expect("fixture client");
+        let mut attempt = Box::pin(client.config());
+        tokio::select! {
+            () = started.notified() => {},
+            outcome = &mut attempt => panic!("request ended before resolution was pending: {outcome:?}"),
+        }
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_err());
+        drop(attempt);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "resolution future remains caller-owned"
+        );
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test]
+    async fn resolved_hostname_preserves_original_tls_and_http_authority() {
+        use std::{
+            io::Cursor,
+            net::{IpAddr, Ipv4Addr},
+        };
+        use tokio::io::AsyncReadExt as _;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("fixture listener");
+        let port = listener.local_addr().expect("fixture address").port();
+        let endpoint = format!("https://provider.fixture.test:{port}/");
+        let limiter = one_request_limiter();
+        let resolver = crate::StaticResolver::new()
+            .with_host(
+                "provider.fixture.test",
+                vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+            )
+            .expect("fixture resolver");
+        let client = remote_fixture_client(&endpoint, limiter.clone())
+            .resolver(resolver)
+            .build()
+            .expect("fixture client");
+        let url = url::Url::parse(&endpoint).expect("fixture URL");
+        assert_eq!(
+            host_header_value(&url).expect("original HTTP authority"),
+            format!("provider.fixture.test:{port}")
+        );
+
+        // Inspect the real initial TLS ClientHello without requiring a test
+        // certificate or accepting any signed HTTP request on the fixture.
+        let server = async {
+            let (mut socket, _) = listener.accept().await.expect("fixture TLS connection");
+            let mut acceptor = rustls::server::Acceptor::default();
+            let mut buffer = [0u8; 4096];
+            loop {
+                let read = socket
+                    .read(&mut buffer)
+                    .await
+                    .expect("fixture reads ClientHello");
+                assert_ne!(read, 0, "socket closed before ClientHello");
+                let mut cursor = Cursor::new(&buffer[..read]);
+                while cursor.position() < u64::try_from(read).expect("fixture size") {
+                    let consumed = acceptor
+                        .read_tls(&mut cursor)
+                        .expect("fixture accepts TLS data");
+                    assert_ne!(consumed, 0, "fixture TLS parser made no progress");
+                    match acceptor.accept() {
+                        Ok(Some(accepted)) => {
+                            assert_eq!(
+                                accepted.client_hello().server_name(),
+                                Some("provider.fixture.test")
+                            );
+                            return;
+                        }
+                        Ok(None) => {}
+                        Err((error, _alert)) => {
+                            panic!("fixture ClientHello must be valid: {error}")
+                        }
+                    }
+                }
+            }
+        };
+        let (outcome, ()) = tokio::join!(client.config(), server);
+        assert!(matches!(
+            outcome,
+            Err(Error::Transport {
+                operation: "config",
+                category: TransportFailure::ConnectionFailed,
+            })
+        ));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
     }
 }

@@ -34,20 +34,7 @@ pub(crate) fn encode_token_request(
     operation: &'static str,
     existing: Option<&str>,
 ) -> Result<Zeroizing<Vec<u8>>, Error> {
-    // Allocate before encoding so the caller's token cannot be left behind
-    // when a buffer grows. Six bytes per input byte covers JSON escapes.
-    let capacity = match existing {
-        None => 2,
-        Some(token) => token
-            .len()
-            .checked_mul(6)
-            .and_then(|len| len.checked_add(12))
-            .ok_or(Error::Encode { operation })?,
-    };
-    let mut body = Zeroizing::new(Vec::with_capacity(capacity));
-    serde_json::to_writer(&mut *body, &TokenRequest { token: existing })
-        .map_err(|_| Error::Encode { operation })?;
-    Ok(body)
+    crate::core::wire::encode(operation, &TokenRequest { token: existing })
 }
 
 /// Decodes the config field read by the official [SDK initializer](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/core/http/initializer/client_initializer.py).

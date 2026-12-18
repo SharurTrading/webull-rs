@@ -11,6 +11,7 @@
 *.key
 *.pem
 .webull-token.json
+.webull-token.json.*
 
 # Local captures and editor/OS state.
 *.har

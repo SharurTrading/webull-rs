@@ -1,0 +1,716 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+//! Credential-free AU market streaming contract against a local WebSocket
+//! broker and signed HTTP subscription fixtures.
+
+use aws_lc_rs::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use httpmock::prelude::*;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+use webull_client::{
+    Client, Credentials, Decimal, Endpoints, Environment,
+    market_data::{StockCategory, StockSymbol},
+    market_stream::{
+        MarketStreamEndpoint, MarketStreamError, MarketStreamEvent, MarketSubscribe,
+        MarketSubscription, StreamDataType,
+    },
+};
+
+async fn client(server: &MockServer) -> Client {
+    let client = Client::builder(
+        Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials: {error}")),
+        Endpoints::custom(&server.base_url())
+            .unwrap_or_else(|error| panic!("fixture endpoint: {error}")),
+    )
+    .build()
+    .unwrap_or_else(|error| panic!("fixture client: {error}"));
+    let config = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(serde_json::json!({"token_check_enabled": false}));
+        })
+        .await;
+    client
+        .authenticate()
+        .await
+        .unwrap_or_else(|error| panic!("fixture authentication: {error}"));
+    config.assert_async().await;
+    client
+}
+
+async fn listener() -> (TcpListener, MarketStreamEndpoint) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap_or_else(|error| panic!("fixture listener: {error}"));
+    let endpoint = MarketStreamEndpoint::custom(&format!(
+        "ws://{}/mqtt",
+        listener
+            .local_addr()
+            .unwrap_or_else(|error| panic!("fixture address: {error}"))
+    ))
+    .unwrap_or_else(|error| panic!("fixture stream endpoint: {error}"));
+    (listener, endpoint)
+}
+
+async fn read_upgrade_request(listener: &TcpListener) -> (TcpStream, String) {
+    let (mut socket, _) = listener
+        .accept()
+        .await
+        .unwrap_or_else(|error| panic!("fixture accept: {error}"));
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        request.push(
+            socket
+                .read_u8()
+                .await
+                .unwrap_or_else(|error| panic!("fixture handshake: {error}")),
+        );
+    }
+    let request =
+        String::from_utf8(request).unwrap_or_else(|error| panic!("fixture handshake: {error}"));
+    assert!(request.starts_with("GET /mqtt HTTP/1.1\r\n"));
+    assert!(request.contains("Sec-WebSocket-Protocol: mqtt\r\n"));
+    let key = request
+        .lines()
+        .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
+        .unwrap_or_else(|| panic!("fixture key missing"));
+    let challenge = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let accept = STANDARD.encode(digest(&SHA1_FOR_LEGACY_USE_ONLY, challenge.as_bytes()).as_ref());
+    (socket, accept)
+}
+
+async fn finish_upgrade(socket: &mut TcpStream, accept: &str) {
+    socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n").as_bytes()).await.unwrap_or_else(|error| panic!("fixture upgrade: {error}"));
+}
+
+async fn server_upgrade(listener: &TcpListener, code: u8) -> TcpStream {
+    let (mut socket, accept) = read_upgrade_request(listener).await;
+    finish_upgrade(&mut socket, &accept).await;
+    let (opcode, packet) = read_client(&mut socket).await;
+    assert_eq!(opcode, 2);
+    assert_eq!(packet[0], 0x10);
+    assert_eq!(
+        &packet[2..12],
+        &[0, 4, b'M', b'Q', b'T', b'T', 4, 0xc2, 0, 60]
+    );
+    assert_eq!(&packet[12..14], &[0, 36]);
+    assert_eq!(&packet[50..52], &[0, 13]);
+    assert_eq!(&packet[52..65], b"synthetic-key");
+    assert_eq!(&packet[65..], &[0, 1, b'0']);
+    write_server(&mut socket, 0x82, &[0x20, 2, 0, code]).await;
+    socket
+}
+
+async fn read_client(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+    let first = socket
+        .read_u8()
+        .await
+        .unwrap_or_else(|error| panic!("fixture frame: {error}"));
+    let second = socket
+        .read_u8()
+        .await
+        .unwrap_or_else(|error| panic!("fixture frame: {error}"));
+    assert_ne!(second & 0x80, 0);
+    let length = match second & 127 {
+        length @ 0..=125 => usize::from(length),
+        126 => usize::from(
+            socket
+                .read_u16()
+                .await
+                .unwrap_or_else(|error| panic!("fixture length: {error}")),
+        ),
+        _ => usize::try_from(
+            socket
+                .read_u64()
+                .await
+                .unwrap_or_else(|error| panic!("fixture length: {error}")),
+        )
+        .unwrap_or_else(|error| panic!("fixture length: {error}")),
+    };
+    let mut mask = [0_u8; 4];
+    socket
+        .read_exact(&mut mask)
+        .await
+        .unwrap_or_else(|error| panic!("fixture mask: {error}"));
+    let mut payload = vec![0; length];
+    socket
+        .read_exact(&mut payload)
+        .await
+        .unwrap_or_else(|error| panic!("fixture data: {error}"));
+    for (index, byte) in payload.iter_mut().enumerate() {
+        *byte ^= mask[index % 4];
+    }
+    (first & 15, payload)
+}
+
+async fn write_server(socket: &mut TcpStream, header: u8, payload: &[u8]) {
+    let mut bytes = vec![header];
+    if payload.len() <= 125 {
+        bytes.push(
+            u8::try_from(payload.len()).unwrap_or_else(|error| panic!("fixture length: {error}")),
+        );
+    } else {
+        bytes.push(126);
+        bytes.extend_from_slice(
+            &u16::try_from(payload.len())
+                .unwrap_or_else(|error| panic!("fixture length: {error}"))
+                .to_be_bytes(),
+        );
+    }
+    bytes.extend_from_slice(payload);
+    socket
+        .write_all(&bytes)
+        .await
+        .unwrap_or_else(|error| panic!("fixture send: {error}"));
+}
+
+fn field(tag: u8, value: &[u8]) -> Vec<u8> {
+    assert!(value.len() <= 127);
+    let mut bytes = vec![
+        tag * 8 + 2,
+        u8::try_from(value.len()).unwrap_or_else(|error| panic!("fixture length: {error}")),
+    ];
+    bytes.extend_from_slice(value);
+    bytes
+}
+
+fn basic() -> Vec<u8> {
+    let mut basic = field(1, b"AAPL");
+    basic.extend(field(2, b"913256135"));
+    basic.extend(field(3, b"1640688000123"));
+    basic.extend(field(4, b"RTH"));
+    field(1, &basic)
+}
+
+fn publish(header: u8, topic: &str, packet_id: Option<u16>, payload: &[u8]) -> Vec<u8> {
+    let length = 2 + topic.len() + packet_id.map_or(0, |_| 2) + payload.len();
+    assert!(length < 128);
+    let mut packet = vec![
+        header,
+        u8::try_from(length).unwrap_or_else(|error| panic!("fixture length: {error}")),
+    ];
+    packet.extend_from_slice(
+        &u16::try_from(topic.len())
+            .unwrap_or_else(|error| panic!("fixture topic: {error}"))
+            .to_be_bytes(),
+    );
+    packet.extend_from_slice(topic.as_bytes());
+    if let Some(id) = packet_id {
+        packet.extend_from_slice(&id.to_be_bytes());
+    }
+    packet.extend_from_slice(payload);
+    packet
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end fixture pins the causal sequence of connect, HTTP subscription, layered fragments, acknowledgments, and shutdown"
+)]
+async fn subscription_routes_and_fragmented_ordered_events_preserve_generation_and_financial_fields()
+ {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let fixture = async {
+        let mut socket = server_upgrade(&listener, 0).await;
+        // Fragment a snapshot across two WS frames, interleave WS ping, then
+        // provide a second MQTT packet on the continuation frame.
+        let mut snapshot = basic();
+        snapshot.extend(field(3, b"100.1234567890123456789012345"));
+        snapshot.extend(field(8, b"123.5"));
+        let mut packets = publish(0x31, "snapshot", None, &snapshot);
+        let split = packets.len() / 2;
+        let mut tick = basic();
+        tick.extend(field(2, b"1640688000123"));
+        tick.extend(field(3, b"101.01"));
+        tick.extend(field(4, b"0.125"));
+        tick.extend(field(5, b"N"));
+        packets.extend(publish(0x32, "tick", Some(1), &tick));
+        write_server(&mut socket, 0x02, &packets[..split]).await;
+        write_server(&mut socket, 0x89, b"ping").await;
+        write_server(&mut socket, 0x80, &packets[split..]).await;
+        assert_eq!(read_client(&mut socket).await, (10, b"ping".to_vec()));
+        assert_eq!(read_client(&mut socket).await, (2, vec![0x40, 2, 0, 1]));
+        let mut quote = basic();
+        let mut level = field(1, b"101.10");
+        level.extend(field(2, b"9.5"));
+        let mut order = field(1, b"000MPID");
+        order.extend(field(2, b"2.5"));
+        level.extend(field(3, &order));
+        let mut broker = field(1, b"000BKR");
+        broker.extend(field(2, b"Fixture broker"));
+        level.extend(field(4, &broker));
+        quote.extend(field(2, &level));
+        write_server(&mut socket, 0x82, &publish(0x30, "quote", None, &quote)).await;
+        assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
+        assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+    };
+    let session = async {
+        let mut stream = client
+            .connect_market_stream_at(&endpoint)
+            .await
+            .unwrap_or_else(|error| panic!("fixture connect: {error}"));
+        let id = stream.session_id().to_owned();
+        let subscribe_http = http.mock_async(|when, then| {
+            when.method(POST).path("/market-data/streaming/subscribe").header("x-version", "v3").header_exists("x-signature").json_body(serde_json::json!({"session_id": id, "symbols":["AAPL"], "category":"US_STOCK", "sub_types":["QUOTE","SNAPSHOT","TICK"], "grab":"true", "depth":"50", "overnight_required":true}));
+            then.status(200);
+        }).await;
+        let selected = MarketSubscription::new(
+            StockCategory::UsStock,
+            vec![
+                StockSymbol::new("AAPL").unwrap_or_else(|error| panic!("fixture symbol: {error}")),
+            ],
+            vec![
+                StreamDataType::Quote,
+                StreamDataType::Snapshot,
+                StreamDataType::Tick,
+            ],
+        )
+        .unwrap_or_else(|error| panic!("fixture subscription: {error}"));
+        let request = MarketSubscribe::new(selected.clone(), true)
+            .with_depth(50)
+            .unwrap_or_else(|error| panic!("fixture depth: {error}"))
+            .with_overnight(true)
+            .unwrap_or_else(|error| panic!("fixture overnight: {error}"));
+        stream
+            .subscribe(&request)
+            .await
+            .unwrap_or_else(|error| panic!("fixture subscribe: {error}"));
+        subscribe_http.assert_async().await;
+        let first = stream
+            .next_event()
+            .await
+            .unwrap_or_else(|error| panic!("fixture event: {error}"))
+            .unwrap_or_else(|| panic!("snapshot missing"));
+        assert_eq!(first.session_id, id);
+        assert_eq!(first.sequence, 1);
+        assert!(first.retained);
+        let MarketStreamEvent::Snapshot(snapshot) = first.event else {
+            panic!("unexpected event");
+        };
+        assert_eq!(
+            snapshot.price,
+            Some(
+                Decimal::from_str_exact("100.1234567890123456789012345")
+                    .unwrap_or_else(|error| panic!("fixture decimal: {error}"))
+            )
+        );
+        assert_eq!(snapshot.basic.timestamp.as_millisecond(), 1_640_688_000_123);
+        assert_eq!(snapshot.basic.symbol.as_str(), "AAPL");
+        let second = stream
+            .next_event()
+            .await
+            .unwrap_or_else(|error| panic!("fixture event: {error}"))
+            .unwrap_or_else(|| panic!("tick missing"));
+        assert_eq!(second.sequence, 2);
+        assert_eq!(second.qos, 1);
+        let MarketStreamEvent::Tick(tick) = second.event else {
+            panic!("unexpected event");
+        };
+        assert_eq!(
+            tick.volume,
+            Some(
+                Decimal::from_str_exact("0.125")
+                    .unwrap_or_else(|error| panic!("fixture decimal: {error}"))
+            )
+        );
+        let third = stream
+            .next_event()
+            .await
+            .unwrap_or_else(|error| panic!("fixture event: {error}"))
+            .unwrap_or_else(|| panic!("quote missing"));
+        assert_eq!(third.sequence, 3);
+        let MarketStreamEvent::Quote(quote) = third.event else {
+            panic!("unexpected event");
+        };
+        assert_eq!(
+            quote.asks[0].orders[0]
+                .mpid
+                .as_ref()
+                .map(webull_client::market_data::MarketParticipantId::as_str),
+            Some("000MPID")
+        );
+        assert_eq!(
+            quote.asks[0].brokers[0]
+                .bid
+                .as_ref()
+                .map(webull_client::market_data::BrokerId::as_str),
+            Some("000BKR")
+        );
+        let unsubscribe_http = http.mock_async(|when, then| {
+            when.method(POST).path("/market-data/streaming/unsubscribe").json_body(serde_json::json!({"session_id":id,"symbols":["AAPL"],"category":"US_STOCK","sub_types":["QUOTE","SNAPSHOT","TICK"],"unsubscribe_all":false})); then.status(200);
+        }).await;
+        stream
+            .unsubscribe(&selected)
+            .await
+            .unwrap_or_else(|error| panic!("fixture unsubscribe: {error}"));
+        unsubscribe_http.assert_async().await;
+        let all_http = http
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/market-data/streaming/unsubscribe")
+                    .json_body(serde_json::json!({"session_id":id,"unsubscribe_all":true}));
+                then.status(200);
+            })
+            .await;
+        stream
+            .unsubscribe_all()
+            .await
+            .unwrap_or_else(|error| panic!("fixture unsubscribe all: {error}"));
+        all_http.assert_async().await;
+        assert_eq!(stream.diagnostics().delivered, 3);
+        assert_eq!(stream.diagnostics().accepted, 3);
+        stream
+            .shutdown()
+            .await
+            .unwrap_or_else(|error| panic!("fixture shutdown: {error}"));
+        assert!(
+            stream
+                .next_event()
+                .await
+                .unwrap_or_else(|error| panic!("fixture drain: {error}"))
+                .is_none()
+        );
+    };
+    tokio::join!(fixture, session);
+}
+
+#[tokio::test]
+async fn malformed_financial_record_is_reported_after_accepted_prefix() {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let fixture = async {
+        let mut socket = server_upgrade(&listener, 0).await;
+        let mut tick = basic();
+        tick.extend(field(3, b"0.00000000000000000000000000001"));
+        let mut packets = publish(0x30, "echo", None, &[]);
+        packets.extend(publish(0x30, "tick", None, &tick));
+        write_server(&mut socket, 0x82, &packets).await;
+    };
+    let session = async {
+        let mut stream = client
+            .connect_market_stream_at(&endpoint)
+            .await
+            .unwrap_or_else(|error| panic!("fixture connect: {error}"));
+        let record = stream
+            .next_event()
+            .await
+            .unwrap_or_else(|error| panic!("fixture prefix: {error}"))
+            .unwrap_or_else(|| panic!("echo absent"));
+        assert!(matches!(record.event, MarketStreamEvent::Echo));
+        assert!(matches!(
+            stream.next_event().await,
+            Err(MarketStreamError::MalformedPayload { field: "price" })
+        ));
+        assert_eq!(stream.diagnostics().accepted, 1);
+        assert!(
+            stream
+                .next_event()
+                .await
+                .unwrap_or_else(|error| panic!("fixture close: {error}"))
+                .is_none()
+        );
+    };
+    tokio::join!(fixture, session);
+}
+
+#[tokio::test]
+async fn provider_connection_limit_is_observed_across_client_clones() {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let fixture = async {
+        let _socket = server_upgrade(&listener, 105).await;
+    };
+    let session = async {
+        assert!(matches!(
+            client.connect_market_stream_at(&endpoint).await,
+            Err(MarketStreamError::ConnectionRejected { code: 105, .. })
+        ));
+        assert!(matches!(
+            client.clone().connect_market_stream_at(&endpoint).await,
+            Err(MarketStreamError::ConnectionLimit { .. })
+        ));
+    };
+    tokio::join!(fixture, session);
+}
+
+#[tokio::test]
+async fn delayed_connection_cannot_send_mqtt_connect_inside_new_provider_cooldown() {
+    use std::time::Duration;
+
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let delayed = client.connect_market_stream_at(&endpoint);
+    tokio::pin!(delayed);
+    let (mut delayed_socket, accept) = tokio::select! {
+        request = read_upgrade_request(&listener) => request,
+        outcome = &mut delayed => panic!("connection ended before its deferred upgrade: {:?}", outcome.err()),
+    };
+    // A different lease is admitted during A's unauthenticated handshake and
+    // installs explicit provider cooldown evidence before A is released.
+    let clone = client.clone();
+    let (rejected, _socket) = tokio::join!(
+        clone.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 105)
+    );
+    assert!(matches!(
+        rejected,
+        Err(MarketStreamError::ConnectionRejected { code: 105, .. })
+    ));
+    finish_upgrade(&mut delayed_socket, &accept).await;
+    let no_connect = async {
+        let mut byte = [0; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), delayed_socket.read(&mut byte))
+            .await
+            .expect("refused connection must close promptly")
+            .expect("fixture reads socket");
+        assert_eq!(
+            read, 0,
+            "reserved connection must not submit MQTT CONNECT inside cooldown"
+        );
+    };
+    let (outcome, ()) = tokio::join!(delayed, no_connect);
+    assert!(
+        matches!(outcome, Err(MarketStreamError::ConnectionLimit { retry_after: Some(delay) }) if !delay.is_zero() && delay <= Duration::from_secs(60))
+    );
+}
+
+#[tokio::test]
+async fn delayed_connect_is_bound_to_original_auth_generation_and_refunds_unsent_slots() {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    // Five superseded reservations would exhaust the documented limit if
+    // any unsent attempt incorrectly entered the post-disconnect retention.
+    for _ in 0..5 {
+        let pending = client.connect_market_stream_at(&endpoint);
+        tokio::pin!(pending);
+        let (mut socket, accept) = tokio::select! {
+            request = read_upgrade_request(&listener) => request,
+            outcome = &mut pending => panic!("connection ended before its deferred upgrade: {:?}", outcome.err()),
+        };
+        client.clear_access_token();
+        client
+            .authenticate()
+            .await
+            .expect("fixture renewed authority");
+        finish_upgrade(&mut socket, &accept).await;
+        let no_connect = async {
+            let mut byte = [0; 1];
+            let read =
+                tokio::time::timeout(std::time::Duration::from_secs(5), socket.read(&mut byte))
+                    .await
+                    .expect("superseded socket closes promptly")
+                    .expect("fixture reads socket");
+            assert_eq!(
+                read, 0,
+                "renewal cannot authorize earlier generation's MQTT CONNECT"
+            );
+        };
+        let (result, ()) = tokio::join!(pending, no_connect);
+        assert!(
+            matches!(result, Err(MarketStreamError::Client(source)) if matches!(source.as_ref(), webull_client::Error::AuthenticationRequired))
+        );
+    }
+    let (fresh, _socket) = tokio::join!(
+        client.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 0)
+    );
+    assert!(
+        fresh.is_ok(),
+        "stale unsent reservations must not consume connection retention"
+    );
+}
+
+#[test]
+fn au_wss_endpoints_and_subscription_validation() {
+    assert_eq!(
+        MarketStreamEndpoint::new(Environment::Production)
+            .unwrap_or_else(|error| panic!("fixture endpoint: {error}"))
+            .as_str(),
+        "wss://data-api.webull.com.au:8883/mqtt"
+    );
+    assert_eq!(
+        MarketStreamEndpoint::new(Environment::Test)
+            .unwrap_or_else(|error| panic!("fixture endpoint: {error}"))
+            .as_str(),
+        "wss://data-api.uat.webullbroker.com:8883/mqtt"
+    );
+    assert!(MarketStreamEndpoint::custom("ws://data-api.webull.com.au:8883/mqtt").is_err());
+    assert!(MarketStreamEndpoint::custom("wss://key:secret@data-api.webull.com.au/mqtt").is_err());
+    let symbol = StockSymbol::new("AAPL").unwrap_or_else(|error| panic!("fixture symbol: {error}"));
+    assert!(
+        MarketSubscription::new(
+            StockCategory::UsStock,
+            vec![symbol.clone(), symbol],
+            vec![StreamDataType::Tick]
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn subscription_wait_preserves_accepted_records_and_queue_diagnostics() {
+    use httpmock::{HttpMockRequest, HttpMockResponse};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let (release, ready) = mpsc::channel();
+    let ready = Mutex::new(ready);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_by_request = Arc::clone(&started);
+    let fixture = async {
+        let mut socket = server_upgrade(&listener, 0).await;
+        started.notified().await;
+        let mut packets = Vec::new();
+        for id in 1..=3 {
+            packets.extend(publish(0x32, "echo", Some(id), &[]));
+        }
+        write_server(&mut socket, 0x82, &packets).await;
+        for id in 1..=3 {
+            assert_eq!(read_client(&mut socket).await, (2, vec![0x40, 2, 0, id]));
+        }
+        release
+            .send(())
+            .unwrap_or_else(|error| panic!("fixture release: {error}"));
+        assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
+        assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+    };
+    let session = async {
+        let mut stream = client
+            .connect_market_stream_at(&endpoint)
+            .await
+            .unwrap_or_else(|error| panic!("fixture connect: {error}"));
+        let fixture_request = http
+            .mock_async(move |when, then| {
+                when.method(POST).path("/market-data/streaming/subscribe");
+                then.respond_with(move |_request: &HttpMockRequest| {
+                    started_by_request.notify_one();
+                    ready
+                        .lock()
+                        .unwrap_or_else(|error| panic!("fixture gate: {error}"))
+                        .recv_timeout(Duration::from_secs(10))
+                        .unwrap_or_else(|error| panic!("fixture release: {error}"));
+                    HttpMockResponse::builder().status(200).build()
+                });
+            })
+            .await;
+        let selected = MarketSubscription::new(
+            StockCategory::UsStock,
+            vec![
+                StockSymbol::new("AAPL").unwrap_or_else(|error| panic!("fixture symbol: {error}")),
+            ],
+            vec![StreamDataType::Tick],
+        )
+        .unwrap_or_else(|error| panic!("fixture selection: {error}"));
+        stream
+            .subscribe(&MarketSubscribe::new(selected, false))
+            .await
+            .unwrap_or_else(|error| panic!("fixture subscribe: {error}"));
+        fixture_request.assert_async().await;
+        let queued = stream.diagnostics();
+        assert_eq!(queued.accepted, 3);
+        assert_eq!(queued.delivered, 0);
+        assert_eq!(queued.queued, 3);
+        assert!(queued.oldest_age.is_some());
+        stream
+            .shutdown()
+            .await
+            .unwrap_or_else(|error| panic!("fixture shutdown: {error}"));
+        for sequence in 1..=3 {
+            let event = stream
+                .next_event()
+                .await
+                .unwrap_or_else(|error| panic!("fixture event: {error}"))
+                .unwrap_or_else(|| panic!("record missing"));
+            assert_eq!(event.sequence, sequence);
+            assert!(matches!(event.event, MarketStreamEvent::Echo));
+        }
+        assert!(
+            stream
+                .next_event()
+                .await
+                .unwrap_or_else(|error| panic!("fixture close: {error}"))
+                .is_none()
+        );
+    };
+    tokio::join!(fixture, session);
+}
+
+#[tokio::test]
+async fn mqtt_keepalive_is_serviced_during_market_silence_and_missing_pingresp_is_explicit() {
+    use std::time::Duration;
+    use tokio::sync::oneshot;
+
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let (first_ping, first_ping_seen) = oneshot::channel();
+    let (second_ping, second_ping_seen) = oneshot::channel();
+    let (done, complete) = oneshot::channel();
+    let fixture = async {
+        let mut socket = server_upgrade(&listener, 0).await;
+        assert_eq!(read_client(&mut socket).await, (2, vec![0xc0, 0]));
+        first_ping
+            .send(())
+            .unwrap_or_else(|()| panic!("fixture ping signal"));
+        let mut payload = vec![0xd0, 0];
+        payload.extend(publish(0x30, "echo", None, &[]));
+        write_server(&mut socket, 0x82, &payload).await;
+        assert_eq!(read_client(&mut socket).await, (2, vec![0xc0, 0]));
+        second_ping
+            .send(())
+            .unwrap_or_else(|()| panic!("fixture ping signal"));
+        complete
+            .await
+            .unwrap_or_else(|error| panic!("fixture shutdown signal: {error}"));
+    };
+    let session = async {
+        let mut stream = client
+            .connect_market_stream_at(&endpoint)
+            .await
+            .unwrap_or_else(|error| panic!("fixture connection: {error}"));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let event = stream
+            .next_event()
+            .await
+            .unwrap_or_else(|error| panic!("fixture heartbeat: {error}"))
+            .unwrap_or_else(|| panic!("echo missing"));
+        first_ping_seen
+            .await
+            .unwrap_or_else(|error| panic!("fixture ping: {error}"));
+        assert!(matches!(event.event, MarketStreamEvent::Echo));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        tokio::time::resume();
+        let pending = stream.next_event();
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("stream stopped before ping: {result:?}"),
+            signal = second_ping_seen => signal.unwrap_or_else(|error| panic!("fixture ping: {error}")),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        let outcome = pending.await;
+        tokio::time::resume();
+        assert!(matches!(outcome, Err(MarketStreamError::HeartbeatTimeout)));
+        done.send(())
+            .unwrap_or_else(|()| panic!("fixture shutdown signal"));
+    };
+    tokio::join!(fixture, session);
+}

@@ -188,29 +188,18 @@ impl Cooldown {
 
 #[derive(Debug)]
 struct Windows {
-    market_data: Window,
-    order_mutation: Window,
-    order_query: Window,
-    auth: Window,
+    buckets: [Window; RateLimitKind::ALL.len()],
 }
 
 impl Windows {
     fn new(config: RateLimitConfig) -> Self {
         Self {
-            market_data: Window::new(config.market_data()),
-            order_mutation: Window::new(config.order_mutation()),
-            order_query: Window::new(config.order_query()),
-            auth: Window::new(config.auth()),
+            buckets: RateLimitKind::ALL.map(|kind| Window::new(config.limit(kind))),
         }
     }
 
     fn for_kind(&mut self, kind: RateLimitKind) -> &mut Window {
-        match kind {
-            RateLimitKind::MarketData => &mut self.market_data,
-            RateLimitKind::OrderMutation => &mut self.order_mutation,
-            RateLimitKind::OrderQuery => &mut self.order_query,
-            RateLimitKind::Auth => &mut self.auth,
-        }
+        &mut self.buckets[kind.index()]
     }
 
     fn for_admission_mut(&mut self, admission: Admission) -> &mut Window {
@@ -218,18 +207,15 @@ impl Windows {
     }
 
     fn retain_policy(&mut self, config: RateLimitConfig) {
-        self.market_data.retain_for(config.market_data().window());
-        self.order_mutation
-            .retain_for(config.order_mutation().window());
-        self.order_query.retain_for(config.order_query().window());
-        self.auth.retain_for(config.auth().window());
+        for kind in RateLimitKind::ALL {
+            self.for_kind(kind).retain_for(config.limit(kind).window());
+        }
     }
 
     fn retain_all_for(&mut self, duration: Duration) {
-        self.market_data.retain_for(duration);
-        self.order_mutation.retain_for(duration);
-        self.order_query.retain_for(duration);
-        self.auth.retain_for(duration);
+        for bucket in &mut self.buckets {
+            bucket.retain_for(duration);
+        }
     }
 }
 
@@ -355,22 +341,13 @@ fn admission_parameters(
     }
 }
 
-fn ordinary_slot(kind: RateLimitKind) -> usize {
-    match kind {
-        RateLimitKind::MarketData => 0,
-        RateLimitKind::OrderMutation => 1,
-        RateLimitKind::OrderQuery => 2,
-        RateLimitKind::Auth => 3,
-    }
-}
-
 struct Waiter {
     id: u64,
     notify: Arc<Notify>,
 }
 
 struct WaitQueues {
-    ordinary: [VecDeque<Waiter>; 4],
+    ordinary: [VecDeque<Waiter>; RateLimitKind::ALL.len()],
     exit: VecDeque<Waiter>,
 }
 
@@ -384,14 +361,14 @@ impl WaitQueues {
 
     fn for_admission_mut(&mut self, admission: Admission) -> &mut VecDeque<Waiter> {
         match admission {
-            Admission::Ordinary(kind) => &mut self.ordinary[ordinary_slot(kind)],
+            Admission::Ordinary(kind) => &mut self.ordinary[kind.index()],
             Admission::Exit => &mut self.exit,
         }
     }
 
     fn for_admission_ref(&self, admission: Admission) -> &VecDeque<Waiter> {
         match admission {
-            Admission::Ordinary(kind) => &self.ordinary[ordinary_slot(kind)],
+            Admission::Ordinary(kind) => &self.ordinary[kind.index()],
             Admission::Exit => &self.exit,
         }
     }
@@ -425,7 +402,7 @@ impl WaitQueues {
     }
 
     fn front_notifies(&self) -> Vec<Arc<Notify>> {
-        let mut heads = Vec::with_capacity(5);
+        let mut heads = Vec::with_capacity(self.ordinary.len() + 1);
         if let Some(waiter) = self.exit.front() {
             heads.push(Arc::clone(&waiter.notify));
         }
@@ -1213,15 +1190,16 @@ mod tests {
         rate::{DEFAULT_MAX_EXIT_RESERVE, RateLimit, RateLimitReason},
     };
 
-    const DOCUMENTED_KINDS: [RateLimitKind; 4] = [
-        RateLimitKind::MarketData,
-        RateLimitKind::OrderMutation,
-        RateLimitKind::OrderQuery,
-        RateLimitKind::Auth,
-    ];
+    const DOCUMENTED_KINDS: [RateLimitKind; 10] = RateLimitKind::ALL;
 
     fn single_limit_config(limit: RateLimit) -> RateLimitConfig {
         RateLimitConfig::new(limit, limit, limit, limit)
+            .with_market_streaming(limit)
+            .with_instruments(limit)
+            .with_account_list(limit)
+            .with_account_balance(limit)
+            .with_account_positions(limit)
+            .with_order_preview(limit)
     }
 
     fn config_with_order_limit(order_requests: usize) -> RateLimitConfig {

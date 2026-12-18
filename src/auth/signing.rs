@@ -142,14 +142,68 @@ pub(crate) fn sign(
         }
     }
 
-    let encoded = percent_encode_unreserved(&string_to_sign);
+    finish_signature(credentials, &string_to_sign)
+}
+
+/// Signs the event-subscription body using the provider's SDK event protocol.
+/// The pathless event composer joins the sorted five signing headers with `=`
+/// and appends the lowercase SHA256 digest of the serialized request bytes.
+/// See the official SDK's `trade/events/signature_composer.py` and
+/// `core/sse/signature_composer.py` at commit ff267fa6e30bda1ca10f89bb3014356d1d33f942.
+pub(crate) fn sign_event_body(
+    credentials: &Credentials,
+    body: &[u8],
+    timestamp: &str,
+    nonce: &str,
+) -> Result<Zeroizing<String>, Error> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if body.is_empty() {
+        return Err(Error::Signing);
+    }
+    let parameters = BTreeMap::from([
+        (HEADER_APP_KEY, credentials.app_key()),
+        (HEADER_TIMESTAMP, timestamp),
+        (HEADER_SIGNATURE_ALGORITHM, SIGNATURE_ALGORITHM),
+        (HEADER_SIGNATURE_VERSION, SIGNATURE_VERSION),
+        (HEADER_NONCE, nonce),
+    ]);
+    let length = parameters
+        .iter()
+        .map(|(key, value)| key.len() + value.len() + 2)
+        .sum::<usize>()
+        + 65;
+    let mut canonical = Zeroizing::new(String::with_capacity(length));
+    for (index, (key, value)) in parameters.into_iter().enumerate() {
+        if index != 0 {
+            canonical.push('=');
+        }
+        canonical.push_str(key);
+        canonical.push('=');
+        canonical.push_str(value);
+    }
+    canonical.push('&');
+    let hash = digest::digest(&digest::SHA256, body);
+    for byte in hash.as_ref() {
+        canonical.push(char::from(HEX[usize::from(byte >> 4)]));
+        canonical.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    finish_signature(credentials, &canonical)
+}
+
+fn finish_signature(
+    credentials: &Credentials,
+    canonical: &str,
+) -> Result<Zeroizing<String>, Error> {
+    let encoded = percent_encode_unreserved(canonical);
     let mut signing_key = Zeroizing::new(String::with_capacity(credentials.app_secret().len() + 1));
     signing_key.push_str(credentials.app_secret());
     signing_key.push('&');
     let key = hmac::Key::new(hmac::HMAC_SHA256, signing_key.as_bytes());
-    let tag = hmac::sign(&key, encoded.as_bytes());
+    let mut output = Zeroizing::new([0_u8; 32]);
+    let tag = hmac::sign_to_buffer(&key, encoded.as_bytes(), output.as_mut_slice())
+        .map_err(|_| Error::Signing)?;
     Ok(Zeroizing::new(
-        base64::engine::general_purpose::STANDARD.encode(tag.as_ref()),
+        base64::engine::general_purpose::STANDARD.encode(tag),
     ))
 }
 
@@ -183,6 +237,23 @@ fn percent_encode_unreserved(value: &str) -> Zeroizing<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_body_signature_matches_the_pinned_pathless_composer() {
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials: {error}"));
+        let body =
+            br#"{"subscribeType":1,"timestamp":1700000000000,"accounts":["synthetic-account"]}"#;
+        let signature =
+            sign_event_body(&credentials, body, "2023-11-14T22:13:20Z", "fixture-nonce")
+                .unwrap_or_else(|error| panic!("fixture signature: {error}"));
+        // Independently computed with the SDK's sorted header join, lowercase
+        // digest, percent encoding and HMAC-SHA256 rules.
+        assert_eq!(
+            signature.as_str(),
+            "TyBPF7AL5R6AwzLhRtEevXXPV9+shSq4sXOX1pDGL6E="
+        );
+    }
 
     // The US signature page's worked example (SHA256 body hash, result
     // WmKFp...). The AU signature page currently shows an MD5 body hash

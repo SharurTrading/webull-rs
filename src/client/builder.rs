@@ -7,6 +7,7 @@ use std::{sync::Arc, time::Duration};
 
 use parking_lot::Mutex;
 use secrecy::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 use crate::{
     auth::{Credentials, is_valid_token_value},
@@ -15,7 +16,8 @@ use crate::{
         transport::{build_http_client, generate_nonce},
     },
     core::{
-        Clock, ConfigurationError, Endpoints, Error, RateLimitConfig, RateLimiter, SystemClock,
+        AddressResolver, Clock, ConfigurationError, Endpoints, Error, RateLimitConfig, RateLimiter,
+        SystemClock,
     },
 };
 
@@ -64,6 +66,7 @@ pub struct ClientBuilder {
     request_timeout: Duration,
     admission_timeout: Option<Duration>,
     response_limit: usize,
+    resolver: Option<Arc<dyn AddressResolver>>,
     clock: Arc<dyn Clock>,
     nonce_source: Arc<dyn Fn() -> Result<String, Error> + Send + Sync>,
     existing_access_token: Option<SecretString>,
@@ -87,6 +90,7 @@ impl ClientBuilder {
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             admission_timeout: None,
             response_limit: DEFAULT_RESPONSE_LIMIT,
+            resolver: None,
             clock: Arc::new(SystemClock),
             nonce_source: Arc::new(generate_nonce),
             existing_access_token: None,
@@ -99,11 +103,12 @@ impl ClientBuilder {
         }
     }
 
-    /// Sets the per-request HTTP timeout. The default is 15 seconds.
+    /// Sets the per-request HTTP timeout, covering connection preparation and
+    /// the response. The default is 15 seconds.
     ///
     /// This also sets the default rate-admission timeout unless
-    /// [`ClientBuilder::admission_timeout`] is set explicitly. A zero timeout
-    /// is rejected by [`ClientBuilder::build`].
+    /// [`ClientBuilder::admission_timeout`] is set explicitly. A zero or
+    /// unrepresentable monotonic timeout is rejected by [`ClientBuilder::build`].
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
@@ -121,7 +126,7 @@ impl ClientBuilder {
     /// out and could not be re-admitted (`QueueBusy`/`WindowFull`), again after
     /// possible local signing, with no request sent and no capacity consumed. A
     /// successful commit re-anchors the rolling window at the commit instant.
-    /// The per-request HTTP timeout starts only when the request is sent, so
+    /// The per-request HTTP timeout starts before connection preparation;
     /// admission and HTTP timeouts are separately controllable.
     ///
     /// Zero or a duration that cannot be represented on the Tokio monotonic
@@ -136,6 +141,15 @@ impl ClientBuilder {
     /// A zero limit is rejected by [`ClientBuilder::build`].
     pub fn response_limit(mut self, limit: usize) -> Self {
         self.response_limit = limit;
+        self
+    }
+
+    /// Supplies the caller-owned hostname resolver for REST and streaming
+    /// connections. Numeric IP literals and exact `localhost` fixtures do not
+    /// require a resolver. Other hostnames fail before sending a request unless
+    /// one is supplied. The client never performs implicit OS DNS lookups.
+    pub fn resolver(mut self, resolver: impl AddressResolver + 'static) -> Self {
+        self.resolver = Some(Arc::new(resolver));
         self
     }
 
@@ -170,7 +184,8 @@ impl ClientBuilder {
     /// [`ClientBuilder::build`] rejects tokens that are not exactly 32
     /// hexadecimal ASCII characters.
     pub fn existing_access_token(mut self, token: impl Into<String>) -> Self {
-        self.existing_access_token = Some(SecretString::from(token.into()));
+        let token = Zeroizing::new(token.into());
+        self.existing_access_token = Some(SecretString::from(token.as_str()));
         self
     }
 
@@ -342,6 +357,7 @@ impl ClientBuilder {
             http,
             admission_timeout,
             response_limit: self.response_limit,
+            resolver: self.resolver,
             clock: self.clock,
             nonce_source: self.nonce_source,
             token_state: Arc::new(Mutex::new(TokenState::with_pending_existing(

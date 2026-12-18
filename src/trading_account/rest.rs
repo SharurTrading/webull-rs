@@ -1,0 +1,249 @@
+// SPDX-FileCopyrightText: 2026 Kevin Monaghan
+// SPDX-License-Identifier: MIT-0
+
+//! Signed AU trading instrument and account HTTP operations.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    Client, DecodeFailure, Error, RateLimitKind,
+    core::wire,
+    market_data::{StockCategory, StockSymbol},
+};
+
+use super::{
+    Account, AccountBalance, AccountBalanceDetails, AccountId, AccountPosition, AccountPositions,
+    StockInstrumentPage, StockInstrumentRequest,
+};
+
+const VERSION: &str = "v3";
+const INSTRUMENTS: &str = "stock_instruments";
+const ACCOUNTS: &str = "account_list";
+const BALANCE: &str = "account_balance";
+const POSITIONS: &str = "account_positions";
+
+type Query = BTreeMap<String, Vec<String>>;
+
+fn query_pair(query: &mut Query, key: &str, value: impl Into<String>) {
+    query.insert(key.to_owned(), vec![value.into()]);
+}
+
+fn account_query(account_id: &AccountId) -> Query {
+    BTreeMap::from([(
+        "account_id".to_owned(),
+        vec![account_id.as_str().to_owned()],
+    )])
+}
+
+fn invalid(operation: &'static str, field: &'static str) -> Error {
+    Error::Decode {
+        operation,
+        failure: DecodeFailure::InvalidField(field),
+    }
+}
+
+fn verify_unique<'a, T: Ord + 'a>(
+    operation: &'static str,
+    field: &'static str,
+    values: impl IntoIterator<Item = &'a T>,
+) -> Result<(), Error> {
+    let mut seen = BTreeSet::new();
+    for value in values {
+        if !seen.insert(value) {
+            return Err(invalid(operation, field));
+        }
+    }
+    Ok(())
+}
+
+fn decode_instruments(
+    operation: &'static str,
+    body: &[u8],
+    request: &StockInstrumentRequest,
+) -> Result<StockInstrumentPage, Error> {
+    let page: StockInstrumentPage = wire::decode_object(operation, body)?;
+    verify_unique(
+        operation,
+        "instrument_id",
+        page.data.iter().map(|instrument| &instrument.instrument_id),
+    )?;
+    for instrument in &page.data {
+        if instrument.category != StockCategory::UsStock {
+            return Err(invalid(operation, "category"));
+        }
+        if request
+            .symbols
+            .as_ref()
+            .is_some_and(|symbols| !symbols.contains(&instrument.symbol))
+        {
+            return Err(invalid(operation, "symbol"));
+        }
+        if request
+            .status
+            .zip(instrument.status)
+            .is_some_and(|(expected, returned)| expected != returned)
+        {
+            return Err(invalid(operation, "status"));
+        }
+        if request
+            .sub_category
+            .zip(instrument.sub_category)
+            .is_some_and(|(expected, returned)| expected != returned)
+        {
+            return Err(invalid(operation, "sub_category"));
+        }
+    }
+    Ok(page)
+}
+
+impl Client {
+    /// Queries a page of US stock instrument profiles through the AU trading API.
+    ///
+    /// The request selects the documented `US_STOCK` profile category. ETFs
+    /// and other listed profile sub-categories are metadata filters; their
+    /// presence does not grant trading permissions or assert order coverage.
+    /// The returned data and optional opaque continuation key retain source order.
+    ///
+    /// [AU stock instruments reference](https://developer.webull.com.au/apis/docs/reference/instrument-list/).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed authentication, admission, transport, venue, or decode
+    /// errors. An unsolicited identity or contradictory explicit response
+    /// filter is a decode failure. No additional page is obtained on its own.
+    pub async fn stock_instruments(
+        &self,
+        request: &StockInstrumentRequest,
+    ) -> Result<StockInstrumentPage, Error> {
+        let mut query = Query::from([(
+            "category".to_owned(),
+            vec![StockCategory::UsStock.as_str().to_owned()],
+        )]);
+        if let Some(symbols) = &request.symbols {
+            query_pair(
+                &mut query,
+                "symbols",
+                symbols
+                    .iter()
+                    .map(StockSymbol::as_str)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
+        }
+        if let Some(sub_category) = request.sub_category {
+            query_pair(&mut query, "sub_category", sub_category.as_str());
+        }
+        if let Some(status) = request.status {
+            query_pair(&mut query, "status", status.as_str());
+        }
+        if let Some(key) = &request.pagination_key {
+            query_pair(&mut query, "pagination_key", key.as_str());
+        }
+        self.trading_get(
+            INSTRUMENTS,
+            "/trading/instruments/stocks/profiles/list",
+            VERSION,
+            RateLimitKind::Instruments,
+            &query,
+            |operation, body| decode_instruments(operation, body, request),
+        )
+        .await
+    }
+
+    /// Lists accounts available through the authenticated application.
+    /// Account identities retain exact provider strings, and optional account
+    /// classification or type is absent when the provider omits it.
+    ///
+    /// [AU account list reference](https://developer.webull.com.au/apis/docs/reference/account-list/).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed authentication, admission, transport, venue, or decode
+    /// failures. Missing or duplicate account identifiers are invalid evidence.
+    pub async fn account_list(&self) -> Result<Vec<Account>, Error> {
+        self.trading_get(
+            ACCOUNTS,
+            "/trading/accounts/list",
+            VERSION,
+            RateLimitKind::AccountList,
+            &Query::new(),
+            |operation, body| {
+                let accounts: Vec<Account> = wire::decode_objects(operation, body)?;
+                verify_unique(
+                    operation,
+                    "account_id",
+                    accounts.iter().map(|account| &account.account_id),
+                )?;
+                Ok(accounts)
+            },
+        )
+        .await
+    }
+
+    /// Queries the aggregate and per-currency balances for an exact account ID.
+    /// Financial values retain their decimal string precision, and the response
+    /// is labeled with the original request identity because the venue does not
+    /// echo the account in the response body.
+    ///
+    /// [AU account balance reference](https://developer.webull.com.au/apis/docs/reference/account-balance/).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed authentication, admission, transport, venue, or decode
+    /// errors, including unrepresentable or absent required financial fields.
+    pub async fn account_balance(&self, account_id: &AccountId) -> Result<AccountBalance, Error> {
+        self.trading_get(
+            BALANCE,
+            "/trading/assets/balances/get",
+            VERSION,
+            RateLimitKind::AccountBalance,
+            &account_query(account_id),
+            |operation, body| {
+                let balance: AccountBalanceDetails = wire::decode_object(operation, body)?;
+                Ok(AccountBalance {
+                    account_id: account_id.clone(),
+                    balance,
+                })
+            },
+        )
+        .await
+    }
+
+    /// Retrieves the current positions for an exact account ID. Returns the
+    /// full array in provider order with the validated request identity.
+    /// Quantities and prices are retained precisely; no position side or cost
+    /// calculation is inferred by this provider-native client.
+    ///
+    /// [AU account positions reference](https://developer.webull.com.au/apis/docs/reference/account-position/).
+    ///
+    /// # Errors
+    ///
+    /// Returns typed authentication, admission, transport, venue, or decode
+    /// errors. Missing or duplicate positions and invalid exact financial
+    /// values cannot produce successful results.
+    pub async fn account_positions(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<AccountPositions, Error> {
+        self.trading_get(
+            POSITIONS,
+            "/trading/assets/positions/list",
+            VERSION,
+            RateLimitKind::AccountPositions,
+            &account_query(account_id),
+            |operation, body| {
+                let positions: Vec<AccountPosition> = wire::decode_objects(operation, body)?;
+                verify_unique(
+                    operation,
+                    "position_id",
+                    positions.iter().map(|position| &position.position_id),
+                )?;
+                Ok(AccountPositions {
+                    account_id: account_id.clone(),
+                    positions,
+                })
+            },
+        )
+        .await
+    }
+}

@@ -10,9 +10,10 @@ SPDX-License-Identifier: MIT-0
 [![license: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
 
 > [!WARNING]
-> **Work in progress — not ready for live trading.** This project is under active
-> development; do not use it to place real orders. Interfaces, protocol coverage,
-> and behavior may change without notice.
+> **Pre-release — live execution verification pending.** The AU product
+> contract is covered by deterministic fixtures and read-only market-data
+> probes. Live order execution requires a separately authorized demo test.
+> Remaining live verification is tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 An independent, unofficial Rust inner client for Webull APIs, maintained by
 [SharurTrading](https://github.com/SharurTrading). It is not affiliated with or
@@ -29,11 +30,16 @@ Historical Bars, and MQTT Subscribe/Unsubscribe. Options, futures, crypto, event
 contracts, A-share/HK/other markets, and unlisted order types or features are out
 of scope until official AU product pages and/or the AU changelog list them.
 
-Endpoint and rate-limit infrastructure remains region-generic, but it does not
-extend product scope. The client currently implements auth/token/config/
-transport/rate only; product routes are not yet implemented. See
-[docs/product-scope.md](docs/product-scope.md) for the full coverage statement,
-sources, current status, and changelog review process.
+Endpoint and rate-limit infrastructure remains region-generic. The product
+modules implement the listed AU HTTP market data, MQTT over secure WebSocket,
+instruments, accounts, stock order lifecycle, and both gRPC and SSE trade-event
+channels. See [docs/product-scope.md](docs/product-scope.md) for the coverage
+statement, verification status, sources, and changelog review process.
+
+- [Market data HTTP](docs/market-data-http.md)
+- [Market data streaming](docs/market-data-streaming.md)
+- [Stock order operations](docs/trading-orders.md)
+- [Trade events](docs/trade-events.md)
 
 ## Builder configuration
 
@@ -55,23 +61,27 @@ retain their own policy against shared history. Custom HTTPS origin aliases
 share that history as well. Supplying `.rate_limiter(...)` selects a caller-owned
 limiter. Loopback fixtures use independent pools by default.
 
-The HTTP client disables retries and idle connection reuse. Transport-owned
-connection task teardown and intermediate sensitive buffers remain under review
-in [issue #2](https://github.com/SharurTrading/webull-rs/issues/2), which blocks
-execution readiness.
+Each REST request owns its HTTP connection and performs no automatic retry.
+Remote endpoint resolution is caller-owned through `ClientBuilder::resolver`.
+Supply a `StaticResolver` with pre-resolved addresses or an `AddressResolver`
+implementation owned by the consuming runtime. The live examples resolve
+their chosen hosts before starting Tokio. The audited dependency-memory
+boundary is described in [SECURITY.md](SECURITY.md).
 
 ```rust
 use std::time::Duration;
 
 use webull_client::{
-    Client, Credentials, Endpoints, Environment, RateLimit, RateLimitConfig, Region,
+    AddressResolver, Client, Credentials, Endpoints, Environment, RateLimit,
+    RateLimitConfig, Region,
 };
 
-fn main() -> Result<(), webull_client::Error> {
+fn build_clients(resolver: impl AddressResolver + Clone + 'static) -> Result<(), webull_client::Error> {
     // Explicit AU deployment: built-in endpoints select AU rate defaults.
     let credentials = Credentials::new("app-key", "app-secret")?;
     let endpoints = Endpoints::new(Region::Au, Environment::Production)?;
     let _client = Client::builder(credentials, endpoints)
+        .resolver(resolver.clone())
         // AU order mutation is 15/1s, so the effective reserve max is 14.
         .max_exit_reserve(14)
         .build()?;
@@ -84,6 +94,7 @@ fn main() -> Result<(), webull_client::Error> {
     let credentials = Credentials::new("app-key", "app-secret")?;
     let endpoints = Endpoints::new(Region::Au, Environment::Production)?;
     let _client = Client::builder(credentials, endpoints)
+        .resolver(resolver)
         .rate_limits(limits)
         .build()?;
 
@@ -101,10 +112,19 @@ cargo run --example live_auth --features live-tests --locked
 ```
 
 To verify or reuse a token, append `-- --authenticate` and supply the existing
-token through caller-owned `WEBULL_ACCESS_TOKEN` storage. The example prints
-only the authentication outcome and expiry, without persisting the token.
-Legacy local token-cache cleanup is tracked in
-[issue #1](https://github.com/SharurTrading/webull-rs/issues/1).
+token through caller-owned `WEBULL_ACCESS_TOKEN` storage. For the local probes
+only, the operator can opt into reusing and saving the ignored mode-0600 test
+file `.webull-token.json` by setting `WEBULL_TEST_TOKEN_CACHE=1`. The authentication
+probe prints only the authentication outcome and expiry. Production token storage
+belongs to the consuming client, and library APIs never read or write the cache.
+
+Run the read-only market data probe with the same credentials and optional
+test-only cache. Append `-- --stream` to exercise MQTT subscriptions and
+explicit cleanup.
+
+```sh
+WEBULL_TEST_TOKEN_CACHE=1 cargo run --example live_market_data --features live-tests --locked
+```
 
 CI runs the full Rust gate set plus Markdown, SPDX, supply-chain, and secret-scan
 checks. The `au-changelog` job compares the latest dated entry in the

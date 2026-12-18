@@ -8,4 +8,6 @@ mod builder;
 pub(crate) mod transport;
 
 pub use api::Client;
+pub(crate) use api::MutationRoute;
 pub use builder::ClientBuilder;
+pub(crate) use transport::AdmissionClass;

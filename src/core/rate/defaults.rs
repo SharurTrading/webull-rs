@@ -55,6 +55,9 @@ impl RateLimitConfig {
     /// mutation 600/60s, order-query 2/2s, authentication 10/10s), intended for
     /// custom or unknown endpoints and as the policy fallback for unpublished
     /// regional values.
+    /// The independent streaming HTTP budget follows the AU market-data FAQ
+    /// (60/60s production), and conservatively uses the lower US documented
+    /// subscription budget (30/60s test, 60/60s production) elsewhere.
     #[must_use]
     pub const fn for_region(region: Region, environment: Environment) -> Self {
         match environment {
@@ -66,13 +69,18 @@ impl RateLimitConfig {
                 }
                 Region::Sg => Self::new(RATE_300_60, RATE_600_60, RATE_2_2, RATE_10_30),
                 Region::Th => Self::new(RATE_300_60, RATE_15_1, RATE_40_2, RATE_10_30),
-                Region::Au | Region::My | Region::Uk | Region::Br | Region::Mx => {
+                Region::Au => Self::new(RATE_60_60, RATE_15_1, RATE_40_2, RATE_10_30)
+                    .with_account_balance(RATE_10_30)
+                    .with_account_positions(RATE_10_30)
+                    .with_order_preview(RATE_15_1),
+                Region::My | Region::Uk | Region::Br | Region::Mx => {
                     Self::new(RATE_60_60, RATE_15_1, RATE_40_2, RATE_10_30)
                 }
                 Region::Eu => Self::new(RATE_60_60, RATE_150_10, RATE_2_2, RATE_10_30),
             },
             Environment::Test => match region {
-                Region::Eu => Self::new(RATE_30_60, RATE_30_60, RATE_30_60, RATE_10_30),
+                Region::Eu => Self::new(RATE_30_60, RATE_30_60, RATE_30_60, RATE_10_30)
+                    .with_test_product_rates(),
                 Region::Us
                 | Region::Hk
                 | Region::Jp
@@ -97,7 +105,16 @@ impl RateLimitConfig {
     /// US test defaults: market, order mutation, and order query 30/60s;
     /// authentication 10/10s.
     const fn us_test() -> Self {
-        Self::new(RATE_30_60, RATE_30_60, RATE_30_60, RATE_10_10)
+        Self::new(RATE_30_60, RATE_30_60, RATE_30_60, RATE_10_10).with_test_product_rates()
+    }
+
+    const fn with_test_product_rates(self) -> Self {
+        self.with_market_streaming(RATE_30_60)
+            .with_instruments(RATE_30_60)
+            .with_account_list(RATE_30_60)
+            .with_account_balance(RATE_30_60)
+            .with_account_positions(RATE_30_60)
+            .with_order_preview(RATE_30_60)
     }
 }
 
@@ -133,16 +150,27 @@ mod tests {
         assert_eq!(config.order_mutation(), limit(order.0, order.1));
         assert_eq!(config.order_query(), limit(query.0, query.1));
         assert_eq!(config.auth(), limit(auth.0, auth.1));
-        for kind in [
-            crate::RateLimitKind::MarketData,
-            crate::RateLimitKind::OrderMutation,
-            crate::RateLimitKind::OrderQuery,
-            crate::RateLimitKind::Auth,
-        ] {
+        for kind in crate::RateLimitKind::ALL {
             assert!(config.limit(kind).window() <= super::super::pool::REGIONAL_HISTORY_WINDOW);
         }
         assert_eq!(config.exit_reserve(), 0);
         assert_eq!(config.max_exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
+    }
+
+    #[test]
+    fn au_trading_auxiliary_limits_match_the_trade_overview() {
+        let production = RateLimitConfig::for_region(Region::Au, Environment::Production);
+        assert_eq!(production.instruments(), limit(60, 60));
+        assert_eq!(production.account_list(), limit(10, 30));
+        assert_eq!(production.account_balance(), limit(10, 30));
+        assert_eq!(production.account_positions(), limit(10, 30));
+        assert_eq!(production.order_preview(), limit(15, 1));
+        let test = RateLimitConfig::for_region(Region::Au, Environment::Test);
+        assert_eq!(test.instruments(), limit(30, 60));
+        assert_eq!(test.account_list(), limit(30, 60));
+        assert_eq!(test.account_balance(), limit(30, 60));
+        assert_eq!(test.account_positions(), limit(30, 60));
+        assert_eq!(test.order_preview(), limit(30, 60));
     }
 
     #[test]
@@ -178,7 +206,16 @@ mod tests {
         ];
         assert_eq!(cases.len(), 24);
         for (region, environment, expected) in cases {
-            assert_limits(RateLimitConfig::for_region(region, environment), expected);
+            let configuration = RateLimitConfig::for_region(region, environment);
+            assert_limits(configuration, expected);
+            let streaming_requests = match environment {
+                Production => 60,
+                Test => 30,
+            };
+            assert_eq!(
+                configuration.market_streaming(),
+                limit(streaming_requests, 60)
+            );
         }
     }
 
