@@ -3,11 +3,18 @@
 
 //! Signed request transport and bounded HTTP responses.
 
-use std::{collections::BTreeMap, fmt, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    future::{Future, poll_fn},
+    pin::Pin,
+    task::Poll,
+    time::Duration,
+};
 
 use bytes::Bytes;
 use http::{
-    Method, Request, Response, StatusCode,
+    Method, Request, Response, StatusCode, Version,
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use http_body_util::{BodyExt as _, Full};
@@ -20,12 +27,7 @@ use serde::{
     Deserialize, Deserializer,
     de::{IgnoredAny, MapAccess, SeqAccess, Visitor},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-    time::{Instant, timeout_at},
-};
-use tokio_rustls::{TlsConnector, client::TlsStream};
+use tokio::time::{Instant, timeout_at};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -35,11 +37,13 @@ use crate::{
         SignatureAlgorithm, SigningInputs, canonical_query, sign,
     },
     core::{
-        AddressResolver, Clock, ConfigurationError, ConnectSocketError, Endpoints, Error,
-        RateLimitExceeded, RateLimitKind, RateLimiter, RatePermit, TransportFailure,
-        ValidationError, VenueMessage, connect_socket,
+        AddressResolver, Clock, ConfigurationError, Endpoints, Error, RateLimitExceeded,
+        RateLimitKind, RateLimiter, RatePermit, TransportFailure, ValidationError, VenueMessage,
     },
 };
+
+use super::rest_connection::TrackedConnection;
+pub(super) use super::rest_connection::{HttpClient, build_http_client};
 
 const HEADER_SIGNATURE: &str = "x-signature";
 const HEADER_VERSION: &str = "x-version";
@@ -176,11 +180,44 @@ pub(super) async fn execute_signed(
     }
 
     let host = host_header_value(&url)?;
-    let timestamp_text = format_timestamp(context.clock.now())?;
     let nonce = (context.nonce_source)()?;
     if nonce.is_empty() || nonce.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
         return Err(Error::Validation(ValidationError::Nonce));
     }
+    let operation = request.operation;
+    let deadline = Instant::now()
+        .checked_add(context.http.timeout)
+        .ok_or(Error::Configuration(
+            ConfigurationError::InvalidRequestTimeout,
+        ))?;
+    validate_send_authority(context)?;
+    let permit = permit
+        .check_deadline()
+        .map_err(|refused| rate_limit_error(operation, refused))?;
+    let setup_deadline = permit
+        .deadline()
+        .map_or(deadline, |admission| deadline.min(admission));
+    let connection = context
+        .http
+        .checkout(&url, context.resolver, operation, setup_deadline)
+        .await;
+    // Respect the earlier admission deadline during DNS/TCP/TLS preparation.
+    // Keep a transport failure when the HTTP deadline was the earlier bound.
+    let permit = if connection.is_ok()
+        || permit
+            .deadline()
+            .is_some_and(|admission| admission <= deadline)
+    {
+        permit
+            .check_deadline()
+            .map_err(|refused| rate_limit_error(operation, refused))?
+    } else {
+        permit
+    };
+    let connection = connection?;
+    // Preparation can take time. Use a fresh signature after the connection is
+    // established, with admission and authority still rechecked before send.
+    let timestamp_text = format_timestamp(context.clock.now())?;
     let signature = sign(
         context.credentials,
         &SigningInputs {
@@ -204,6 +241,7 @@ pub(super) async fn execute_signed(
             has_body: request.body.is_some(),
         },
     )?;
+    let body_len = request.body.as_ref().map_or(0, |body| body.len());
     let mut http_request = Request::builder()
         .method(request.method)
         .uri(&url[url::Position::BeforePath..])
@@ -212,33 +250,16 @@ pub(super) async fn execute_signed(
         ))
         .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))?;
     *http_request.headers_mut() = headers;
-    // Each request has a dedicated socket. Explicit Connection: close also
-    // keeps the remote end informed even when it otherwise defaults to reuse.
-    http_request
-        .headers_mut()
-        .insert(header::CONNECTION, HeaderValue::from_static("close"));
-
-    let operation = request.operation;
-    let deadline = Instant::now()
-        .checked_add(context.http.timeout)
-        .ok_or(Error::Configuration(
-            ConfigurationError::InvalidRequestTimeout,
-        ))?;
-    validate_send_authority(context)?;
-    let connection = context
-        .http
-        .connect(&url, context.resolver, operation, deadline)
-        .await?;
-    // The connection handshake exchanges no signed HTTP request. Its failure
-    // is a proven unsent refusal and never consumes an admission permit.
-    match connection {
-        Connected::Plain(stream) => {
-            send_on_connection(stream, context, operation, http_request, permit, deadline).await
-        }
-        Connected::Tls(stream) => {
-            send_on_connection(*stream, context, operation, http_request, permit, deadline).await
-        }
-    }
+    send_on_connection(
+        TrackedConnection::new(connection, body_len),
+        context,
+        operation,
+        http_request,
+        permit,
+        deadline,
+        url.origin(),
+    )
+    .await
 }
 
 fn validate_send_authority(context: &TransportContext<'_>) -> Result<(), Error> {
@@ -264,53 +285,108 @@ fn validate_send_authority(context: &TransportContext<'_>) -> Result<(), Error> 
     Ok(())
 }
 
-async fn send_on_connection<I>(
-    stream: I,
+async fn send_on_connection(
+    stream: TrackedConnection,
     context: &TransportContext<'_>,
     operation: &'static str,
     request: Request<Full<Bytes>>,
     permit: RatePermit,
     deadline: Instant,
-) -> Result<SignedResponse, Error>
-where
-    I: AsyncRead + AsyncWrite + Unpin + Send,
-{
-    // The low-level handshake constructs a driver; it neither sends an HTTP
-    // request nor spawns a task. The driver is owned by this request future.
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+    origin: url::Origin,
+) -> Result<SignedResponse, Error> {
+    // Construct a fresh low-level HTTP dispatcher even when the socket was
+    // leased from the idle cache. No dispatcher, callback or task is shared.
+    let (mut sender, mut connection) = http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| transport_failure(operation, TransportFailure::ConnectionFailed))?;
-    // Recheck after DNS/TCP/TLS preparation, immediately before sending.
     validate_send_authority(context)?;
+    let permit = if permit
+        .deadline()
+        .is_some_and(|admission| admission <= deadline)
+    {
+        permit
+            .check_deadline()
+            .map_err(|refused| rate_limit_error(operation, refused))?
+    } else {
+        permit
+    };
     if Instant::now() >= deadline {
         return Err(transport_failure(
             operation,
             TransportFailure::ConnectionTimeout,
         ));
     }
-    // Commit the rate admission immediately before the outbound attempt. Any
-    // earlier return drops the uncommitted permit and refunds its window entry;
-    // an elapsed admission deadline is refused here and never sent.
     permit
         .commit()
         .map_err(|refused| rate_limit_error(operation, refused))?;
 
+    // send_request synchronously enqueues the sole attempt. Never repeat it.
+    let pending_response = sender.send_request(request);
     let exchange = async {
-        let response = timeout_at(deadline, sender.send_request(request))
+        let response = timeout_at(deadline, pending_response)
             .await
             .map_err(|_| transport_failure(operation, TransportFailure::ResponseHeadersTimeout))?
             .map_err(|_| transport_failure(operation, TransportFailure::ResponseHeadersFailed))?;
-        read_signed_response(context, operation, response, deadline).await
+        let reusable = response_allows_reuse(&response);
+        let response = read_signed_response(context, operation, response, deadline).await?;
+        Ok::<_, Error>((response, reusable))
     };
-    tokio::pin!(exchange);
-    // Drive both sides on the current task. On completion or cancellation of
-    // the exchange the connection future and socket drop in this same scope.
-    // If the driver finishes first, continue reading already-delivered frames
-    // or its typed body failure rather than discard known HTTP evidence.
-    tokio::select! {
-        biased;
-        result = &mut exchange => result,
-        _ = connection => exchange.await,
+    // Drive both sides on the current task. If the driver terminates first,
+    // drain accepted evidence, but never return its socket to the idle slot.
+    let (outcome, driver_finished) = {
+        tokio::pin!(exchange);
+        tokio::select! {
+            biased;
+            result = &mut exchange => (result, false),
+            _ = &mut connection => (exchange.await, true),
+        }
+    };
+    let (response, reusable) = outcome?;
+    if reusable && !driver_finished {
+        // One nonblocking poll lets Hyper finish processing the last response
+        // frame and flush. Failure to prove reuse never delays or changes the
+        // already accepted response. Sender readiness is only one condition.
+        let pending =
+            poll_fn(|cx| Poll::Ready(Pin::new(&mut connection).poll(cx).is_pending())).await;
+        if pending && sender.is_ready() {
+            let parts = connection.into_parts();
+            if parts.read_buf.is_empty()
+                && let Some(stream) = parts.io.into_inner().into_flushed()
+            {
+                context.http.park(stream, origin);
+            }
+        }
+    }
+    Ok(response)
+}
+
+fn response_allows_reuse(response: &Response<Incoming>) -> bool {
+    let headers = response.headers();
+    if response.version() != Version::HTTP_11
+        || response.status().is_informational()
+        || headers.contains_key(header::UPGRADE)
+        || headers.get_all(header::CONNECTION).iter().any(|value| {
+            value.to_str().map_or(true, |value| {
+                value.split(',').any(|token| {
+                    let token = token.trim();
+                    token.eq_ignore_ascii_case("close") || token.eq_ignore_ascii_case("upgrade")
+                })
+            })
+        })
+    {
+        return false;
+    }
+    // Only self-delimited responses qualify, and their entire body (including
+    // trailers) must be consumed successfully before the caller can park.
+    let has_length = headers.contains_key(header::CONTENT_LENGTH);
+    let mut encodings = headers.get_all(header::TRANSFER_ENCODING).iter();
+    match encodings.next() {
+        None => has_length,
+        Some(value) => {
+            !has_length
+                && value.as_bytes().eq_ignore_ascii_case(b"chunked")
+                && encodings.next().is_none()
+        }
     }
 }
 
@@ -375,83 +451,6 @@ async fn read_signed_response(
             body_error: Box::new(body_error),
         }),
     }
-}
-
-/// REST requests open, drive, and close their own HTTP/1 connection.
-#[derive(Clone)]
-pub(super) struct HttpClient {
-    tls: TlsConnector,
-    timeout: Duration,
-}
-
-enum Connected {
-    Plain(TcpStream),
-    Tls(Box<TlsStream<TcpStream>>),
-}
-
-impl HttpClient {
-    async fn connect(
-        &self,
-        url: &url::Url,
-        resolver: Option<&dyn AddressResolver>,
-        operation: &'static str,
-        deadline: Instant,
-    ) -> Result<Connected, Error> {
-        let host = url
-            .host()
-            .ok_or(Error::Configuration(ConfigurationError::InvalidEndpoint))?;
-        let tcp = timeout_at(deadline, connect_socket(url, resolver))
-            .await
-            .map_err(|_| transport_failure(operation, TransportFailure::ConnectionTimeout))?
-            .map_err(|error| match error {
-                ConnectSocketError::InvalidEndpoint => {
-                    Error::Configuration(ConfigurationError::InvalidEndpoint)
-                }
-                ConnectSocketError::Resolution(reason) => {
-                    transport_failure(operation, TransportFailure::ResolutionFailed(reason))
-                }
-                ConnectSocketError::Io(_) => {
-                    transport_failure(operation, TransportFailure::ConnectionFailed)
-                }
-            })?;
-        if url.scheme() == "http" {
-            return Ok(Connected::Plain(tcp));
-        }
-        let name = match host {
-            url::Host::Domain(domain) => rustls::pki_types::ServerName::try_from(domain.to_owned())
-                .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))?,
-            url::Host::Ipv4(address) => std::net::IpAddr::V4(address).into(),
-            url::Host::Ipv6(address) => std::net::IpAddr::V6(address).into(),
-        };
-        let tls = timeout_at(deadline, self.tls.connect(name, tcp))
-            .await
-            .map_err(|_| transport_failure(operation, TransportFailure::ConnectionTimeout))?
-            .map_err(|_| transport_failure(operation, TransportFailure::ConnectionFailed))?;
-        Ok(Connected::Tls(Box::new(tls)))
-    }
-}
-
-pub(super) fn build_http_client(timeout: Duration) -> Result<HttpClient, Error> {
-    if Instant::now().checked_add(timeout).is_none() {
-        return Err(Error::Configuration(
-            ConfigurationError::InvalidRequestTimeout,
-        ));
-    }
-    let roots = webpki_roots::TLS_SERVER_ROOTS
-        .iter()
-        .cloned()
-        .collect::<rustls::RootCertStore>();
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|_| Error::Configuration(ConfigurationError::TlsSetup))?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    tls.alpn_protocols.push(b"http/1.1".to_vec());
-    Ok(HttpClient {
-        tls: TlsConnector::from(Arc::new(tls)),
-        timeout,
-    })
 }
 
 pub(super) fn generate_nonce() -> Result<String, Error> {
@@ -920,7 +919,7 @@ fn venue_message(field: EnvelopeField) -> Option<VenueMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddr;
+    use std::{net::SocketAddr, sync::Arc};
 
     fn envelope_parts(body: &[u8]) -> (Option<String>, Option<String>) {
         let error = http_error("create_token", 417, None, None, body);
@@ -1861,6 +1860,115 @@ mod tests {
             dropped.load(Ordering::SeqCst),
             "resolution future remains caller-owned"
         );
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_preparation_respects_shorter_admission_deadline() {
+        use crate::RateLimitReason;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct PendingResolver(Arc<AtomicBool>);
+        struct DropFlag<'a>(&'a AtomicBool);
+        impl Drop for DropFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        impl AddressResolver for PendingResolver {
+            fn resolve<'a>(&'a self, _: &'a str) -> crate::ResolveFuture<'a> {
+                Box::pin(async move {
+                    let _drop = DropFlag(&self.0);
+                    std::future::pending().await
+                })
+            }
+        }
+        let limiter = one_request_limiter();
+        let dropped = Arc::new(AtomicBool::new(false));
+        let client = remote_fixture_client("https://provider.fixture.test/", limiter.clone())
+            .resolver(PendingResolver(Arc::clone(&dropped)))
+            .request_timeout(Duration::from_secs(60))
+            .admission_timeout(Duration::from_secs(5))
+            .build()
+            .expect("fixture client");
+        let started = Instant::now();
+        assert!(matches!(
+            client.config().await,
+            Err(Error::RateLimitExceeded {
+                operation: "config",
+                reason: RateLimitReason::DeadlineElapsed,
+                ..
+            })
+        ));
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_already_expired_permit_never_starts_connection_preparation() {
+        use crate::{RateLimitReason, ResolveError};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct CountingResolver(Arc<AtomicBool>);
+        impl AddressResolver for CountingResolver {
+            fn resolve<'a>(&'a self, _: &'a str) -> crate::ResolveFuture<'a> {
+                Box::pin(async move {
+                    self.0.store(true, Ordering::SeqCst);
+                    Err(ResolveError::Failed)
+                })
+            }
+        }
+        let limiter = one_request_limiter();
+        let called = Arc::new(AtomicBool::new(false));
+        let client = remote_fixture_client("https://provider.fixture.test/", limiter.clone())
+            .resolver(CountingResolver(Arc::clone(&called)))
+            .build()
+            .expect("fixture client");
+        let permit = limiter
+            .acquire_until(RateLimitKind::Auth, Instant::now() + Duration::from_secs(1))
+            .await
+            .expect("fixture permit");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let context = TransportContext {
+            credentials: &client.credentials,
+            endpoints: &client.endpoints,
+            signature_algorithm: client.signature_algorithm,
+            http: &client.http,
+            resolver: client.resolver.as_deref(),
+            extra_headers: &[],
+            retain_failure_body: false,
+            response_limit: client.response_limit,
+            rate_limiter: &limiter,
+            clock: client.clock.as_ref(),
+            nonce_source: client.nonce_source.as_ref(),
+            access_token: None,
+            pre_send_authority: None,
+        };
+        let query = BTreeMap::new();
+        let outcome = execute_signed(
+            &context,
+            SignedRequest {
+                operation: "config",
+                admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
+                method: Method::GET,
+                path: "/openapi/config",
+                version: "v3",
+                extra_headers: &[],
+                retain_failure_body: false,
+                query: &query,
+                body: None,
+            },
+            permit,
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            Err(Error::RateLimitExceeded {
+                operation: "config",
+                reason: RateLimitReason::DeadlineElapsed,
+                ..
+            })
+        ));
+        assert!(!called.load(Ordering::SeqCst));
         assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
     }
 

@@ -71,10 +71,11 @@ Explicit REST deployments also require explicit stream/event endpoints via the
 respective `*_at` methods.
 
 Build a `Client` once and reuse it. Its clones share the TLS configuration,
-credentials, authentication state and rate-limit budgets. Each REST request
-currently opens, drives and closes its own HTTP/1.1 connection without automatic
-retry. Persistent connection reuse is tracked in
-[issue #8](https://github.com/SharurTrading/webull-rs/issues/8).
+credentials, authentication state, rate-limit budgets and one idle HTTP/1.1
+transport. Each REST request exclusively owns its connection during the
+exchange. Overlapping admitted requests can open independent connections.
+Connection reuse, cancellation, deadlines and the local performance measurements
+are described in the [REST transport guide](docs/rest-transport.md).
 Remote endpoint resolution is caller-owned through `ClientBuilder::resolver`.
 Supply a `StaticResolver` with pre-resolved addresses or an `AddressResolver`
 implementation owned by the consuming runtime. The live examples resolve

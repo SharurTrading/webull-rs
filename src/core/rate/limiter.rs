@@ -520,6 +520,32 @@ impl RatePermit {
             .is_some_and(|deadline| Instant::now() >= deadline)
     }
 
+    /// Refuse and refund an expired permit before further transport setup.
+    /// A current permit is returned unchanged; commit still owns the final
+    /// authority, capacity and deadline check immediately before dispatch.
+    pub(crate) fn check_deadline(mut self) -> Result<Self, RateLimitExceeded> {
+        if !self.is_expired() {
+            return Ok(self);
+        }
+        let (retry_after, heads) = {
+            let mut inner = self.limiter.state.inner.lock();
+            inner
+                .windows
+                .for_admission_mut(self.admission)
+                .remove(self.entry_id);
+            let retry_after =
+                inner.capacity_retry_after(self.limiter.config(), self.admission, Instant::now());
+            (retry_after, inner.waiters.front_notifies())
+        };
+        self.committed = true; // The entry has already been refunded under the lock.
+        wake_waiters(heads);
+        Err(RateLimitExceeded {
+            kind: self.kind(),
+            retry_after,
+            reason: RateLimitReason::DeadlineElapsed,
+        })
+    }
+
     /// Marks the admission consumed before the outbound attempt.
     ///
     /// The commitment is revalidated under the same lock that owns the window

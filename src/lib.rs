@@ -26,8 +26,9 @@
 //! for the regional tables and fallback policy.
 //!
 //! The crate is asynchronous and targets a caller-owned Tokio runtime. It
-//! starts no runtime. Each REST request owns its HTTP connection and uses no
-//! automatic retries. Remote hostname resolution is explicit through
+//! starts no runtime. Each REST request exclusively drives its HTTP connection
+//! and uses no automatic retries. Clones share one idle transport slot for
+//! eligible persistent HTTP/1.1 connections. Remote hostname resolution is explicit through
 //! [`AddressResolver`]. The dependency-memory and runtime boundary is
 //! documented in `SECURITY.md`.
 //!

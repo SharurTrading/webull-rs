@@ -55,6 +55,37 @@ The reviewed lockfile resolves the following relevant packages.
 | `tokio` | 1.54.2 | Numeric socket connection and timers; no implicit hostname resolution. |
 | `tracing` | 0.1.45 | Scoped no-subscriber dispatch for dependency HTTP/2 diagnostics. |
 
+REST connection reuse preserves the dependency boundary from issue #2. The
+idle slot retains only the established TCP/TLS transport after the signed
+request has fully flushed, the complete self-delimited response has been
+consumed, the HTTP/1 dispatcher is ready for another exchange, and its read
+buffer is empty. Each checkout constructs a fresh Hyper dispatcher and request
+body. The idle slot retains no crate-owned HTTP driver, request header/body
+owners or response DTOs. Rustls retains its cryptographic state and permitted
+dependency-owned protocol buffers.
+
+The pinned [`ChunkVecBuffer::consume` implementation](https://docs.rs/crate/rustls/0.23.49/source/src/vecbuf.rs)
+discards fully consumed plaintext chunks. The
+[`process_new_packets` deframer path](https://docs.rs/crate/rustls/0.23.49/source/src/conn.rs)
+can decrypt records in place, and
+[`DeframerVecBuffer` discard](https://docs.rs/crate/rustls/0.23.49/source/src/msgs/deframer/buffers.rs)
+adjusts the used extent or moves remaining bytes without wiping the consumed
+storage. Logically consumed plaintext fragments may therefore remain in pinned
+Rustls-owned scratch until overwritten or released, including while the socket
+is parked beyond its lazy eligibility cutoff. This is covered by the existing
+audited dependency-owned buffer boundary. The cache never persists such buffers
+or exports them. The
+[`tokio-rustls` flush implementation](https://docs.rs/crate/tokio-rustls/0.26.6/source/src/common/mod.rs)
+drains pending TLS writes before completing its underlying I/O flush. The client
+also observes the complete HTTP request length and polls a TLS-aware read
+into zeroizing scratch storage before parking and checkout, without registering
+a caller task's waker. Exhausted cooperative I/O budget, pending TLS writes,
+unexpected readable application data, EOF or errors make the socket ineligible.
+The transport is isolated to the original client and Tokio runtime. There is
+no driver task or background idle cleanup. See the
+[REST transport guide](docs/rest-transport.md) and the architecture decision in
+[issue #8](https://github.com/SharurTrading/webull-rs/issues/8).
+
 The [Hong Kong Signature reference](https://developer.webull.hk/apis/docs/authentication/signature.md)
 documents a legacy HMAC-SHA1 signature over the MD5 body digest, while the
 current official SDK selects HMAC-SHA256 across regions. The client defaults
