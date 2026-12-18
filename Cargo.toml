@@ -17,6 +17,7 @@ publish = false
 include = [
     "/src/**",
     "/tests/**",
+    "/examples/**",
     "/Cargo.toml",
     "/Cargo.lock",
     "/LICENSE",
@@ -29,6 +30,11 @@ include = [
 [features]
 default = []
 live-tests = []
+
+[[example]]
+name = "live_auth"
+path = "examples/live_auth.rs"
+required-features = ["live-tests"]
 
 [dependencies]
 aws-lc-rs = "1.18.1"
