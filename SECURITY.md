@@ -5,9 +5,13 @@ SPDX-License-Identifier: MIT-0
 
 # Security
 
+> Report vulnerabilities and understand the client's credential, transport and dependency boundaries.
+
 Report vulnerabilities through [GitHub private vulnerability reporting](https://github.com/SharurTrading/webull-rs/security/advisories/new).
-Do not post credentials, signing material, signed URLs, account identities, or raw
-provider captures in public issues.
+
+> [!WARNING]
+> Do not post credentials, signing material, signed URLs, account identities,
+> or raw provider captures in public issues.
 
 Callers acquire and store credentials. The library never reads environment variables
 or credential files. Production token persistence belongs to the consumer. An

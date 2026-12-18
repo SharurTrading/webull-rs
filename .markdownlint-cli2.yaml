@@ -5,5 +5,10 @@ globs:
   - "**/*.md"
 ignores:
   - "target/**"
+customRules:
+  - "./scripts/ci/markdown-style.mjs"
 config:
+  default: true
+  MD003:
+    style: atx
   MD013: false

@@ -238,6 +238,12 @@ operation is required.
 This repository uses `[BLOCKER]`, `[MAJOR]` and `[MINOR]` review findings; read
 FINDING in the Rust idioms guide as MAJOR and NIT as MINOR.
 
+- **WB-DOC-01:** Authored Markdown follows the
+  [Markdown style guide](docs/markdown-style-guide.md). Run the pinned Markdown
+  linter and its synthetic style-rule tests. Review uses the guide's checklist
+  for prose, structure, examples, diagrams and factual accuracy. Repository law,
+  imported references and templates retain the structural exceptions documented
+  in the guide. Standard Markdown lint still applies.
 - **WB-REVIEW-01:** After the initial repository bootstrap, all changes land through
   pull requests into `main`. No force pushes to protected branches. The operator
   initiates review; resolve every finding with an explicit disposition before merge.
@@ -255,8 +261,9 @@ FINDING in the Rust idioms guide as MAJOR and NIT as MINOR.
   exact model identifier reported by the harness in the human-readable body. Never
   invent a model name or present agent judgment as the account owner's statement.
 - **WB-CI-01:** Every PR and main push runs formatting, strict Clippy, public/private
-  tests, doctests, rustdoc, package verification, Markdown, SPDX, dependency/license/
-  advisory checks, a full-history secret scan, and AU changelog freshness
+  tests, doctests, rustdoc, package verification, Markdown lint and style-rule
+  tests, SPDX, dependency/license/advisory checks, a full-history secret scan,
+  and AU changelog freshness
   (`au-changelog`). The weekly schedule (Mondays 06:17 UTC) and manual dispatch run
   the full set, including AU changelog freshness. Rust tests run on Linux.
   No credentialed CI, automated publishing, or trading operations.

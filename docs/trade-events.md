@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT-0
 
 # Regional US equity trade event subscriptions
 
+> Reference the regional gRPC and SSE order event protocols and lifecycle contract.
+
 The `trade_events` module implements both order-status channels in the AU
 [Subscribe Trade Events reference](https://developer.webull.com.au/apis/docs/reference/custom/subscribe-trade-events/)
 and the corresponding references for the other 11 regional deployments.
@@ -120,7 +122,7 @@ subscriber installation, suppressing tracing's ordinary `log` fallback.
 The `log-always` feature of `tracing` 0.1.45 `macros.rs` at line 3301 bypasses
 that dispatch and would independently forward sensitive dependency diagnostics
 to the process logger. Consumer builds must keep that feature disabled under
-WB-SECRET-01. This feature and the dependency's codec-owned HPACK/TLS/JSON
+`WB-SECRET-01`. This feature and the dependency's codec-owned HPACK/TLS/JSON
 intermediate buffers are recorded in the internal transport decision
 [#2](https://github.com/SharurTrading/webull-rs/issues/2). The crate guarantees
 zeroization of its owned protocol payload storage. Intermediate allocations in
