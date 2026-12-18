@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT-0
 
 # Product scope: all Webull regions, AU-listed product families
 
+> Identify the supported product ceiling, regional deployment contracts and verification status.
+
 The client targets all twelve documented Webull regions. The **Webull Australia
 (AU)** catalogue defines the product-scope ceiling: the products, markets,
 order types, endpoint groups, permissions, and event channels this client may
@@ -31,7 +33,7 @@ scope as of that date.
 - **Product scope does not claim implementation.** A declaration here means the
   operator intends to cover the AU-listed surface in each region where
   available. See [Current implementation
-  status](#current-implementation-status) and WB-FOLLOWUP-01.
+  status](#current-implementation-status) and `WB-FOLLOWUP-01`.
 - **Rate budgets are not authorization.** The rate tables in
   [docs/rate-limits.md](rate-limits.md) are admission budgets, not product
   authorization or implementation evidence.
@@ -141,7 +143,7 @@ endpoint group not listed above. In particular, batch order entry, options or
 multi-leg order workflows, and any other market's instruments remain outside the
 AU product scope.
 
-## Market Data API (AU)
+## Market data API (AU)
 
 ### Markets and permissions
 
@@ -259,8 +261,8 @@ When the check reports a newer date or cannot verify freshness:
    a review-date update; an in-scope finding must not be declared implemented
    until its changes land.
 4. Do not disable, bypass, or weaken the `au-changelog` job or advance the
-   review date without that review. New product scope follows WB-SCOPE-01;
-   deferred implementation follows WB-FOLLOWUP-01.
+   review date without that review. New product scope follows `WB-SCOPE-01`.
+   Deferred implementation follows `WB-FOLLOWUP-01`.
 
 The monitor's offline tests live in `tests/ci/test_au_changelog.py`; they run
 without credentials or network access through

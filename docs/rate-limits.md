@@ -5,24 +5,23 @@ SPDX-License-Identifier: MIT-0
 
 # Rate limits and regional defaults
 
-> **Rate limits are not 100% known or consistent between Webull regions.** The
-> provider publishes limits per endpoint on separate pages, and those pages
-> disagree with one another in places, omit token-authentication limits, and
-> document test limits for only some regions. The client defaults described in
-> this guide are compiled from the official pages listed under
-> [Sources](#sources) and verified on 2026-12-18. Where a provider value is not
-> published, the client uses an explicit **US fallback policy** described under
-> [US fallback policy](#us-fallback-policy); that policy is a client choice, not
-> a provider-published claim. The defaults are not a guarantee of provider
-> behavior. Verify the current provider documentation for your region and
-> environment, configure `RateLimitConfig` for your venue, and handle HTTP 429
-> responses; client-side admission is not a substitute for provider enforcement.
+> Reference regional request budgets, admission behavior and fallback policies.
 
-**Scope note:** The tables in this guide are admission budgets, not product
-authorization. A rate budget does not imply that a market, order type, endpoint,
-permission, or event channel is supported or implemented. The AU catalogue sets
-the product ceiling for all regional deployments; see
-[docs/product-scope.md](product-scope.md) for the actual implementation status.
+This guide records the admission budgets selected by `RateLimitConfig`, compiled
+from the official pages listed under [Sources](#sources) and verified on
+2026-12-18. Product authorization and implementation status are independent of
+these admission budgets. The AU catalogue sets the product ceiling for all
+regional deployments. Consult [product scope](product-scope.md) for supported
+markets, order types, endpoints, permissions and event channels.
+
+> [!WARNING]
+> **Rate limits are not fully documented or consistent between Webull regions.**
+> Provider pages disagree in places, omit token-authentication limits, and
+> document test limits for only some regions. The client uses its own explicit
+> [US fallback policy](#us-fallback-policy) where provider values are unpublished.
+> Verify current provider documentation for your region and environment,
+> configure `RateLimitConfig` for your venue, and handle HTTP 429 responses.
+> Provider enforcement governs the actual limits.
 
 ## Categories the client applies
 

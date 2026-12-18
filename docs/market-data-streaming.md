@@ -5,10 +5,12 @@ SPDX-License-Identifier: MIT-0
 
 # Stock market-data streaming
 
+> Understand regional secure MQTT subscriptions, event delivery and socket ownership.
+
 The `market_stream` module covers the AU-listed US stock and ETF MQTT 3.1.1 channels
 `quote`, `snapshot`, `tick`, `notice`, and `echo`, over the documented secure
-regional WebSocket endpoints. Plain remote TCP is excluded by WB-SECRET-01. Plain WebSocket
-is permitted for exact loopback fixture hosts only. The subscription permissions
+regional WebSocket endpoints. Plain remote TCP is excluded by `WB-SECRET-01`.
+Plain WebSocket is permitted for exact loopback fixture hosts only. The subscription permissions
 (Nasdaq Basic, TotalView, and separately enabled overnight data) remain with the
 caller.
 

@@ -5,9 +5,14 @@ SPDX-License-Identifier: MIT-0
 
 # webull-rs
 
-[![CI](https://github.com/SharurTrading/webull-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/SharurTrading/webull-rs/actions/workflows/ci.yml)
-[![MSRV: Rust 1.95.0](https://img.shields.io/badge/MSRV-Rust%201.95.0-blue.svg?logo=rust)](Cargo.toml)
-[![license: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
+> A provider-native Rust client for Webull's regional OpenAPI.
+
+[![CI workflow status](https://github.com/SharurTrading/webull-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/SharurTrading/webull-rs/actions/workflows/ci.yml)
+
+An independent, unofficial Rust inner client for Webull APIs, maintained by
+[SharurTrading](https://github.com/SharurTrading). It is not affiliated with or
+endorsed by Webull. The minimum supported Rust version is
+[1.95.0](Cargo.toml).
 
 > [!WARNING]
 > **Pre-release — live execution verification pending.** The regional product
@@ -15,33 +20,25 @@ SPDX-License-Identifier: MIT-0
 > been performed in AU. Live order execution requires a separately authorized demo test.
 > Remaining live verification is tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
-An independent, unofficial Rust inner client for Webull APIs, maintained by
-[SharurTrading](https://github.com/SharurTrading). It is not affiliated with or
-endorsed by Webull.
-
 ## Product scope
 
 The client targets all twelve documented Webull regions. The **Webull Australia
-(AU)** catalogue determines the supported product families: US equities (stocks
-and ETFs) with Market, Limit, Stop Loss, and Stop Loss Limit orders; the AU
-Trading API's listed instruments, account, order, and trade-event groups; and
-the AU Market Data API's US Stocks and ETFs, US Overnight Session, and
-order-flow/Footprint permissions with Tick, Snapshot, Quotes, Footprint,
-Historical Bars, and MQTT Subscribe/Unsubscribe. Options, futures, crypto, event
-contracts, A-share/HK/other markets, and unlisted order types or features are out
-of scope until official AU product pages and/or the AU changelog list them.
+(AU)** catalogue determines the supported product families. The product modules
+use the selected region's documented endpoints, wire formats and capabilities
+where available.
 
-The product modules use the selected region's documented endpoints, wire
-formats and capabilities for the AU-listed HTTP market data, secure MQTT,
-instruments, accounts, stock order lifecycle, and both gRPC and SSE trade-event
-channels where available. See [docs/product-scope.md](docs/product-scope.md)
-for the regional coverage statement, verification status, sources, and
-changelog review process.
+| Area | Supported surface | Contract |
+| --- | --- | --- |
+| HTTP market data | US stocks and ETFs, overnight session and order-flow permissions; tick, snapshot, quotes, Footprint and historical bars | [Market data HTTP](docs/market-data-http.md) |
+| Streaming market data | Secure MQTT subscribe and unsubscribe | [Market data streaming](docs/market-data-streaming.md) |
+| Trading | Instruments, accounts and the US stock/ETF order lifecycle; Market, Limit, Stop Loss and Stop Loss Limit | [Stock order operations](docs/trading-orders.md) |
+| Trade events | gRPC and SSE | [Trade events](docs/trade-events.md) |
 
-- [Market data HTTP](docs/market-data-http.md)
-- [Market data streaming](docs/market-data-streaming.md)
-- [Stock order operations](docs/trading-orders.md)
-- [Trade events](docs/trade-events.md)
+Options, futures, crypto, event contracts, A-share/HK/other markets, and
+unlisted order types or features are out of scope until official AU product
+pages and/or the AU changelog list them. See the
+[product scope](docs/product-scope.md) for regional coverage, verification status,
+sources and the changelog review process.
 
 ## Builder configuration
 
@@ -84,6 +81,9 @@ The official SDK's HMAC-SHA256 authentication is the default everywhere.
 For Hong Kong credentials using the region's documented legacy signing dialect,
 explicitly select `SignatureAlgorithm::HmacSha1Legacy` through the builder.
 Other deployments reject that setting before sending a request.
+
+The following illustrative function shows both the regional defaults and a full
+rate-limit override.
 
 ```rust
 use std::time::Duration;
@@ -170,6 +170,7 @@ update scope, tests, implementation, and docs, then advance `last_reviewed` in
 job or advance the date without review. The monitor's offline tests live in
 `tests/ci/test_au_changelog.py` and run without network access or credentials via
 `python3 -m unittest discover -s tests/ci -p 'test_*.py'`; the quality CI job
-runs them. See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks.
+runs them. See [CONTRIBUTING.md](CONTRIBUTING.md) for local checks and the
+[Markdown style guide](docs/markdown-style-guide.md) for documentation changes.
 
 See [AGENTS.md](AGENTS.md) for the repository contract. Licensed under [MIT-0](LICENSE).

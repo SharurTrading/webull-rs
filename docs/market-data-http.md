@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT-0
 
 # Stock market data HTTP contract
 
+> Reference the regional stock market data routes, request filters and response semantics.
+
 The AU-listed US stock and ETF HTTP routes are implemented in
 `webull_client::market_data` for all twelve reviewed regional deployments.
 The route reference schemas were checked on 2026-12-18. All six access patterns

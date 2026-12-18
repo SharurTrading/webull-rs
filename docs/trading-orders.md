@@ -5,6 +5,8 @@ SPDX-License-Identifier: MIT-0
 
 # Regional US equity HTTP contract
 
+> Reference the regional account, instrument and stock order routes and execution evidence.
+
 The AU [Trading API overview][overview] and [Stock Trading][stock] pages list
 normal orders for stocks and ETFs on the US market. The AU product family is
 the coverage ceiling, and all 12 regional trading API references expose the
