@@ -70,7 +70,11 @@ deployment. Use `MarketStreamEndpoint::for_region` and
 Explicit REST deployments also require explicit stream/event endpoints via the
 respective `*_at` methods.
 
-Each REST request owns its HTTP connection and performs no automatic retry.
+Build a `Client` once and reuse it. Its clones share the TLS configuration,
+credentials, authentication state and rate-limit budgets. Each REST request
+currently opens, drives and closes its own HTTP/1.1 connection without automatic
+retry. Persistent connection reuse is tracked in
+[issue #8](https://github.com/SharurTrading/webull-rs/issues/8).
 Remote endpoint resolution is caller-owned through `ClientBuilder::resolver`.
 Supply a `StaticResolver` with pre-resolved addresses or an `AddressResolver`
 implementation owned by the consuming runtime. The live examples resolve
