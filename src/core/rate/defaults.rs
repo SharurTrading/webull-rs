@@ -14,8 +14,8 @@
 
 use super::RateLimitConfig;
 use super::limit::{
-    RATE_1_1, RATE_2_2, RATE_10_10, RATE_10_30, RATE_15_1, RATE_30_60, RATE_40_2, RATE_60_60,
-    RATE_150_10, RATE_300_60, RATE_600_60,
+    RATE_1_1, RATE_2_2, RATE_10_10, RATE_10_30, RATE_15_1, RATE_30_60, RATE_40_2, RATE_40_10,
+    RATE_60_60, RATE_150_10, RATE_300_60, RATE_600_60,
 };
 use crate::core::endpoints::{Environment, Region};
 
@@ -63,24 +63,34 @@ impl RateLimitConfig {
         match environment {
             Environment::Production => match region {
                 Region::Us => Self::us_production(),
-                Region::Hk => Self::new(RATE_600_60, RATE_1_1, RATE_40_2, RATE_10_10),
+                Region::Hk => Self::new(RATE_600_60, RATE_1_1, RATE_40_2, RATE_10_10)
+                    .with_account_list(RATE_60_60)
+                    .with_account_balance(RATE_60_60)
+                    .with_account_positions(RATE_60_60)
+                    .with_order_preview(RATE_40_10),
                 Region::Jp | Region::Za => {
                     Self::new(RATE_300_60, RATE_600_60, RATE_2_2, RATE_10_10)
+                        .with_instruments(RATE_10_30)
                 }
-                Region::Sg => Self::new(RATE_300_60, RATE_600_60, RATE_2_2, RATE_10_30),
-                Region::Th => Self::new(RATE_300_60, RATE_15_1, RATE_40_2, RATE_10_30),
-                Region::Au => Self::new(RATE_60_60, RATE_15_1, RATE_40_2, RATE_10_30)
+                Region::Sg => Self::new(RATE_300_60, RATE_600_60, RATE_2_2, RATE_10_30)
+                    .with_instruments(RATE_10_30),
+                Region::Th => Self::new(RATE_300_60, RATE_15_1, RATE_40_2, RATE_10_30)
                     .with_account_balance(RATE_10_30)
                     .with_account_positions(RATE_10_30)
                     .with_order_preview(RATE_15_1),
-                Region::My | Region::Uk | Region::Br | Region::Mx => {
+                Region::Au | Region::My | Region::Uk | Region::Br | Region::Mx => {
                     Self::new(RATE_60_60, RATE_15_1, RATE_40_2, RATE_10_30)
+                        .with_account_balance(RATE_10_30)
+                        .with_account_positions(RATE_10_30)
+                        .with_order_preview(RATE_15_1)
                 }
-                Region::Eu => Self::new(RATE_60_60, RATE_150_10, RATE_2_2, RATE_10_30),
+                Region::Eu => Self::new(RATE_60_60, RATE_150_10, RATE_2_2, RATE_10_30)
+                    .with_instruments(RATE_10_30),
             },
             Environment::Test => match region {
                 Region::Eu => Self::new(RATE_30_60, RATE_30_60, RATE_30_60, RATE_10_30)
-                    .with_test_product_rates(),
+                    .with_test_product_rates()
+                    .with_account_list(RATE_10_30),
                 Region::Us
                 | Region::Hk
                 | Region::Jp
@@ -155,6 +165,67 @@ mod tests {
         }
         assert_eq!(config.exit_reserve(), 0);
         assert_eq!(config.max_exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
+    }
+
+    #[test]
+    fn regional_trading_auxiliary_limits_match_the_published_overviews() {
+        use Region::{Au, Br, Eu, Hk, Jp, Mx, My, Sg, Th, Uk, Us, Za};
+
+        // Stock-instrument, account-list, balance, position, and preview
+        // limits. HK has no stock instrument listing, so only that value
+        // uses the documented US fallback.
+        let cases = [
+            (Us, (60, 60), (10, 30), (2, 2), (150, 10)),
+            (Hk, (60, 60), (60, 60), (60, 60), (40, 10)),
+            (Jp, (10, 30), (10, 30), (2, 2), (150, 10)),
+            (Sg, (10, 30), (10, 30), (2, 2), (150, 10)),
+            (Th, (60, 60), (10, 30), (10, 30), (15, 1)),
+            (Au, (60, 60), (10, 30), (10, 30), (15, 1)),
+            (My, (60, 60), (10, 30), (10, 30), (15, 1)),
+            (Uk, (60, 60), (10, 30), (10, 30), (15, 1)),
+            (Br, (60, 60), (10, 30), (10, 30), (15, 1)),
+            (Mx, (60, 60), (10, 30), (10, 30), (15, 1)),
+            (Za, (10, 30), (10, 30), (2, 2), (150, 10)),
+            (Eu, (10, 30), (10, 30), (2, 2), (150, 10)),
+        ];
+        for (region, instruments, accounts, balance_and_positions, preview) in cases {
+            let config = RateLimitConfig::for_region(region, Environment::Production);
+            assert_eq!(
+                config.instruments(),
+                limit(instruments.0, instruments.1),
+                "{region}"
+            );
+            assert_eq!(
+                config.account_list(),
+                limit(accounts.0, accounts.1),
+                "{region}"
+            );
+            assert_eq!(
+                config.account_balance(),
+                limit(balance_and_positions.0, balance_and_positions.1),
+                "{region}"
+            );
+            assert_eq!(
+                config.account_positions(),
+                limit(balance_and_positions.0, balance_and_positions.1),
+                "{region}"
+            );
+            assert_eq!(
+                config.order_preview(),
+                limit(preview.0, preview.1),
+                "{region}"
+            );
+        }
+    }
+
+    #[test]
+    fn eu_test_account_list_matches_dedicated_limit() {
+        let config = RateLimitConfig::for_region(Region::Eu, Environment::Test);
+        assert_eq!(config.account_list(), limit(10, 30));
+        assert_eq!(config.instruments(), limit(30, 60));
+        assert_eq!(config.account_balance(), limit(30, 60));
+        assert_eq!(config.account_positions(), limit(30, 60));
+        assert_eq!(config.order_preview(), limit(30, 60));
     }
 
     #[test]

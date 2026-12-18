@@ -372,6 +372,10 @@ pub enum Error {
     /// refunded.
     #[error("product request requires current authenticated authority")]
     AuthenticationRequired,
+    /// The owning market-data socket began closing or closed before its
+    /// signed control could be sent. Uncommitted admission is refunded.
+    #[error("market stream generation closing or closed before control dispatch")]
+    StreamGenerationClosed,
     /// The token state was explicitly cleared during authentication, preventing
     /// the attempt from installing a token or changing the cleared state.
     #[error("authentication was superseded by a token state change")]

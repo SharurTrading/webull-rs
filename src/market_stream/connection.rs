@@ -12,9 +12,10 @@ use std::{
 
 use parking_lot::Mutex;
 use thiserror::Error;
-use tokio::time::Instant;
+use tokio::{sync::watch, time::Instant};
 
 use super::{
+    control::{ControlProgress, MarketControlOutcome, PendingControl, is_ambiguous},
     endpoint::MarketStreamEndpoint,
     event::MarketStreamEvent,
     mqtt::{self, Packet},
@@ -108,6 +109,12 @@ pub enum MarketStreamError {
         /// WebSocket close status, when present.
         code: u16,
     },
+    /// The peer sent a valid WebSocket Close frame without a status code.
+    #[error("market stream peer closed the WebSocket without a status code")]
+    PeerClosedWithoutCode,
+    /// A locally initiated close handshake did not receive the peer's Close.
+    #[error("market stream WebSocket close handshake timed out")]
+    CloseTimeout,
     /// The stream connection did not finish before its deadline.
     #[error("market stream connection timed out")]
     ConnectionTimeout,
@@ -125,12 +132,38 @@ pub enum MarketStreamError {
     /// Local record sequence counter overflowed.
     #[error("market stream sequence counter exhausted")]
     SequenceExhausted,
-    /// A control operation was interrupted by transport loss. The HTTP
-    /// request may have reached Webull; it is never automatically replayed.
-    /// The stream's terminal error remains available through `next_event`.
-    #[error("market stream {operation} interrupted; request outcome is unknown")]
+    /// A control operation was interrupted by transport loss. The
+    /// original HTTP result remains attributable even after the socket
+    /// was lost. The stream's terminal error remains available separately.
+    #[error("market stream {operation} interrupted by socket loss")]
     SubscriptionInterrupted {
         /// Operation name.
+        operation: &'static str,
+        /// Observed HTTP outcome from the original request.
+        http_result: Result<(), Box<Error>>,
+    },
+    /// A previous control has not yet been observed by its caller. No new
+    /// request was sent. Retrieve it with [`MarketStream::resolve_control`].
+    #[error("market stream control {operation} is still pending observation")]
+    ControlPending {
+        /// Previous control operation.
+        operation: &'static str,
+    },
+    /// The signed HTTP attempt may have changed the remote subscription.
+    /// No subsequent subscription controls may be sent on this generation.
+    #[error("market stream control {operation} has an ambiguous HTTP outcome: {source}")]
+    ControlAmbiguous {
+        /// Original ambiguous control operation.
+        operation: &'static str,
+        /// Underlying HTTP, transport, or decode evidence.
+        #[source]
+        source: Box<Error>,
+    },
+    /// An earlier control was ambiguous. No further controls may be sent on
+    /// this generation. Its event prefix is still available for delivery.
+    #[error("market stream control {operation} has an uncertain outcome")]
+    ControlUncertain {
+        /// Original ambiguous control operation.
         operation: &'static str,
     },
     /// A stream generation has already been closed.
@@ -329,12 +362,14 @@ fn session_id() -> Result<String, MarketStreamError> {
 
 struct Driver {
     wire: WebSocket,
+    control_allowed: watch::Sender<bool>,
     mqtt: mqtt::Decoder,
     fragmented: bool,
     closing: bool,
     peer_close: Option<MarketStreamError>,
     heartbeat: Heartbeat,
     control_deadline: Option<Instant>,
+    close_deadline: Option<Instant>,
     qos2_pending: BTreeSet<u16>,
     // Owns the process-wide connection-limit admission for this generation.
     lease: Lease,
@@ -375,6 +410,7 @@ impl Driver {
         lease.commit()?;
         let mut driver = Self {
             wire,
+            control_allowed: watch::Sender::new(true),
             mqtt: mqtt::Decoder::new(),
             fragmented: false,
             closing: false,
@@ -384,6 +420,7 @@ impl Driver {
                 control_queued: true,
             },
             control_deadline: None,
+            close_deadline: None,
             qos2_pending: BTreeSet::new(),
             lease,
         };
@@ -404,17 +441,21 @@ impl Driver {
         if self.control_deadline.is_none() && !self.wire.has_pending_frame() {
             return Ok(());
         }
-        let deadline = *self
+        let control_deadline = *self
             .control_deadline
             .get_or_insert_with(|| Instant::now() + CONTROL_TIMEOUT);
+        let (deadline, timeout) = match self.close_deadline {
+            Some(close) if close <= control_deadline => (close, MarketStreamError::CloseTimeout),
+            _ => (control_deadline, MarketStreamError::ControlTimeout),
+        };
         if Instant::now() >= deadline {
-            return Err(MarketStreamError::ControlTimeout);
+            return Err(timeout);
         }
         // Keep the write-attempt deadline in the driver, so cancelling a
         // partially polled flush neither resets it nor starts a PINGRESP timer.
         tokio::time::timeout_at(deadline, self.wire.flush())
             .await
-            .map_err(|_| MarketStreamError::ControlTimeout)??;
+            .map_err(|_| timeout)??;
         self.control_deadline = None;
         let next = Instant::now() + HEARTBEAT_INTERVAL;
         self.heartbeat = match self.heartbeat {
@@ -452,22 +493,32 @@ impl Driver {
                 return Err(close);
             }
             flushed?;
-            let deadline = match self.heartbeat {
-                Heartbeat::Idle { send_by, .. } if Instant::now() >= send_by => {
-                    self.queue_ping()?;
-                    continue;
+            let deadline = if self.closing {
+                *self
+                    .close_deadline
+                    .get_or_insert_with(|| Instant::now() + CONTROL_TIMEOUT)
+            } else {
+                match self.heartbeat {
+                    Heartbeat::Idle { send_by, .. } if Instant::now() >= send_by => {
+                        self.queue_ping()?;
+                        continue;
+                    }
+                    Heartbeat::Idle { send_by, .. } => send_by,
+                    Heartbeat::Awaiting { response_by } => response_by,
+                    Heartbeat::PingQueued => return Err(MarketStreamError::ControlStateInvariant),
                 }
-                Heartbeat::Idle { send_by, .. } => send_by,
-                Heartbeat::Awaiting { response_by } => response_by,
-                Heartbeat::PingQueued => return Err(MarketStreamError::ControlStateInvariant),
             };
             if let Some(packet) = self.mqtt.next()? {
                 return Ok(packet);
+            }
+            if self.closing && Instant::now() >= deadline {
+                return Err(MarketStreamError::CloseTimeout);
             }
             let frame = tokio::select! {
                 biased;
                 frame = self.wire.read() => frame?,
                 () = tokio::time::sleep_until(deadline) => {
+                    if self.closing { return Err(MarketStreamError::CloseTimeout); }
                     if matches!(self.heartbeat, Heartbeat::Awaiting { .. }) { return Err(MarketStreamError::HeartbeatTimeout); }
                     continue;
                 }
@@ -498,11 +549,14 @@ impl Driver {
                     }
                     MarketStreamError::PeerClosed { code }
                 } else {
-                    MarketStreamError::TransportLost
+                    MarketStreamError::PeerClosedWithoutCode
                 };
                 // Record close evidence before an awaited write: cancellation
                 // cannot erase the terminal code or replay the reply.
-                self.wire.enqueue(8, &frame.payload)?;
+                self.control_allowed.send_replace(false);
+                if !self.closing {
+                    self.wire.enqueue(8, &frame.payload)?;
+                }
                 self.peer_close = Some(close);
                 Ok(())
             }
@@ -526,7 +580,9 @@ impl Driver {
                     let id = mqtt::id(&packet)?;
                     // Duplicate PUBREL is acknowledged again per MQTT 3.1.1.
                     self.qos2_pending.remove(&id);
-                    self.control(&mqtt::ack(0x70, id))?;
+                    if !self.closing {
+                        self.control(&mqtt::ack(0x70, id))?;
+                    }
                 }
                 header if header >> 4 == 3 => {
                     let published = mqtt::publish(&packet)?;
@@ -536,12 +592,16 @@ impl Driver {
                             if !published.dup {
                                 return Err(MarketStreamError::MalformedMqtt);
                             }
-                            self.control(&mqtt::ack(0x50, id))?;
+                            if !self.closing {
+                                self.control(&mqtt::ack(0x50, id))?;
+                            }
                             continue;
                         }
                     }
                     let event = protobuf::decode(published.topic, published.payload)?;
-                    if let Some(id) = published.id {
+                    if !self.closing
+                        && let Some(id) = published.id
+                    {
                         self.control(&mqtt::ack(if published.qos == 1 { 0x40 } else { 0x50 }, id))?;
                     }
                     return Ok(StreamRecord {
@@ -559,17 +619,14 @@ impl Driver {
         }
     }
 
-    async fn shutdown(&mut self) -> Result<(), MarketStreamError> {
-        if self.peer_close.is_some() {
-            let sent = self.flush().await;
-            return self.peer_close.take().map_or(sent, Err);
-        }
-        if !self.closing {
+    fn begin_shutdown(&mut self) -> Result<(), MarketStreamError> {
+        if !self.closing && self.peer_close.is_none() {
             self.closing = true;
+            self.control_allowed.send_replace(false);
             self.control(&[0xe0, 0])?;
             self.wire.enqueue(8, &1000_u16.to_be_bytes())?;
         }
-        self.flush().await
+        Ok(())
     }
 }
 
@@ -592,6 +649,9 @@ pub struct MarketStream {
     session: String,
     driver: Option<Driver>,
     terminal: Option<MarketStreamError>,
+    control_allowed: watch::Sender<bool>,
+    pending_control: Option<PendingControl>,
+    uncertain_control: Option<&'static str>,
     accepted: u64,
     delivered: u64,
     queue: VecDeque<StreamRecord>,
@@ -626,8 +686,11 @@ impl Client {
         Ok(MarketStream {
             client: self.clone(),
             session: driver.lease.session.clone(),
+            control_allowed: driver.control_allowed.clone(),
             driver: Some(driver),
             terminal: None,
+            pending_control: None,
+            uncertain_control: None,
             accepted: 0,
             delivered: 0,
             queue: VecDeque::new(),
@@ -656,34 +719,131 @@ impl MarketStream {
         }
     }
 
-    async fn accept_one(&mut self) -> Result<(), MarketStreamError> {
-        let driver = self.driver.as_mut().ok_or(MarketStreamError::Closed)?;
-        let sequence = self
-            .accepted
+    async fn accept_one(
+        driver: &mut Driver,
+        accepted: &mut u64,
+        queue: &mut VecDeque<StreamRecord>,
+    ) -> Result<(), MarketStreamError> {
+        let sequence = accepted
             .checked_add(1)
             .ok_or(MarketStreamError::SequenceExhausted)?;
         // Reserve before consuming a complete record, preserving the accepted
         // prefix if local resource exhaustion refuses further ingress.
-        self.queue
+        queue
             .try_reserve(1)
             .map_err(|_| MarketStreamError::Allocation)?;
         let record = driver.next_record(sequence).await?;
-        self.queue.push_back(record);
-        self.accepted = sequence;
+        queue.push_back(record);
+        *accepted = sequence;
         Ok(())
     }
 
     fn retire(&mut self, error: MarketStreamError) {
+        let normal_close = self.driver.as_ref().is_some_and(|driver| driver.closing)
+            && matches!(
+                error,
+                MarketStreamError::PeerClosed { code: 1000 }
+                    | MarketStreamError::PeerClosedWithoutCode
+            );
+        self.control_allowed.send_replace(false);
         self.driver = None;
-        self.terminal = Some(error);
+        if !normal_close {
+            self.terminal = Some(error);
+        }
+    }
+
+    fn complete_control(&mut self, response: Result<(), Error>) -> Result<(), MarketStreamError> {
+        let pending = self
+            .pending_control
+            .as_mut()
+            .ok_or(MarketStreamError::ControlStateInvariant)?;
+        if !matches!(pending.progress, ControlProgress::Waiting(_)) {
+            return Err(MarketStreamError::ControlStateInvariant);
+        }
+        let ambiguous = response.as_ref().is_err_and(is_ambiguous);
+        if ambiguous {
+            self.uncertain_control = Some(pending.operation);
+        }
+        let outcome = if self
+            .driver
+            .as_ref()
+            .is_some_and(|driver| driver.peer_close.is_none())
+        {
+            response.map_err(|source| {
+                if ambiguous {
+                    MarketStreamError::ControlAmbiguous {
+                        operation: pending.operation,
+                        source: Box::new(source),
+                    }
+                } else {
+                    MarketStreamError::from(source)
+                }
+            })
+        } else {
+            Err(MarketStreamError::SubscriptionInterrupted {
+                operation: pending.operation,
+                http_result: response.map_err(Box::new),
+            })
+        };
+        pending.progress = ControlProgress::Complete(outcome);
+        Ok(())
+    }
+
+    /// Advances the socket, or a retained HTTP control, without consuming
+    /// either accepted data or a control outcome.
+    async fn drive_step(&mut self) -> Result<(), MarketStreamError> {
+        let pending =
+            self.pending_control
+                .as_mut()
+                .and_then(|control| match &mut control.progress {
+                    ControlProgress::Waiting(future) => Some(future),
+                    ControlProgress::Complete(_) => None,
+                });
+        match (self.driver.as_mut(), pending) {
+            (Some(driver), Some(future)) => {
+                tokio::select! {
+                    received = Self::accept_one(driver, &mut self.accepted, &mut self.queue) => received,
+                    response = future => self.complete_control(response),
+                }
+            }
+            (Some(driver), None) => {
+                if !*self.control_allowed.borrow() {
+                    driver.begin_shutdown()?;
+                }
+                Self::accept_one(driver, &mut self.accepted, &mut self.queue).await
+            }
+            (None, Some(future)) => {
+                let response = future.await;
+                self.complete_control(response)
+            }
+            (None, None) => Err(MarketStreamError::ControlStateInvariant),
+        }
+    }
+
+    fn control_waiting(&self) -> bool {
+        self.pending_control
+            .as_ref()
+            .is_some_and(|pending| matches!(pending.progress, ControlProgress::Waiting(_)))
+    }
+
+    async fn wait_control(&mut self) -> Result<(), MarketStreamError> {
+        while self.control_waiting() {
+            if let Err(error) = self.drive_step().await {
+                if self.driver.is_none() {
+                    return Err(error);
+                }
+                self.retire(error);
+            }
+        }
+        Ok(())
     }
 
     async fn drive_one(&mut self) -> Result<(), MarketStreamError> {
-        if self.driver.as_ref().is_some_and(|driver| driver.closing) {
-            self.shutdown().await
-        } else {
-            self.accept_one().await
+        let accepted = self.accepted;
+        while self.accepted == accepted {
+            self.drive_step().await?;
         }
+        Ok(())
     }
 
     /// Returns the next accepted record in source order. Returns `None` only
@@ -712,6 +872,22 @@ impl MarketStream {
             if let Some(Err(error)) = progress {
                 self.retire(error);
             }
+        } else if self.control_waiting() {
+            // Preserve the late result even after socket loss. While records
+            // or terminal evidence can be delivered, polling the HTTP owner
+            // must not delay that delivery.
+            let progress = if self.queue.is_empty() && self.terminal.is_none() {
+                Some(self.drive_step().await)
+            } else {
+                tokio::select! {
+                    biased;
+                    result = self.drive_step() => Some(result),
+                    () = std::future::ready(()) => None,
+                }
+            };
+            if let Some(Err(error)) = progress {
+                return Err(error);
+            }
         }
         if let Some(record) = self.queue.pop_front() {
             self.delivered = record.sequence;
@@ -724,8 +900,9 @@ impl MarketStream {
     }
 
     /// Subscribes to the selected symbols through the signed v3 REST route.
-    /// This call may enqueue incoming records. Dropping the future does not
-    /// authorize replay of a possibly sent subscription.
+    /// This call may enqueue incoming records. Dropping the future retains
+    /// the original attempt; retrieve its result using [`Self::resolve_control`]
+    /// before making another subscription control call.
     ///
     /// # Errors
     /// Returns typed HTTP/admission failures, encoding errors, and an
@@ -777,43 +954,102 @@ impl MarketStream {
         path: &'static str,
         body: zeroize::Zeroizing<Vec<u8>>,
     ) -> Result<(), MarketStreamError> {
-        if self
-            .driver
-            .as_ref()
-            .is_none_or(|driver| driver.closing || driver.peer_close.is_some())
+        if let Some(pending) = &self.pending_control {
+            return Err(MarketStreamError::ControlPending {
+                operation: pending.operation,
+            });
+        }
+        if let Some(operation) = self.uncertain_control {
+            return Err(MarketStreamError::ControlUncertain { operation });
+        }
+        if !*self.control_allowed.borrow()
+            || self
+                .driver
+                .as_ref()
+                .is_none_or(|driver| driver.closing || driver.peer_close.is_some())
         {
             return Err(MarketStreamError::Closed);
         }
         let client = self.client.clone();
-        let request = client.stream_subscriptions_post(operation, path, body);
-        tokio::pin!(request);
-        loop {
-            tokio::select! {
-                response = &mut request => return response.map_err(MarketStreamError::from),
-                received = self.accept_one() => {
-                    if let Err(error) = received {
-                        self.retire(error);
-                        return Err(MarketStreamError::SubscriptionInterrupted { operation });
-                    }
-                }
+        let allowed = self.control_allowed.subscribe();
+        let future = Box::pin(async move {
+            client
+                .stream_subscriptions_post(operation, path, body, &allowed)
+                .await
+        });
+        self.pending_control = Some(PendingControl {
+            operation,
+            progress: ControlProgress::Waiting(future),
+        });
+        self.resolve_control()
+            .await?
+            .ok_or(MarketStreamError::ControlStateInvariant)?
+            .result
+    }
+
+    /// Completes and observes the original subscription control after its
+    /// caller stopped polling. While it is pending, another control is refused.
+    /// Market records encountered while waiting are retained in source order.
+    /// Returns `None` when there is no retained control. Interruption during
+    /// this call leaves the same attempt and result available for later polls.
+    ///
+    /// # Errors
+    /// Reports an internal control-state invariant failure. The original HTTP
+    /// or socket-interruption result is returned in [`MarketControlOutcome`].
+    pub async fn resolve_control(
+        &mut self,
+    ) -> Result<Option<MarketControlOutcome>, MarketStreamError> {
+        self.wait_control().await?;
+        match self.pending_control.take() {
+            None => Ok(None),
+            Some(PendingControl {
+                operation,
+                progress: ControlProgress::Complete(result),
+            }) => Ok(Some(MarketControlOutcome {
+                session_id: self.session.clone(),
+                operation,
+                result,
+            })),
+            Some(unresolved) => {
+                self.pending_control = Some(unresolved);
+                Err(MarketStreamError::ControlStateInvariant)
             }
         }
     }
 
-    /// Sends MQTT DISCONNECT and a WebSocket close frame, then closes this
-    /// socket. Already accepted events remain available via `next_event`.
+    /// Completes any retained control, sends MQTT DISCONNECT and a WebSocket
+    /// Close, and waits for the peer's Close within the control timeout.
+    /// Already accepted events, including data received before the peer Close,
+    /// remain available via `next_event`. A retained control result remains
+    /// available via `resolve_control`.
     /// No background task needs joining.
     ///
     /// # Errors
-    /// Reports failure to send the final protocol controls. Dropping the
-    /// owner after cancellation still closes the socket.
+    /// Reports failure to send final protocol controls, failure to receive a
+    /// normal peer Close, or an earlier ambiguous subscription control.
     pub async fn shutdown(&mut self) -> Result<(), MarketStreamError> {
-        let Some(driver) = self.driver.as_mut() else {
-            return Ok(());
-        };
-        let result = driver.shutdown().await;
-        self.driver = None;
-        result
+        // An already-dispatched request still owns its response. A request
+        // that has not passed the transport's dispatch boundary may no longer
+        // send solely because shutdown drives its retained future.
+        self.control_allowed.send_replace(false);
+        self.wait_control().await?;
+        if let Some(driver) = self.driver.as_mut() {
+            if let Err(error) = driver.begin_shutdown() {
+                self.retire(error);
+            }
+            while self.driver.is_some() {
+                if let Err(error) = self.drive_step().await {
+                    self.retire(error);
+                }
+            }
+        }
+        if let Some(error) = self.terminal.take() {
+            return Err(error);
+        }
+        if let Some(operation) = self.uncertain_control {
+            return Err(MarketStreamError::ControlUncertain { operation });
+        }
+        Ok(())
     }
 }
 
@@ -828,6 +1064,7 @@ mod tests {
         let lease = Lease::reserve(&endpoint, "synthetic-fixture-key").expect("fixture lease");
         Driver {
             wire: WebSocket::fixture(socket),
+            control_allowed: watch::Sender::new(true),
             mqtt: mqtt::Decoder::new(),
             fragmented: false,
             closing: false,
@@ -837,6 +1074,7 @@ mod tests {
                 control_queued: false,
             },
             control_deadline: None,
+            close_deadline: None,
             qos2_pending: BTreeSet::new(),
             lease,
         }
@@ -904,8 +1142,11 @@ mod tests {
         let mut stream = MarketStream {
             client,
             session,
+            control_allowed: driver.control_allowed.clone(),
             driver: Some(driver),
             terminal: None,
+            pending_control: None,
+            uncertain_control: None,
             accepted: 3,
             delivered: 0,
             queue,
@@ -953,5 +1194,34 @@ mod tests {
             assert!(matches!(next.event, MarketStreamEvent::Echo));
         }
         assert_eq!(stream.diagnostics().queued, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_peer_close_times_out_after_the_local_controls_are_written() {
+        let (socket, mut peer) = tokio::io::duplex(1024);
+        let mut driver = fixture_driver(socket);
+        driver.begin_shutdown().expect("begin fixture shutdown");
+        let mut waiting = Box::pin(driver.next_record(1));
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        let mut frames = [0; 16];
+        peer.read_exact(&mut frames)
+            .await
+            .expect("local disconnect and Close");
+        assert_eq!(frames[0], 0x82);
+        assert_eq!([frames[6] ^ frames[2], frames[7] ^ frames[3]], [0xe0, 0]);
+        assert_eq!(frames[8], 0x88);
+        assert_eq!([frames[14] ^ frames[10], frames[15] ^ frames[11]], [3, 232]);
+        tokio::time::advance(
+            CONTROL_TIMEOUT
+                .checked_sub(Duration::from_secs(1))
+                .expect("fixture timeout is at least one second"),
+        )
+        .await;
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(matches!(
+            waiting.await,
+            Err(MarketStreamError::CloseTimeout)
+        ));
     }
 }

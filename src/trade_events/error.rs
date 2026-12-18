@@ -82,6 +82,12 @@ pub enum TradeEventError {
         request_id: Option<VenueMessage>,
         /// Documented retry timing, if supplied.
         retry_after: Option<Duration>,
+        /// Request ID observed separately in final trailers, if supplied.
+        /// Boxed to keep the error enum compact when both header and body
+        /// evidence are also present.
+        trailer_request_id: Option<Box<VenueMessage>>,
+        /// Provider retry timing separately observed in final trailers.
+        trailer_retry_after: Option<Duration>,
         /// Provider error code, if a readable JSON response supplied it.
         provider_code: Option<VenueMessage>,
         /// Redacted provider error message, if supplied.
@@ -105,10 +111,31 @@ pub enum TradeEventError {
         status: u32,
         /// Redacted gRPC message if supplied.
         message: Option<VenueMessage>,
+        /// Observed HTTP response status.
+        http_status: u16,
+        /// Request ID from the initial HTTP response headers, if supplied.
+        request_id: Option<VenueMessage>,
+        /// Provider retry timing from the initial HTTP response headers.
+        retry_after: Option<Duration>,
+        /// Request ID observed separately in final trailers, if supplied.
+        trailer_request_id: Option<VenueMessage>,
+        /// Provider retry timing separately observed in final trailers.
+        trailer_retry_after: Option<Duration>,
     },
     /// gRPC transport ended without required final status evidence.
     #[error("trade-event gRPC status trailer missing or malformed")]
-    MissingGrpcStatus,
+    MissingGrpcStatus {
+        /// Observed HTTP response status.
+        http_status: u16,
+        /// Request ID from the initial HTTP response headers, if supplied.
+        request_id: Option<VenueMessage>,
+        /// Provider retry timing from the initial HTTP response headers.
+        retry_after: Option<Duration>,
+        /// Request ID observed separately in final trailers, if supplied.
+        trailer_request_id: Option<VenueMessage>,
+        /// Provider retry timing separately observed in final trailers.
+        trailer_retry_after: Option<Duration>,
+    },
     /// gRPC record is compressed using an unsupported encoding.
     #[error("compressed trade-event gRPC messages are unsupported")]
     Compression,
@@ -130,12 +157,16 @@ pub enum TradeEventError {
         code: Option<u32>,
         /// SSE event name when supplied, redacted by default.
         event: Option<VenueMessage>,
+        /// Independently decoded correlation evidence from the event envelope.
+        metadata: Option<Box<TradeEventMetadata>>,
     },
     /// The response record was malformed.
     #[error("malformed trade-event field: {field}")]
     Malformed {
         /// Safe protocol field name, not its value.
         field: &'static str,
+        /// Independently decoded envelope fields, if an envelope was available.
+        metadata: Option<Box<TradeEventMetadata>>,
     },
     /// Received order account did not match any requested account.
     #[error("trade-event order account did not match subscription")]

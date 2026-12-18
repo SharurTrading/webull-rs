@@ -53,6 +53,16 @@ payload, with standard LF, CRLF, and bare CR framing and fragmented transport
 chunks. gRPC processing retains message boundaries across HTTP/2 frames and
 verifies the final gRPC status trailer. Provider controls, status codes, HTTP
 request IDs, retry timing, and redacted error evidence are explicit outcomes.
+Malformed and unknown event errors retain independently validated metadata from
+a decoded envelope, including any explicitly supplied numeric event type.
+A trailers-only gRPC status retains the observed HTTP status, header
+request ID and retry timing, and applies the retry cooldown when those headers
+arrive. The AU reference does not specify additional gRPC trailer fields. If
+the server supplies a request ID or `Retry-After` in final trailers, the client
+retains those observations separately from initial headers and applies the
+trailer cooldown when the trailers are received. This also applies to final
+trailers received while reading a non-success HTTP response; the original HTTP
+status and body decoding outcome are preserved.
 
 ## Ownership and continuity
 
@@ -106,7 +116,11 @@ Synthetic local HTTP/2 fixtures independently pin exact SDK-derived signature
 vectors and request paths/bodies for both channels, nested JSON and protobuf
 framing, ordered generation delivery, control and gRPC trailer failures,
 cross-channel application-key leasing, header-time retry cooldown and
-cancellation while the HTTP error body stalls. A capturing tracing subscriber
+cancellation while the HTTP error body stalls. They also cover retained
+envelope metadata after a malformed or unknown event, the cooldown and
+correlation evidence of a trailers-only gRPC status, and independent evidence
+in initial response headers and final trailers on HTTP 200 and HTTP 429. A
+capturing tracing subscriber
 fixture sends a peer GOAWAY carrying synthetic sensitive debug bytes and
 verifies no H2 trace reaches the consumer. No live trade-event subscriptions
 or execution operations are included in normal tests. The separately

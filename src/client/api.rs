@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use http::Method;
 use parking_lot::Mutex;
 use secrecy::{ExposeSecret, SecretString};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -59,7 +59,10 @@ pub(crate) struct ProductAuthorization {
 
 enum RequestAuthority<'a, 'state> {
     Authentication(Option<&'a AuthenticationAttempt<'state>>),
-    Product(Arc<ProductAuthorization>),
+    Product {
+        authorization: Arc<ProductAuthorization>,
+        stream_control_allowed: Option<&'a watch::Receiver<bool>>,
+    },
 }
 
 /// Route metadata selected by the owning product module. It is never exposed
@@ -695,6 +698,36 @@ impl Client {
         state.pending_existing.clone()
     }
 
+    fn check_request_authority(&self, authority: &RequestAuthority<'_, '_>) -> Result<(), Error> {
+        match authority {
+            RequestAuthority::Authentication(attempt) => {
+                if attempt.is_some_and(AuthenticationAttempt::is_superseded) {
+                    Err(Error::AuthenticationSuperseded { token: None })
+                } else {
+                    Ok(())
+                }
+            }
+            RequestAuthority::Product {
+                authorization,
+                stream_control_allowed,
+            } => {
+                if stream_control_allowed.is_some_and(|allowed| !*allowed.borrow()) {
+                    return Err(Error::StreamGenerationClosed);
+                }
+                let state = self.token_state.lock();
+                if state
+                    .authorized
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, authorization))
+                {
+                    Ok(())
+                } else {
+                    Err(Error::AuthenticationRequired)
+                }
+            }
+        }
+    }
+
     async fn send_signed(
         &self,
         request: SignedRequest<'_>,
@@ -709,29 +742,9 @@ impl Client {
         let deadline = operation_deadline.map_or(deadline, |operation| deadline.min(operation));
         let attempt = match &authority {
             RequestAuthority::Authentication(attempt) => *attempt,
-            RequestAuthority::Product(_) => None,
+            RequestAuthority::Product { .. } => None,
         };
-        let check_authority = || match &authority {
-            RequestAuthority::Authentication(attempt) => {
-                if attempt.is_some_and(AuthenticationAttempt::is_superseded) {
-                    Err(Error::AuthenticationSuperseded { token: None })
-                } else {
-                    Ok(())
-                }
-            }
-            RequestAuthority::Product(authorization) => {
-                let state = self.token_state.lock();
-                if state
-                    .authorized
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, authorization))
-                {
-                    Ok(())
-                } else {
-                    Err(Error::AuthenticationRequired)
-                }
-            }
-        };
+        let check_authority = || self.check_request_authority(&authority);
         check_authority()?;
         let admission = acquire_admission(&self.rate_limiter, request.admission, deadline);
         let permit = if let Some(attempt) = attempt {
@@ -741,6 +754,18 @@ impl Client {
                     return Err(Error::AuthenticationSuperseded { token: None });
                 }
             }
+        } else if let RequestAuthority::Product {
+            stream_control_allowed: Some(allowed),
+            ..
+        } = &authority
+        {
+            let mut allowed = (*allowed).clone();
+            tokio::select! {
+                result = admission => result,
+                _ = allowed.wait_for(|allowed| !*allowed) => {
+                    return Err(Error::StreamGenerationClosed);
+                }
+            }
         } else {
             admission.await
         };
@@ -748,7 +773,7 @@ impl Client {
         let permit = permit.map_err(|refused| rate_limit_error(request.operation, refused))?;
         let token = match &authority {
             RequestAuthority::Authentication(_) => self.active_token()?,
-            RequestAuthority::Product(authorization) => {
+            RequestAuthority::Product { authorization, .. } => {
                 let token = authorization.token.clone();
                 if let Some(token) = &token {
                     self.check_token_expiry(token)?;
@@ -841,8 +866,8 @@ impl Client {
         self.stream_app_key()
     }
 
-    pub(crate) fn event_time(&self) -> jiff::Timestamp {
-        self.clock.now()
+    pub(crate) fn event_clock(&self) -> Arc<dyn Clock> {
+        Arc::clone(&self.clock)
     }
 
     pub(crate) fn event_headers(
@@ -924,9 +949,16 @@ impl Client {
         decoder: impl FnOnce(&'static str, &[u8]) -> Result<T, Error>,
     ) -> Result<T, Error> {
         let authorization = self.product_authorization()?;
-        self.send_signed(request, None, RequestAuthority::Product(authorization))
-            .await?
-            .decode(decoder)
+        self.send_signed(
+            request,
+            None,
+            RequestAuthority::Product {
+                authorization,
+                stream_control_allowed: None,
+            },
+        )
+        .await?
+        .decode(decoder)
     }
 
     pub(crate) async fn market_data_get<T>(
@@ -1026,7 +1058,10 @@ impl Client {
                 body: Some(body),
             },
             None,
-            RequestAuthority::Product(authorization),
+            RequestAuthority::Product {
+                authorization,
+                stream_control_allowed: None,
+            },
         )
         .await
     }
@@ -1066,8 +1101,10 @@ impl Client {
         operation: &'static str,
         path: &'static str,
         body: Zeroizing<Vec<u8>>,
+        stream_control_allowed: &watch::Receiver<bool>,
     ) -> Result<(), Error> {
-        self.product_request(
+        let authorization = self.product_authorization()?;
+        self.send_signed(
             SignedRequest {
                 operation,
                 admission: AdmissionClass::Ordinary(RateLimitKind::MarketStreaming),
@@ -1079,9 +1116,14 @@ impl Client {
                 extra_headers: &[],
                 retain_failure_body: false,
             },
-            |_, _| Ok(()),
+            None,
+            RequestAuthority::Product {
+                authorization,
+                stream_control_allowed: Some(stream_control_allowed),
+            },
         )
-        .await
+        .await?
+        .decode(|_, _| Ok(()))
     }
 }
 

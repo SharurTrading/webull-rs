@@ -242,6 +242,7 @@ impl TradeEventStream {
             if self.confirmed {
                 return Err(TradeEventError::Malformed {
                     field: "duplicate subscription acknowledgement",
+                    metadata: Some(Box::new(decoded.metadata)),
                 });
             }
             self.confirmed = true;
@@ -284,6 +285,10 @@ impl TradeEventStream {
         let Some(transport) = self.transport.as_mut() else {
             return;
         };
+        let Some(lease) = self.lease.as_ref() else {
+            self.retire(TradeEventError::TransportInvariant);
+            return;
+        };
         match transport.next_chunk().await {
             Ok(Chunk::Data {
                 bytes,
@@ -300,7 +305,9 @@ impl TradeEventStream {
                 }
             }
             Ok(Chunk::End(trailers)) => {
-                let transport = Transport::end_error(self.channel, trailers.as_ref());
+                let transport = transport.end_error(self.channel, trailers.as_ref(), |delay| {
+                    lease.cooldown(delay);
+                });
                 let terminal = match self.parser.end() {
                     Ok(()) => transport,
                     Err(framing) => TradeEventError::FramingAtEnd {

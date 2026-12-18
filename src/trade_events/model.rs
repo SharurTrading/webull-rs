@@ -144,6 +144,8 @@ event_codes! {
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct TradeEventMetadata {
+    /// Numeric event type when the provider explicitly supplies it.
+    pub event_type: Option<u32>,
     /// Provider envelope correlation identifier.
     pub request_id: Option<VenueMessage>,
     /// Server-observed time in Unix milliseconds converted exactly.

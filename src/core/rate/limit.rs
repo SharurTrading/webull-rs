@@ -79,6 +79,7 @@ pub(super) const RATE_10_30: RateLimit = RateLimit::trusted(10, Duration::from_s
 pub(super) const RATE_15_1: RateLimit = RateLimit::trusted(15, Duration::from_secs(1));
 pub(super) const RATE_30_60: RateLimit = RateLimit::trusted(30, Duration::from_secs(60));
 pub(super) const RATE_40_2: RateLimit = RateLimit::trusted(40, Duration::from_secs(2));
+pub(super) const RATE_40_10: RateLimit = RateLimit::trusted(40, Duration::from_secs(10));
 pub(super) const RATE_60_60: RateLimit = RateLimit::trusted(60, Duration::from_secs(60));
 pub(super) const RATE_150_10: RateLimit = RateLimit::trusted(150, Duration::from_secs(10));
 pub(super) const RATE_300_60: RateLimit = RateLimit::trusted(300, Duration::from_secs(60));

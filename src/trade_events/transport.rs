@@ -28,7 +28,7 @@ use super::{
     protocol,
 };
 use crate::{
-    Client, Timestamp, VenueMessage,
+    Client, Clock, Timestamp, VenueMessage,
     core::{ConnectSocketError, connect_socket, wire},
     trading_account::AccountId,
 };
@@ -141,6 +141,58 @@ pub(super) struct Transport {
     driver: Driver,
     receive: Quiet<h2::RecvStream>,
     send: Quiet<h2::SendStream<Bytes>>,
+    response: ResponseEvidence,
+    clock: Arc<dyn Clock>,
+}
+
+struct ResponseEvidence {
+    status: u16,
+    request_id: Option<VenueMessage>,
+    retry_after: Option<Duration>,
+}
+
+impl ResponseEvidence {
+    fn observe(
+        status: u16,
+        headers: &HeaderMap,
+        now: Timestamp,
+        apply_cooldown: impl FnOnce(Duration),
+    ) -> Self {
+        let retry_after = retry_after(headers, now);
+        // Observe cooldown before interpreting any body or trailers-only gRPC
+        // status. Even HTTP 200 can end a subscription with a provider refusal.
+        if let Some(delay) = retry_after {
+            apply_cooldown(delay);
+        }
+        Self {
+            status,
+            request_id: request_id(headers),
+            retry_after,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TrailerEvidence {
+    request_id: Option<VenueMessage>,
+    retry_after: Option<Duration>,
+}
+
+impl TrailerEvidence {
+    fn observe(
+        trailers: Option<&HeaderMap>,
+        now: Timestamp,
+        apply_cooldown: impl FnOnce(Duration),
+    ) -> Self {
+        let evidence = trailers.map_or_else(Self::default, |headers| Self {
+            request_id: request_id(headers),
+            retry_after: retry_after(headers, now),
+        });
+        if let Some(delay) = evidence.retry_after {
+            apply_cooldown(delay);
+        }
+        evidence
+    }
 }
 
 async fn socket(client: &Client, endpoint: &TradeEventEndpoint) -> Result<Box<dyn Socket>> {
@@ -203,24 +255,40 @@ fn retry_after(headers: &HeaderMap, now: Timestamp) -> Option<Duration> {
     Duration::try_from(at.duration_since(now)).ok()
 }
 
-fn grpc_status(headers: &HeaderMap) -> Result<TradeEventError> {
+fn grpc_status(
+    headers: Option<&HeaderMap>,
+    response: ResponseEvidence,
+    trailers: TrailerEvidence,
+) -> TradeEventError {
     let status = headers
-        .get("grpc-status")
+        .and_then(|headers| headers.get("grpc-status"))
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<u32>().ok())
-        .ok_or(TradeEventError::MissingGrpcStatus)?;
+        .and_then(|value| value.parse::<u32>().ok());
+    let Some(status) = status else {
+        return TradeEventError::MissingGrpcStatus {
+            http_status: response.status,
+            request_id: response.request_id,
+            retry_after: response.retry_after,
+            trailer_request_id: trailers.request_id,
+            trailer_retry_after: trailers.retry_after,
+        };
+    };
     let message = headers
-        .get("grpc-message")
+        .and_then(|headers| headers.get("grpc-message"))
         .and_then(|value| value.to_str().ok())
         .map(|value| VenueMessage::new(value.to_owned()));
-    Ok(TradeEventError::GrpcStatus { status, message })
+    TradeEventError::GrpcStatus {
+        status,
+        message,
+        http_status: response.status,
+        request_id: response.request_id,
+        retry_after: response.retry_after,
+        trailer_request_id: trailers.request_id,
+        trailer_retry_after: trailers.retry_after,
+    }
 }
 
 fn validate_success(channel: TradeEventChannel, status: u16, headers: &HeaderMap) -> Result<()> {
-    // A final grpc-status can arrive in initial headers (trailers-only).
-    if channel == TradeEventChannel::Grpc && headers.contains_key("grpc-status") {
-        return Err(grpc_status(headers)?);
-    }
     let content = headers
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
@@ -280,7 +348,8 @@ impl Transport {
                 .map_err(|_| TradeEventError::ConnectionTimeout)??,
         );
         client.check_event_authority(&authority)?;
-        let timestamp = client.event_time();
+        let clock = client.event_clock();
+        let timestamp = clock.now();
         let signed_body = protocol::encode_request(channel, accounts, timestamp)?;
         let headers =
             client.event_headers(&signed_body, timestamp, channel == TradeEventChannel::Sse)?;
@@ -324,34 +393,31 @@ impl Transport {
             .map_err(|_| TradeEventError::HeadersTimeout)??;
         let (parts, receive) = quiet(|| response.into_parts());
         let status = parts.status.as_u16();
+        let response =
+            ResponseEvidence::observe(status, &parts.headers, clock.now(), &apply_cooldown);
         let mut transport = Self {
             driver,
             receive: Quiet::new(receive),
             send,
+            response,
+            clock,
         };
         if status != 200 {
-            let request_id = request_id(&parts.headers);
-            let retry_after = retry_after(&parts.headers, client.event_time());
-            // Provider cooldown applies as soon as the rejection headers are
-            // observed, even if the caller cancels while its body is stalled.
-            if let Some(delay) = retry_after {
-                apply_cooldown(delay);
-            }
-            let (provider_code, message, body_complete) = transport.read_failure_body().await;
-            return Err(TradeEventError::Http {
-                status,
-                request_id,
-                retry_after,
-                provider_code,
-                message,
-                body_complete,
-            });
+            return Err(transport.http_failure(apply_cooldown).await);
+        }
+        // A final grpc-status can arrive in initial headers (trailers-only).
+        if channel == TradeEventChannel::Grpc && parts.headers.contains_key("grpc-status") {
+            return Err(grpc_status(
+                Some(&parts.headers),
+                transport.response,
+                TrailerEvidence::default(),
+            ));
         }
         validate_success(channel, status, &parts.headers)?;
         Ok(transport)
     }
 
-    async fn read_failure_body(&mut self) -> (Option<VenueMessage>, Option<VenueMessage>, bool) {
+    async fn http_failure(&mut self, apply_cooldown: impl FnOnce(Duration)) -> TradeEventError {
         let operation = async {
             let mut body = Zeroizing::new(Vec::new());
             loop {
@@ -372,25 +438,41 @@ impl Transport {
                             return Err(error);
                         }
                     }
-                    Chunk::End(_) => return Ok(body),
+                    Chunk::End(trailers) => {
+                        let evidence = TrailerEvidence::observe(
+                            trailers.as_ref(),
+                            self.clock.now(),
+                            apply_cooldown,
+                        );
+                        return Ok((body, evidence));
+                    }
                 }
             }
         };
-        let Ok(Ok(body)): std::result::Result<Result<Zeroizing<Vec<u8>>>, _> =
-            timeout(ERROR_BODY_TIMEOUT, operation).await
-        else {
-            return (None, None, false);
+        let (body, trailers) = match timeout(ERROR_BODY_TIMEOUT, operation).await {
+            Ok(Ok((body, trailers))) => (Some(body), trailers),
+            _ => (None, TrailerEvidence::default()),
         };
-        let parsed = serde_json::from_slice::<wire::Object<ErrorBody>>(&body)
-            .ok()
+        let parsed = body
+            .as_ref()
+            .and_then(|body| serde_json::from_slice::<wire::Object<ErrorBody>>(body).ok())
             .map(|object| object.0);
-        parsed.map_or((None, None, true), |body| {
+        let (provider_code, message) = parsed.map_or((None, None), |body| {
             (
                 body.error_code.map(SecretText::into_message),
                 body.message.map(SecretText::into_message),
-                true,
             )
-        })
+        });
+        TradeEventError::Http {
+            status: self.response.status,
+            request_id: self.response.request_id.take(),
+            retry_after: self.response.retry_after,
+            trailer_request_id: trailers.request_id.map(Box::new),
+            trailer_retry_after: trailers.retry_after,
+            provider_code,
+            message,
+            body_complete: body.is_some(),
+        }
     }
 
     pub(super) async fn next_chunk(&mut self) -> Result<Chunk> {
@@ -431,15 +513,23 @@ impl Transport {
     }
 
     pub(super) fn end_error(
+        &mut self,
         channel: TradeEventChannel,
         trailers: Option<&HeaderMap>,
+        apply_cooldown: impl FnOnce(Duration),
     ) -> TradeEventError {
         match channel {
             TradeEventChannel::Sse => TradeEventError::StreamEnded,
-            TradeEventChannel::Grpc => trailers
-                .map_or(TradeEventError::MissingGrpcStatus, |headers| {
-                    grpc_status(headers).unwrap_or_else(|error| error)
-                }),
+            TradeEventChannel::Grpc => {
+                let trailer_evidence =
+                    TrailerEvidence::observe(trailers, self.clock.now(), apply_cooldown);
+                let response = ResponseEvidence {
+                    status: self.response.status,
+                    request_id: self.response.request_id.take(),
+                    retry_after: self.response.retry_after,
+                };
+                grpc_status(trailers, response, trailer_evidence)
+            }
         }
     }
 

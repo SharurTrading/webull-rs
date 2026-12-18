@@ -43,6 +43,19 @@ subscriptions, or infer sequence continuity. The MQTT session ID identifies
 that generation; its local record counter measures accepted ingress progress,
 not a provider sequence number.
 
+Only one signed subscription control may be outstanding on a generation.
+Canceling the caller's future retains its original HTTP exchange and outcome.
+`next_event` continues to drive that exchange while delivering market records.
+Call `MarketStream::resolve_control` to retrieve the retained result with its
+operation and session ID. Until it is observed, further controls return
+`ControlPending` before sending. An ambiguous HTTP result, including a timeout
+after dispatch or an unknown server error, seals that generation against new
+controls and preserves the underlying error. The caller may still drain its
+records and shut it down. Only documented definitive rejection evidence or a
+proven unsent refusal permits further controls. Socket closure or a shutdown
+request revokes unsent control authority and refunds uncommitted rate admission.
+Already-dispatched controls retain their HTTP result even if the socket is lost.
+
 Every accepted record is retained in source order. The queue is not capacity
 limited, and diagnostics report its depth, oldest-item age, accepted count and
 delivered count. A terminal failure is explicit after the accepted prefix
@@ -58,6 +71,14 @@ PINGRESP. These timers are client policy within the 60-second advertised MQTT
 keepalive, not an inferred provider outage threshold. Silence without a
 failed heartbeat does not itself prove disconnect.
 
+`MarketStream::shutdown` completes any retained signed control, then sends MQTT
+DISCONNECT and a WebSocket Close. It waits up to 30 seconds for the peer's
+Close after the controls are sent, retaining market records that arrive before
+the peer's Close and delivering them through `next_event`. A valid peer Close
+without a status code remains distinct from abrupt transport loss. An incomplete
+closing handshake or an earlier unresolved ambiguous subscription is reported
+as a typed error. A retained control outcome remains available after shutdown.
+
 The protobuf messages follow the AU documented field tags. Financial strings
 are parsed with exact `Decimal` conversion; invalid present values and missing
 required identities fail explicitly. The official Python SDK explains the
@@ -72,7 +93,9 @@ Synthetic local fixtures exercise WebSocket negotiation, MQTT CONNECT and
 CONNACK, signed subscription/unsubscription bodies, fragmented frames,
 WebSocket control interleaving, MQTT QoS acknowledgements, buffered delivery
 and orderly shutdown, malformed precise values, explicit heartbeat timeout
-using controlled time, and connection-limit cooldown. On 2026-12-18 the AU
+using controlled time, canceled signed controls and late result attribution,
+control refusal after ambiguity or closure, and connection-limit cooldown.
+On 2026-12-18 the AU
 read-only probe observed quote, snapshot and tick events and successfully
 unsubscribed, drained and shut down its streaming connection.
 

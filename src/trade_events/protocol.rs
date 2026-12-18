@@ -20,7 +20,17 @@ const SUBSCRIBE_TYPE: u32 = 1;
 const SSE_REQUEST_LIMIT: usize = 1024 * 1024;
 
 fn malformed(field: &'static str) -> TradeEventError {
-    TradeEventError::Malformed { field }
+    TradeEventError::Malformed {
+        field,
+        metadata: None,
+    }
+}
+
+fn malformed_envelope(field: &'static str, metadata: TradeEventMetadata) -> TradeEventError {
+    TradeEventError::Malformed {
+        field,
+        metadata: Some(Box::new(metadata)),
+    }
 }
 
 pub(super) fn append(buffer: &mut Zeroizing<Vec<u8>>, value: &[u8]) -> Result<()> {
@@ -138,18 +148,21 @@ fn metadata(
     retry: Option<Duration>,
 ) -> Result<TradeEventMetadata> {
     let request_id = envelope.request_id.take().filter(|value| !value.is_empty());
-    if request_id
+    let invalid_request_id = request_id
         .as_ref()
-        .is_some_and(|value| !value.as_str().bytes().all(|byte| byte.is_ascii_graphic()))
-    {
-        return Err(malformed("requestId"));
-    }
-    Ok(TradeEventMetadata {
-        request_id: request_id.map(SecretText::into_message),
-        timestamp: envelope
-            .timestamp
-            .map(|value| Timestamp::from_millisecond(value).map_err(|_| malformed("timestamp")))
-            .transpose()?,
+        .is_some_and(|value| !value.as_str().bytes().all(|byte| byte.is_ascii_graphic()));
+    let timestamp = envelope
+        .timestamp
+        .map(Timestamp::from_millisecond)
+        .transpose();
+    let invalid_timestamp = timestamp.is_err();
+    // A malformed metadata field must not erase independently valid evidence.
+    let metadata = TradeEventMetadata {
+        event_type: envelope.event_type,
+        request_id: request_id
+            .filter(|_| !invalid_request_id)
+            .map(SecretText::into_message),
+        timestamp: timestamp.ok().flatten(),
         subscribe_type: envelope.subscribe_type,
         content_type: envelope
             .content_type
@@ -158,16 +171,17 @@ fn metadata(
             .map(SecretText::into_message),
         sse_id: id.map(SecretText::into_message),
         sse_retry: retry,
-    })
+    };
+    if invalid_request_id {
+        return Err(malformed_envelope("requestId", metadata));
+    }
+    if invalid_timestamp {
+        return Err(malformed_envelope("timestamp", metadata));
+    }
+    Ok(metadata)
 }
 
-fn interpret(
-    mut envelope: Envelope,
-    kind: u32,
-    id: Option<SecretText>,
-    retry: Option<Duration>,
-) -> Result<Decoded> {
-    let metadata = metadata(&mut envelope, id, retry)?;
+fn interpret(mut envelope: Envelope, kind: u32, metadata: TradeEventMetadata) -> Result<Decoded> {
     let payload = envelope.payload.take().unwrap_or_default();
     let content_type = metadata
         .content_type
@@ -176,17 +190,15 @@ fn interpret(
     let event = match kind {
         0 => {
             if metadata.subscribe_type != Some(SUBSCRIBE_TYPE) {
-                return Err(malformed("subscribeType"));
+                return Err(malformed_envelope("subscribeType", metadata));
             }
             let duration = if payload.is_empty() {
                 None
             } else {
-                Some(Duration::from_millis(
-                    payload
-                        .as_str()
-                        .parse::<u64>()
-                        .map_err(|_| malformed("subscription duration"))?,
-                ))
+                let Ok(millis) = payload.as_str().parse::<u64>() else {
+                    return Err(malformed_envelope("subscription duration", metadata));
+                };
+                Some(Duration::from_millis(millis))
             };
             TradeEvent::SubscriptionAccepted { duration }
         }
@@ -208,23 +220,26 @@ fn interpret(
         }
         ORDER_EVENT => {
             if metadata.subscribe_type != Some(SUBSCRIBE_TYPE) {
-                return Err(malformed("subscribeType"));
+                return Err(malformed_envelope("subscribeType", metadata));
             }
             if content_type != Some("application/json")
                 || metadata.timestamp.is_none()
                 || metadata.request_id.is_none()
             {
-                return Err(malformed("order envelope"));
+                return Err(malformed_envelope("order envelope", metadata));
             }
-            let wire::Object(order) =
+            let Ok(wire::Object(order)) =
                 serde_json::from_str::<wire::Object<TradeEventOrder>>(payload.as_str())
-                    .map_err(|_| malformed("order payload"))?;
+            else {
+                return Err(malformed_envelope("order payload", metadata));
+            };
             TradeEvent::Order(Box::new(order))
         }
         _ => {
             return Err(TradeEventError::UnknownEvent {
                 code: Some(kind),
                 event: None,
+                metadata: Some(Box::new(metadata)),
             });
         }
     };
@@ -326,7 +341,8 @@ fn grpc_envelope(mut input: &[u8]) -> Result<Decoded> {
     }
     // Proto3 defines an omitted enum field as zero (SubscribeSuccess).
     let kind = envelope.event_type.unwrap_or(0);
-    interpret(envelope, kind, None, None)
+    let metadata = metadata(&mut envelope, None, None)?;
+    interpret(envelope, kind, metadata)
 }
 
 pub(super) struct GrpcDecoder {
@@ -383,38 +399,49 @@ fn frame_data(frame: SseFrame) -> Result<Option<Decoded>> {
         }
         return Ok(None);
     }
-    let event = frame.event.ok_or_else(|| malformed("SSE event"))?;
-    let wire::Object(envelope) = serde_json::from_slice::<wire::Object<Envelope>>(&frame.data)
+    let wire::Object(mut envelope) = serde_json::from_slice::<wire::Object<Envelope>>(&frame.data)
         .map_err(|_| malformed("SSE JSON envelope"))?;
+    let metadata = metadata(&mut envelope, frame.id, frame.retry)?;
+    let Some(event) = frame.event else {
+        return Err(malformed_envelope("SSE event", metadata));
+    };
     let kind = match event.as_str() {
         "subscribeSuccess" => 0,
         "ping" => 1,
         "authError" => 2,
         "numOfConnExceed" => 3,
         "subscribeExpired" => 4,
-        "event" => envelope.event_type.ok_or_else(|| malformed("eventType"))?,
+        "event" => {
+            let Some(kind) = envelope.event_type else {
+                return Err(malformed_envelope("eventType", metadata));
+            };
+            kind
+        }
         _ => {
             return Err(TradeEventError::UnknownEvent {
                 code: envelope.event_type,
                 event: Some(event.into_message()),
+                metadata: Some(Box::new(metadata)),
             });
         }
     };
     if event.as_str() != "event" && envelope.event_type.is_some_and(|value| value != kind) {
-        return Err(malformed("SSE eventType"));
+        return Err(malformed_envelope("SSE eventType", metadata));
     }
     if event.as_str() == "event" && kind != ORDER_EVENT {
         return Err(TradeEventError::UnknownEvent {
             code: Some(kind),
             event: Some(event.into_message()),
+            metadata: Some(Box::new(metadata)),
         });
     }
-    interpret(envelope, kind, frame.id, frame.retry).map(Some)
+    interpret(envelope, kind, metadata).map(Some)
 }
 
 fn heartbeat_comment() -> Decoded {
     Decoded {
         metadata: TradeEventMetadata {
+            event_type: None,
             request_id: None,
             timestamp: None,
             subscribe_type: None,
@@ -611,7 +638,19 @@ mod tests {
             let Err(error) = parser.next() else {
                 panic!("malformed record accepted");
             };
-            assert!(matches!(&error,TradeEventError::Malformed{field} if *field==expected));
+            assert!(matches!(&error,TradeEventError::Malformed{field,..} if *field==expected));
+            if expected == "requestId" {
+                let TradeEventError::Malformed {
+                    metadata: Some(metadata),
+                    ..
+                } = &error
+                else {
+                    panic!("valid envelope evidence was discarded");
+                };
+                assert!(metadata.request_id.is_none());
+                assert_eq!(metadata.timestamp.map(Timestamp::as_millisecond), Some(123));
+                assert_eq!(metadata.subscribe_type, Some(1));
+            }
             assert!(!format!("{error:?}").contains("synthetic-sensitive-body"));
         }
         let mut parser = Parser::new(TradeEventChannel::Sse);
@@ -620,7 +659,7 @@ mod tests {
             panic!("unknown record accepted");
         };
         assert!(
-            matches!(&error,TradeEventError::UnknownEvent{code:Some(5000),event:Some(name)} if name.expose_sensitive_text()=="synthetic-sensitive-unknown")
+            matches!(&error,TradeEventError::UnknownEvent{code:Some(5000),event:Some(name),..} if name.expose_sensitive_text()=="synthetic-sensitive-unknown")
         );
         assert!(!format!("{error:?}").contains("synthetic-sensitive"));
     }

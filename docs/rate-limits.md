@@ -53,6 +53,24 @@ Production fallback values are 60/60s instruments, 10/30s account list,
 2/2s balance and positions, 150/10s preview, and 60/60s streaming subscriptions.
 Batch order products remain outside AU scope.
 
+The regional trading overviews also publish the following production budgets.
+The table uses the US fallback only for HK's unlisted stock-instrument route.
+These budgets describe deployment infrastructure; see the AU product scope for
+implemented bindings.
+
+| Region | Instruments | Account list | Balance and positions (each) | Order preview |
+| --- | --- | --- | --- | --- |
+| US | 60/60s | 10/30s | 2/2s | 150/10s |
+| HK | 60/60s (fallback) | 60/60s | 60/60s | 40/10s |
+| JP, SG, ZA, EU | 10/30s | 10/30s | 2/2s | 150/10s |
+| TH, AU, MY, UK, BR, MX | 60/60s | 10/30s | 10/30s | 15/1s |
+
+The EU stock-instruments overview publishes 10/30s, while its dedicated
+rate-limits page publishes 60/60s for production. The client conservatively
+uses 10/30s. The same dedicated page publishes 10/30s for account discovery in
+both test and production; EU test uses that budget alongside the 30/60s
+documented for the other product categories.
+
 ## Rolling-window semantics
 
 Each category carries a `RateLimit` of the form `N/Ts`: at most `N` admitted
@@ -294,7 +312,7 @@ policy for gaps rather than attempting to mirror every endpoint:
   Skills rate tables supply `10/30s` for SG, TH, AU, MY, UK, BR, and MX. HK, JP,
   and ZA have no published token create/check limit on the reviewed pages and
   use the US `10/10s` auth fallback (`*`) under the US fallback policy.
-- **EU uses its dedicated rate-limits page over its overviews.** The dedicated
+- **EU market data and order mutation use its dedicated rate-limits page.** The dedicated
   page gives `60/60s` market data and `150/10s` order mutation; the EU
   market-data overview and data API state `300/60s` market data, and the EU
   trade API overview states `600/60s` place/replace/cancel. The dedicated page

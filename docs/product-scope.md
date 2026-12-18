@@ -142,6 +142,14 @@ Other market-data modules or permissions are not listed by the current AU
 Market Data API Overview and are outside this product scope unless reviewed and
 added here.
 
+The AU changelog entries dated 2026-06-27 and 2026-09-12 and their linked
+AU-hosted API references describe 37 watchlist, screener, and fundamentals
+endpoints. The AU Market Data Overview omits those groups, and the Data API
+guide identifies the overview as the full endpoint list. This conflicting
+availability evidence is tracked in
+[issue #5](https://github.com/SharurTrading/webull-rs/issues/5). Review actual AU
+product availability and permissions before extending the bindings or claims.
+
 ## Out of scope
 
 The following remain out of scope until official AU product pages and/or the AU
@@ -162,6 +170,9 @@ changelog list them and this document is updated in a reviewed change:
 Out-of-scope products must not be exposed through generic endpoint escape
 hatches, fixtures, or documentation claims. The region-generic endpoint and
 rate infrastructure does not make an unlisted product part of AU scope.
+Future product families are tracked in
+[issue #4](https://github.com/SharurTrading/webull-rs/issues/4) and will be
+reviewed as Webull AU documents their availability.
 
 ## Changelog review
 

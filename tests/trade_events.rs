@@ -297,6 +297,10 @@ async fn sse_orders_preserve_fragmentation_prefix_terminal_and_cross_channel_lea
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one fixture tests exact gRPC framing, accepted events, and independent HTTP header and trailer evidence"
+)]
 async fn grpc_signs_unframed_protobuf_and_retains_status_trailers_after_orders() {
     let http = MockServer::start_async().await;
     let client = client(&http, "synthetic-grpc-key").await;
@@ -318,7 +322,18 @@ async fn grpc_signs_unframed_protobuf_and_retains_status_trailers_after_orders()
             &body[5..],
             b"\x08\x01\x10\x80\xd0\x95\xff\xbc\x31\x2a\x09account-1"
         );
-        let mut stream = approve_response(&mut response, "application/grpc");
+        let mut stream = response
+            .send_response(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("x-request-id", "initial-grpc-request")
+                    .header("retry-after", "1")
+                    .body(())
+                    .expect("fixture initial response"),
+                false,
+            )
+            .expect("fixture initial response");
         let mut frames = grpc_message(0, "30000", false);
         frames.extend(grpc_message(1, "", false));
         frames.extend(grpc_message(
@@ -334,6 +349,11 @@ async fn grpc_signs_unframed_protobuf_and_retains_status_trailers_after_orders()
             "grpc-message",
             http::HeaderValue::from_static("synthetic%20unavailable"),
         );
+        trailers.insert(
+            "x-request-id",
+            http::HeaderValue::from_static("final-grpc-request"),
+        );
+        trailers.insert("retry-after", http::HeaderValue::from_static("60"));
         stream
             .send_trailers(trailers)
             .unwrap_or_else(|error| panic!("fixture trailers: {error}"));
@@ -385,10 +405,23 @@ async fn grpc_signs_unframed_protobuf_and_retains_status_trailers_after_orders()
             &error,
             TradeEventError::GrpcStatus {
                 status: 14,
-                message: Some(_)
-            }
+                message: Some(_),
+                http_status: 200,
+                request_id: Some(header_id),
+                retry_after: Some(header_delay),
+                trailer_request_id: Some(trailer_id),
+                trailer_retry_after: Some(trailer_delay),
+            } if header_id.expose_sensitive_text() == "initial-grpc-request"
+                && trailer_id.expose_sensitive_text() == "final-grpc-request"
+                && *header_delay == Duration::from_secs(1)
+                && *trailer_delay == Duration::from_secs(60)
         ));
         assert!(!format!("{error:?}").contains("synthetic%20unavailable"));
+        assert!(!format!("{error:?}").contains("initial-grpc-request"));
+        assert!(!format!("{error:?}").contains("final-grpc-request"));
+        assert!(
+            matches!(client.subscribe_trade_events_at(TradeEventChannel::Sse,&[account()],&endpoint).await,Err(TradeEventError::Cooldown{retry_after}) if retry_after>Duration::from_secs(1)&&retry_after<=Duration::from_secs(60))
+        );
     };
     tokio::join!(fixture, session);
 }
@@ -434,6 +467,240 @@ async fn http_retry_after_and_provider_code_apply_across_channels() {
         assert!(!format!("{error:?}").contains("synthetic provider message"));
         assert!(
             matches!(client.clone().subscribe_trade_events_at(TradeEventChannel::Grpc,&[account()],&endpoint).await,Err(TradeEventError::Cooldown{retry_after}) if retry_after>Duration::ZERO&&retry_after<=Duration::from_secs(60))
+        );
+    };
+    tokio::join!(fixture, session);
+}
+
+#[tokio::test]
+async fn grpc_http_failure_preserves_final_trailer_cooldown() {
+    let http = MockServer::start_async().await;
+    let client = client(&http, "synthetic-grpc-http-failure-key").await;
+    let (listener, endpoint) = listener().await;
+    let fixture = async {
+        let (mut conn, _, _, mut response) = receive_request(&listener).await;
+        let mut stream = response
+            .send_response(
+                Response::builder()
+                    .status(429)
+                    .header("content-type", "application/json")
+                    .header("x-request-id", "http-initial-request")
+                    .header("retry-after", "1")
+                    .body(())
+                    .expect("fixture HTTP failure response"),
+                false,
+            )
+            .expect("fixture HTTP failure response");
+        send(
+            &mut stream,
+            Bytes::from_static(br#"{"error_code":"RATE_LIMIT","message":"synthetic quota"}"#),
+            false,
+        );
+        let mut trailers = HeaderMap::new();
+        trailers.insert(
+            "x-request-id",
+            http::HeaderValue::from_static("http-final-request"),
+        );
+        trailers.insert("retry-after", http::HeaderValue::from_static("60"));
+        stream
+            .send_trailers(trailers)
+            .expect("fixture failure trailers");
+        let _ = poll_fn(|context| conn.poll_closed(context)).await;
+    };
+    let session = async {
+        let Err(error) = client
+            .subscribe_trade_events_at(TradeEventChannel::Grpc, &[account()], &endpoint)
+            .await
+        else {
+            panic!("fixture HTTP 429 must reject");
+        };
+        assert!(matches!(&error, TradeEventError::Http {
+                status: 429,
+                retry_after: Some(delay),
+                provider_code: Some(code),
+                request_id: Some(id),
+                trailer_request_id: Some(trailer_id),
+                trailer_retry_after: Some(trailer_delay),
+                body_complete: true,
+                ..
+            } if *delay == Duration::from_secs(1)
+                && code.expose_sensitive_text() == "RATE_LIMIT"
+                && id.expose_sensitive_text() == "http-initial-request"
+                && trailer_id.expose_sensitive_text() == "http-final-request"
+                && *trailer_delay == Duration::from_secs(60)));
+        assert!(!format!("{error:?}").contains("synthetic quota"));
+        assert!(!format!("{error:?}").contains("http-initial-request"));
+        assert!(!format!("{error:?}").contains("http-final-request"));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_millis(100),client.subscribe_trade_events_at(TradeEventChannel::Sse,&[account()],&endpoint)).await,Ok(Err(TradeEventError::Cooldown{retry_after})) if retry_after>Duration::from_secs(1)&&retry_after<=Duration::from_secs(60))
+        );
+    };
+    tokio::join!(fixture, session);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "fixture verifies both event channels and both failure kinds preserve the same causal prefix and envelope evidence"
+)]
+async fn rejected_event_retains_envelope_metadata_after_accepted_prefix() {
+    for (channel, kind) in [
+        (TradeEventChannel::Sse, 1024),
+        (TradeEventChannel::Sse, 5000),
+        (TradeEventChannel::Grpc, 1024),
+        (TradeEventChannel::Grpc, 5000),
+    ] {
+        let http = MockServer::start_async().await;
+        let client = client(&http, "synthetic-event-evidence-key").await;
+        let (listener, endpoint) = listener().await;
+        let fixture = async {
+            let (mut conn, _, _, mut response) = receive_request(&listener).await;
+            let payload = order_payload("PLACE_FAILED", "FAILED", "account-1");
+            let (content_type, mut frames) = match channel {
+                TradeEventChannel::Sse => {
+                    let mut frames = sse_frame("subscribeSuccess", "30000", false);
+                    frames.extend(sse_frame("event", &payload, true));
+                    ("text/event-stream", frames)
+                }
+                TradeEventChannel::Grpc => {
+                    let mut frames = grpc_message(0, "30000", false);
+                    frames.extend(grpc_message(1024, &payload, true));
+                    ("application/grpc", frames)
+                }
+                _ => panic!("fixture channel"),
+            };
+            let rejected = match channel {
+                TradeEventChannel::Sse => {
+                    let envelope = serde_json::json!({
+                        "eventType": kind,
+                        "subscribeType": 1,
+                        "contentType": "application/json",
+                        "payload": "[]",
+                        "requestId": "rejected-request",
+                        "timestamp": 1_764_157_235_524_i64
+                    });
+                    format!("id:\ndata: {envelope}\nevent: event\n\n").into_bytes()
+                }
+                TradeEventChannel::Grpc => grpc_message(kind, "[]", true),
+                _ => panic!("fixture channel"),
+            };
+            frames.extend(rejected);
+            let mut stream = approve_response(&mut response, content_type);
+            send(&mut stream, frames, true);
+            let _ = poll_fn(|context| conn.poll_closed(context)).await;
+        };
+        let session = async {
+            let mut stream = client
+                .subscribe_trade_events_at(channel, &[account()], &endpoint)
+                .await
+                .expect("fixture subscription");
+            for sequence in 1..=2 {
+                let record = stream
+                    .next_event()
+                    .await
+                    .expect("accepted record")
+                    .expect("accepted prefix");
+                assert_eq!(record.sequence, sequence);
+            }
+            let error = stream.next_event().await.expect_err("rejected event");
+            assert!(!format!("{error:?}").contains("rejected-request"));
+            assert!(!format!("{error:?}").contains("stream-request-1"));
+            let metadata = match error {
+                TradeEventError::Malformed {
+                    field: "order payload",
+                    metadata: Some(metadata),
+                } if kind == 1024 => metadata,
+                TradeEventError::UnknownEvent {
+                    code: Some(5000),
+                    event,
+                    metadata: Some(metadata),
+                } if kind == 5000 => {
+                    assert_eq!(
+                        event
+                            .as_ref()
+                            .map(webull_client::VenueMessage::expose_sensitive_text),
+                        (channel == TradeEventChannel::Sse).then_some("event")
+                    );
+                    metadata
+                }
+                _ => panic!("rejected frame lost its failure classification or metadata"),
+            };
+            let expected_id = match channel {
+                TradeEventChannel::Sse => "rejected-request",
+                TradeEventChannel::Grpc => "stream-request-1",
+                _ => panic!("fixture channel"),
+            };
+            assert_eq!(
+                metadata
+                    .request_id
+                    .as_ref()
+                    .map(webull_client::VenueMessage::expose_sensitive_text),
+                Some(expected_id)
+            );
+            assert_eq!(
+                metadata.timestamp.map(Timestamp::as_millisecond),
+                Some(1_764_157_235_524)
+            );
+            assert_eq!(metadata.subscribe_type, Some(1));
+            assert_eq!(metadata.event_type, Some(kind));
+            assert_eq!(
+                metadata
+                    .content_type
+                    .as_ref()
+                    .map(webull_client::VenueMessage::expose_sensitive_text),
+                Some("application/json")
+            );
+            assert_eq!(stream.diagnostics().accepted, 2);
+            assert_eq!(stream.diagnostics().delivered, 2);
+            assert!(
+                stream
+                    .next_event()
+                    .await
+                    .expect("drained terminal")
+                    .is_none()
+            );
+        };
+        tokio::join!(fixture, session);
+    }
+}
+
+#[tokio::test]
+async fn grpc_trailers_only_response_applies_retry_cooldown() {
+    let http = MockServer::start_async().await;
+    let client = client(&http, "synthetic-grpc-trailers-only-key").await;
+    let (listener, endpoint) = listener().await;
+    let fixture = async {
+        let (mut conn, _, _, mut response) = receive_request(&listener).await;
+        response
+            .send_response(
+                Response::builder()
+                    .status(200)
+                    .header("content-type", "application/grpc")
+                    .header("grpc-status", "8")
+                    .header("grpc-message", "synthetic%20quota")
+                    .header("x-request-id", "grpc-request")
+                    .header("retry-after", "60")
+                    .body(())
+                    .expect("fixture trailers-only response"),
+                true,
+            )
+            .expect("fixture trailers-only response");
+        let _ = poll_fn(|context| conn.poll_closed(context)).await;
+    };
+    let session = async {
+        let Err(error) = client
+            .subscribe_trade_events_at(TradeEventChannel::Grpc, &[account()], &endpoint)
+            .await
+        else {
+            panic!("trailers-only status must be a terminal outcome");
+        };
+        assert!(
+            matches!(&error, TradeEventError::GrpcStatus { status: 8, http_status: 200, message: Some(message), request_id: Some(id), retry_after: Some(delay), trailer_request_id: None, trailer_retry_after: None } if message.expose_sensitive_text() == "synthetic%20quota" && id.expose_sensitive_text() == "grpc-request" && *delay == Duration::from_secs(60))
+        );
+        assert!(!format!("{error:?}").contains("synthetic%20quota"));
+        assert!(!format!("{error:?}").contains("grpc-request"));
+        assert!(
+            matches!(tokio::time::timeout(Duration::from_millis(100), client.subscribe_trade_events_at(TradeEventChannel::Sse,&[account()],&endpoint)).await,Ok(Err(TradeEventError::Cooldown{retry_after})) if retry_after>Duration::ZERO&&retry_after<=Duration::from_secs(60))
         );
     };
     tokio::join!(fixture, session);

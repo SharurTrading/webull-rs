@@ -15,7 +15,7 @@ use webull_client::{
     Client, Credentials, Decimal, Endpoints, Environment,
     market_data::{StockCategory, StockSymbol},
     market_stream::{
-        MarketStreamEndpoint, MarketStreamError, MarketStreamEvent, MarketSubscribe,
+        MarketStream, MarketStreamEndpoint, MarketStreamError, MarketStreamEvent, MarketSubscribe,
         MarketSubscription, StreamDataType,
     },
 };
@@ -170,6 +170,401 @@ async fn write_server(socket: &mut TcpStream, header: u8, payload: &[u8]) {
         .unwrap_or_else(|error| panic!("fixture send: {error}"));
 }
 
+async fn read_http(listener: &TcpListener) -> (TcpStream, String) {
+    let (mut socket, _) = listener.accept().await.expect("HTTP fixture accept");
+    let mut headers = Vec::new();
+    while !headers.ends_with(b"\r\n\r\n") {
+        headers.push(socket.read_u8().await.expect("HTTP fixture header"));
+    }
+    let headers = String::from_utf8(headers).expect("HTTP fixture UTF-8");
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().expect("fixture body length"))
+        })
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    socket
+        .read_exact(&mut body)
+        .await
+        .expect("HTTP fixture body");
+    (socket, headers)
+}
+
+async fn answer_http(socket: &mut TcpStream, status: &str, body: &str) {
+    socket
+        .write_all(
+            format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .expect("HTTP fixture response");
+}
+
+async fn canceled_dispatched_subscription() -> (TcpListener, MarketStream, TcpStream, TcpStream) {
+    let http = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("HTTP fixture");
+    let client = Client::builder(
+        Credentials::new("synthetic-key", "synthetic-secret").expect("fixture credentials"),
+        Endpoints::custom(&format!(
+            "http://{}",
+            http.local_addr().expect("fixture address")
+        ))
+        .expect("fixture endpoint"),
+    )
+    .build()
+    .expect("fixture client");
+    let (listener, endpoint) = listener().await;
+    let session = async {
+        client.authenticate().await.expect("fixture authentication");
+        client
+            .connect_market_stream_at(&endpoint)
+            .await
+            .expect("fixture stream")
+    };
+    let server = async {
+        let (mut request, headers) = read_http(&http).await;
+        assert!(headers.starts_with("GET /openapi/config "));
+        answer_http(&mut request, "200 OK", r#"{"token_check_enabled":false}"#).await;
+        server_upgrade(&listener, 0).await
+    };
+    let (mut stream, broker) = tokio::join!(session, server);
+    let request = MarketSubscribe::new(
+        MarketSubscription::new(
+            StockCategory::UsStock,
+            vec![StockSymbol::new("AAPL").expect("fixture symbol")],
+            vec![StreamDataType::Tick],
+        )
+        .expect("fixture selection"),
+        false,
+    );
+    let mut subscribe = Box::pin(stream.subscribe(&request));
+    let (delayed, headers) = tokio::select! {
+        request = read_http(&http) => request,
+        outcome = &mut subscribe => panic!("subscribe completed without fixture reply: {outcome:?}"),
+    };
+    assert!(headers.starts_with("POST /market-data/streaming/subscribe "));
+    drop(subscribe);
+    (http, stream, broker, delayed)
+}
+
+#[tokio::test]
+async fn canceled_sent_control_blocks_subsequent_controls_until_observed() {
+    let (http, mut stream, mut broker, mut delayed) = canceled_dispatched_subscription().await;
+    let mut subsequent = Box::pin(stream.unsubscribe_all());
+    assert!(matches!(
+        futures_util::poll!(subsequent.as_mut()),
+        std::task::Poll::Ready(Err(MarketStreamError::ControlPending {
+            operation: "market_stream_subscribe"
+        }))
+    ));
+    drop(subsequent);
+    // The late HTTP result and a market event belong to the original connection.
+    write_server(&mut broker, 0x82, &publish(0x30, "echo", None, &[])).await;
+    answer_http(&mut delayed, "200 OK", "").await;
+    let record = stream
+        .next_event()
+        .await
+        .expect("fixture event")
+        .expect("record");
+    assert!(matches!(record.event, MarketStreamEvent::Echo));
+    let outcome = stream
+        .resolve_control()
+        .await
+        .expect("resolve retained control")
+        .expect("control outcome");
+    assert_eq!(outcome.session_id, stream.session_id());
+    assert_eq!(outcome.operation, "market_stream_subscribe");
+    assert!(outcome.result.is_ok());
+    assert!(
+        stream
+            .resolve_control()
+            .await
+            .expect("no control remains")
+            .is_none()
+    );
+    let unsubscribe = async { stream.unsubscribe_all().await };
+    let reply = async {
+        let (mut socket, headers) = read_http(&http).await;
+        assert!(headers.starts_with("POST /market-data/streaming/unsubscribe "));
+        answer_http(&mut socket, "200 OK", "").await;
+    };
+    let (result, ()) = tokio::join!(unsubscribe, reply);
+    assert!(result.is_ok());
+}
+
+#[tokio::test]
+async fn dispatched_control_retains_late_http_result_after_tcp_loss_and_prefix() {
+    let (_http, mut stream, mut broker, mut delayed) = canceled_dispatched_subscription().await;
+    let session_id = stream.session_id().to_owned();
+    let mut packets = publish(0x30, "echo", None, &[]);
+    packets.extend(publish(0x30, "echo", None, &[]));
+    write_server(&mut broker, 0x82, &packets).await;
+    // A bare TCP EOF, without a WebSocket Close, while the already-sent
+    // subscription is still awaiting its independent HTTP response.
+    drop(broker);
+    for sequence in 1..=2 {
+        let record = stream
+            .next_event()
+            .await
+            .expect("fixture prefix")
+            .expect("record");
+        assert_eq!(record.session_id, session_id);
+        assert_eq!(record.sequence, sequence);
+        assert!(matches!(record.event, MarketStreamEvent::Echo));
+    }
+    assert!(matches!(
+        stream.next_event().await,
+        Err(MarketStreamError::TransportLost)
+    ));
+    assert_eq!(stream.diagnostics().accepted, 2);
+    assert_eq!(stream.diagnostics().delivered, 2);
+    let mut pending = Box::pin(stream.resolve_control());
+    assert!(futures_util::poll!(pending.as_mut()).is_pending());
+    drop(pending);
+    // The provider acknowledged the original operation after the socket
+    // failed. Retain both that HTTP evidence and the session interruption.
+    answer_http(&mut delayed, "200 OK", "").await;
+    let outcome = stream
+        .resolve_control()
+        .await
+        .expect("resolve original control")
+        .expect("control outcome");
+    assert_eq!(outcome.session_id, session_id);
+    assert_eq!(outcome.operation, "market_stream_subscribe");
+    assert!(matches!(
+        outcome.result,
+        Err(MarketStreamError::SubscriptionInterrupted {
+            operation: "market_stream_subscribe",
+            http_result: Ok(()),
+        })
+    ));
+    assert!(
+        stream
+            .resolve_control()
+            .await
+            .expect("outcome consumed")
+            .is_none()
+    );
+    assert!(
+        stream
+            .next_event()
+            .await
+            .expect("generation drained")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn peer_empty_close_is_distinct_from_tcp_eof_and_is_acknowledged() {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let (stream, mut socket) = tokio::join!(
+        client.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 0)
+    );
+    let mut stream = stream.expect("fixture stream");
+    write_server(&mut socket, 0x82, &publish(0x30, "echo", None, &[])).await;
+    write_server(&mut socket, 0x88, &[]).await;
+    let first = stream
+        .next_event()
+        .await
+        .expect("fixture echo")
+        .expect("record");
+    assert!(matches!(first.event, MarketStreamEvent::Echo));
+    let outcome = stream.next_event().await.expect_err("peer closure");
+    assert!(matches!(outcome, MarketStreamError::PeerClosedWithoutCode));
+    assert_eq!(read_client(&mut socket).await, (8, vec![]));
+    assert!(stream.next_event().await.expect("drained").is_none());
+}
+
+#[tokio::test]
+async fn ambiguous_control_seals_generation_without_discarding_market_records() {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let (stream, mut socket) = tokio::join!(
+        client.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 0)
+    );
+    let mut stream = stream.expect("fixture stream");
+    let ambiguous = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/market-data/streaming/unsubscribe");
+            then.status(500)
+                .json_body(serde_json::json!({"error_code": "SYSTEM_ERROR"}));
+        })
+        .await;
+    let outcome = stream
+        .unsubscribe_all()
+        .await
+        .expect_err("unknown control outcome");
+    assert!(
+        matches!(outcome, MarketStreamError::ControlAmbiguous { operation: "market_stream_unsubscribe_all", source } if matches!(*source, webull_client::Error::Http {status: 500, ..}))
+    );
+    assert!(matches!(
+        stream.unsubscribe_all().await,
+        Err(MarketStreamError::ControlUncertain {
+            operation: "market_stream_unsubscribe_all"
+        })
+    ));
+    ambiguous.assert_async().await;
+    write_server(&mut socket, 0x82, &publish(0x30, "echo", None, &[])).await;
+    let record = stream
+        .next_event()
+        .await
+        .expect("fixture event")
+        .expect("record");
+    assert!(matches!(record.event, MarketStreamEvent::Echo));
+    let closing = async { stream.shutdown().await };
+    let server = async {
+        assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
+        assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+        write_server(&mut socket, 0x88, &[3, 232]).await;
+    };
+    let (shutdown, ()) = tokio::join!(closing, server);
+    assert!(matches!(
+        shutdown,
+        Err(MarketStreamError::ControlUncertain {
+            operation: "market_stream_unsubscribe_all"
+        })
+    ));
+}
+
+#[tokio::test]
+async fn queued_control_cannot_send_after_socket_loss_and_refunds_admission() {
+    queued_control_during_retirement(false).await;
+}
+
+#[tokio::test]
+async fn queued_control_cannot_send_after_shutdown_request_and_refunds_admission() {
+    queued_control_during_retirement(true).await;
+}
+
+async fn queued_control_during_retirement(shutdown: bool) {
+    use std::time::Duration;
+    use webull_client::{RateLimit, RateLimitConfig, RateLimitKind, RateLimiter};
+
+    let http = MockServer::start_async().await;
+    let limiter =
+        RateLimiter::new(RateLimitConfig::default().with_market_streaming(
+            RateLimit::new(1, Duration::from_secs(60)).expect("fixture rate"),
+        ));
+    let client = Client::builder(
+        Credentials::new("synthetic-key", "synthetic-secret").expect("fixture credentials"),
+        Endpoints::custom(&http.base_url()).expect("fixture endpoint"),
+    )
+    .rate_limiter(limiter.clone())
+    .build()
+    .expect("fixture client");
+    let config = http
+        .mock_async(|when, then| {
+            when.method(GET).path("/openapi/config");
+            then.status(200)
+                .json_body(serde_json::json!({"token_check_enabled": false}));
+        })
+        .await;
+    client.authenticate().await.expect("fixture auth");
+    config.assert_async().await;
+    let unwanted = http
+        .mock_async(|when, then| {
+            when.method(POST).path("/market-data/streaming/unsubscribe");
+            then.status(200);
+        })
+        .await;
+    let (listener, endpoint) = listener().await;
+    let (stream, mut socket) = tokio::join!(
+        client.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 0)
+    );
+    let mut stream = stream.expect("fixture stream");
+    limiter
+        .try_acquire(RateLimitKind::MarketStreaming)
+        .expect("fixture consumes rate slot");
+    let mut queued = Box::pin(stream.unsubscribe_all());
+    assert!(futures_util::poll!(queued.as_mut()).is_pending());
+    drop(queued);
+    if shutdown {
+        let closing = async { stream.shutdown().await };
+        let server = async {
+            assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
+            assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+            write_server(&mut socket, 0x88, &[3, 232]).await;
+        };
+        let (result, ()) = tokio::join!(closing, server);
+        result.expect("clean shutdown");
+    } else {
+        write_server(&mut socket, 0x88, &[]).await;
+        assert!(matches!(
+            stream.next_event().await,
+            Err(MarketStreamError::PeerClosedWithoutCode)
+        ));
+        assert_eq!(read_client(&mut socket).await, (8, vec![]));
+    }
+    let outcome = stream
+        .resolve_control()
+        .await
+        .expect("resolve control")
+        .expect("retained control");
+    if shutdown {
+        assert!(
+            matches!(&outcome.result, Err(MarketStreamError::Client(source)) if matches!(source.as_ref(), webull_client::Error::StreamGenerationClosed)),
+            "{outcome:?}"
+        );
+    } else {
+        assert!(
+            matches!(&outcome.result, Err(MarketStreamError::SubscriptionInterrupted { operation: "market_stream_unsubscribe_all", http_result: Err(source) }) if matches!(source.as_ref(), webull_client::Error::StreamGenerationClosed)),
+            "{outcome:?}"
+        );
+    }
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(60)).await;
+    limiter
+        .try_acquire(RateLimitKind::MarketStreaming)
+        .expect("closed control refunded admission");
+    assert_eq!(unwanted.calls_async().await, 0);
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_peer_close_and_accepts_in_flight_records() {
+    let http = MockServer::start_async().await;
+    let client = client(&http).await;
+    let (listener, endpoint) = listener().await;
+    let (stream, mut socket) = tokio::join!(
+        client.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 0)
+    );
+    let mut stream = stream.expect("fixture stream");
+    let mut shutdown = Box::pin(stream.shutdown());
+    tokio::select! {
+        frames = async {
+            assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
+            assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+        } => frames,
+        result = &mut shutdown => panic!("shutdown completed before peer Close: {result:?}"),
+    }
+    write_server(&mut socket, 0x82, &publish(0x30, "echo", None, &[])).await;
+    assert!(futures_util::poll!(shutdown.as_mut()).is_pending());
+    // Canceling the local wait retains the closing handshake and accepted data.
+    drop(shutdown);
+    write_server(&mut socket, 0x88, &[3, 232]).await;
+    stream.shutdown().await.expect("normal peer Close");
+    let record = stream
+        .next_event()
+        .await
+        .expect("fixture drain")
+        .expect("accepted before peer close");
+    assert!(matches!(record.event, MarketStreamEvent::Echo));
+    assert!(stream.next_event().await.expect("close complete").is_none());
+}
+
 fn field(tag: u8, value: &[u8]) -> Vec<u8> {
     assert!(value.len() <= 127);
     let mut bytes = vec![
@@ -251,6 +646,7 @@ async fn subscription_routes_and_fragmented_ordered_events_preserve_generation_a
         write_server(&mut socket, 0x82, &publish(0x30, "quote", None, &quote)).await;
         assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
         assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+        write_server(&mut socket, 0x88, &[3, 232]).await;
     };
     let session = async {
         let mut stream = client
@@ -588,6 +984,7 @@ async fn subscription_wait_preserves_accepted_records_and_queue_diagnostics() {
             .unwrap_or_else(|error| panic!("fixture release: {error}"));
         assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
         assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+        write_server(&mut socket, 0x88, &[3, 232]).await;
     };
     let session = async {
         let mut stream = client

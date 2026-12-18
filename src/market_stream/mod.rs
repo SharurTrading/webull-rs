@@ -11,6 +11,7 @@
 
 mod buffer;
 mod connection;
+mod control;
 mod endpoint;
 mod event;
 mod mqtt;
@@ -19,6 +20,7 @@ mod subscription;
 mod websocket;
 
 pub use connection::{MarketStream, MarketStreamDiagnostics, MarketStreamError, StreamRecord};
+pub use control::MarketControlOutcome;
 pub use endpoint::MarketStreamEndpoint;
 pub use event::{
     BookBroker, BookLevel, BookOrder, MarketStreamEvent, MarketStreamNotice, StreamBasic,
