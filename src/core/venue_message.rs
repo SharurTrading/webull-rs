@@ -5,18 +5,22 @@
 
 use std::fmt;
 
+use zeroize::Zeroizing;
+
 /// A provider-supplied explanation or message.
 ///
 /// The text is untrusted remote input and may echo request data. Its `Debug`
-/// and `Display` implementations are redacted. Call
-/// [`Self::expose_sensitive_text`] explicitly to read it, and never log or
-/// persist the returned text automatically.
-#[derive(Clone, Eq, PartialEq)]
-pub struct VenueMessage(String);
+/// and `Display` implementations are redacted. The backing text is zeroized
+/// on drop, and the type is intentionally not `Clone` so reading the message
+/// cannot silently duplicate it. Call [`Self::expose_sensitive_text`]
+/// explicitly to read it, and never log or persist the returned text
+/// automatically.
+#[derive(Eq, PartialEq)]
+pub struct VenueMessage(Zeroizing<String>);
 
 impl VenueMessage {
     pub(crate) fn new(text: String) -> Self {
-        Self(text)
+        Self(Zeroizing::new(text))
     }
 
     /// Returns the exact provider text.
@@ -25,7 +29,7 @@ impl VenueMessage {
     /// the caller's responsibility to handle safely.
     #[must_use]
     pub fn expose_sensitive_text(&self) -> &str {
-        &self.0
+        self.0.as_str()
     }
 }
 
@@ -38,5 +42,18 @@ impl fmt::Debug for VenueMessage {
 impl fmt::Display for VenueMessage {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("[REDACTED]")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatting_is_redacted_while_explicit_exposure_keeps_the_exact_text() {
+        let message = VenueMessage::new("sensitive provider detail".to_owned());
+        assert_eq!(format!("{message}"), "[REDACTED]");
+        assert_eq!(format!("{message:?}"), "VenueMessage([REDACTED])");
+        assert_eq!(message.expose_sensitive_text(), "sensitive provider detail");
     }
 }

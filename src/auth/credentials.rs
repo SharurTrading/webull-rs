@@ -24,18 +24,14 @@ impl Credentials {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when either value is empty, has
-    /// leading or trailing whitespace, contains control characters, or when
-    /// the app key cannot be represented as an HTTP header value.
+    /// leading or trailing whitespace, or contains control characters. The app
+    /// key must consist only of visible ASCII characters, because it is sent
+    /// as an HTTP header value.
     pub fn new(app_key: impl Into<String>, app_secret: impl Into<String>) -> Result<Self, Error> {
         let app_key = SecretString::from(app_key.into());
         let app_secret = SecretString::from(app_secret.into());
         validate_field(CredentialField::AppKey, app_key.expose_secret())?;
         validate_field(CredentialField::AppSecret, app_secret.expose_secret())?;
-        if reqwest::header::HeaderValue::from_str(app_key.expose_secret()).is_err() {
-            return Err(Error::Configuration(ConfigurationError::InvalidCredential(
-                CredentialField::AppKey,
-            )));
-        }
         Ok(Self {
             app_key,
             app_secret,
@@ -62,20 +58,23 @@ impl fmt::Debug for Credentials {
 }
 
 fn validate_field(field: CredentialField, value: &str) -> Result<(), Error> {
-    let error = Error::Configuration(match field {
-        CredentialField::AppKey => ConfigurationError::InvalidCredential(CredentialField::AppKey),
-        CredentialField::AppSecret => {
-            ConfigurationError::InvalidCredential(CredentialField::AppSecret)
+    let valid = match field {
+        // Visible ASCII is exactly the subset of header values this crate
+        // accepts for the app key; it also excludes padding and controls.
+        CredentialField::AppKey => {
+            !value.is_empty() && value.bytes().all(|byte| (0x21..=0x7e).contains(&byte))
         }
-    });
-    if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
-        return Err(error);
+        CredentialField::AppSecret => {
+            !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::Configuration(ConfigurationError::InvalidCredential(
+            field,
+        )))
     }
-    if field == CredentialField::AppKey && value.bytes().any(|byte| !(0x21..=0x7e).contains(&byte))
-    {
-        return Err(error);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -109,5 +108,21 @@ mod tests {
                 )))
             ));
         }
+    }
+
+    #[test]
+    fn credentials_reject_non_visible_ascii_app_keys_and_allow_internal_secret_spaces() {
+        for key in ["k\u{e9}y", "key\u{7f}"] {
+            assert!(matches!(
+                Credentials::new(key, "secret"),
+                Err(Error::Configuration(ConfigurationError::InvalidCredential(
+                    CredentialField::AppKey
+                )))
+            ));
+        }
+        let credentials = Credentials::new("synthetic-key", "secret with internal spaces")
+            .unwrap_or_else(|error| panic!("internal secret whitespace must be accepted: {error}"));
+        assert_eq!(credentials.app_key(), "synthetic-key");
+        assert_eq!(credentials.app_secret(), "secret with internal spaces");
     }
 }

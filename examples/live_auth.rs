@@ -5,8 +5,9 @@
 //!
 //! Loads repository-local `.env` credentials, contacts Webull, waits up to 30
 //! seconds for Webull app approval when required, and caches the verified
-//! token in `.webull-token.json` (mode `0600`) so repeated runs reuse it. The
-//! library itself never reads `.env` files or persists secrets.
+//! token in `.webull-token.json` (mode `0600`) so repeated runs reuse it. An
+//! expired or malformed cache entry is ignored and zeroized. The library
+//! itself never reads `.env` files or persists secrets.
 //!
 //! Run: `cargo run --example live_auth --features live-tests`
 //! Optional: `WEBULL_ENVIRONMENT=prod` (or `uat`), `WEBULL_TOKEN_WAIT_SECONDS`,
@@ -18,7 +19,7 @@ use std::{
     io::{ErrorKind, Write as _},
     path::{Path, PathBuf},
     process::ExitCode,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -28,9 +29,15 @@ use zeroize::Zeroizing;
 const DEFAULT_TOKEN_FILE: &str = ".webull-token.json";
 const DEFAULT_TOKEN_WAIT_SECONDS: u64 = 30;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 struct CachedToken {
     token: String,
+    expires_at_ms: i64,
+}
+
+#[derive(Serialize)]
+struct CachedTokenRef<'a> {
+    token: &'a str,
     expires_at_ms: i64,
 }
 
@@ -49,14 +56,14 @@ async fn main() -> ExitCode {
 }
 
 async fn run() -> Result<String, String> {
+    let _ = dotenvy::dotenv();
     let timeout = token_wait_timeout()?;
     let token_path = token_file_path();
-    let existing = load_cached_token(&token_path);
     let mut builder = Client::builder(live_credentials()?)
         .endpoints(live_endpoints()?)
         .request_timeout(Duration::from_secs(30))
         .token_wait_timeout(timeout);
-    if let Some(token) = existing {
+    if let Some(token) = load_cached_token(&token_path) {
         builder = builder.existing_access_token(token);
     }
     let client = builder
@@ -100,7 +107,6 @@ fn token_wait_timeout() -> Result<Duration, String> {
 }
 
 fn live_credentials() -> Result<Credentials, String> {
-    let _ = dotenvy::dotenv();
     let app_key = env::var("WEBULL_KEY")
         .or_else(|_| env::var("WEBULL_APP_KEY"))
         .map_err(|_| "WEBULL_KEY or WEBULL_APP_KEY must be supplied deliberately".to_owned())?;
@@ -114,7 +120,6 @@ fn live_credentials() -> Result<Credentials, String> {
 }
 
 fn live_endpoints() -> Result<Endpoints, String> {
-    let _ = dotenvy::dotenv();
     match env::var("WEBULL_ENVIRONMENT") {
         Ok(value)
             if value.eq_ignore_ascii_case("prod") || value.eq_ignore_ascii_case("production") =>
@@ -140,18 +145,27 @@ fn token_file_path() -> PathBuf {
 }
 
 fn load_cached_token(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = Zeroizing::new(fs::read(path).ok()?);
     let cached: CachedToken = serde_json::from_slice(&bytes).ok()?;
-    if cached.token.trim().is_empty() {
+    if cached.token.trim().is_empty() || cache_is_expired(cached.expires_at_ms) {
+        drop(Zeroizing::new(cached.token));
         return None;
     }
     Some(cached.token)
 }
 
+fn cache_is_expired(expires_at_ms: i64) -> bool {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok());
+    now_ms.is_some_and(|now| expires_at_ms <= now)
+}
+
 fn save_cached_token(path: &Path, token: &AccessToken) -> std::io::Result<()> {
     let serialized = Zeroizing::new(
-        serde_json::to_vec(&CachedToken {
-            token: token.expose_sensitive_token().to_owned(),
+        serde_json::to_vec(&CachedTokenRef {
+            token: token.expose_sensitive_token(),
             expires_at_ms: token.expires_at().as_millisecond(),
         })
         .map_err(std::io::Error::other)?,

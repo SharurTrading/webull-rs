@@ -10,7 +10,9 @@ mod time;
 mod venue_message;
 
 pub use endpoints::Endpoints;
-pub use error::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
+pub use error::{
+    ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure, ValidationError,
+};
 pub use rate::{
     MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimiter,
 };

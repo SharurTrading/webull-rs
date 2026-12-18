@@ -11,20 +11,21 @@ use reqwest::{
     header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use crate::{
-    auth::{Credentials, SIGNATURE_ALGORITHM, SIGNATURE_VERSION, SigningInputs, sign},
+    auth::{
+        Credentials, HEADER_APP_KEY, HEADER_HOST, HEADER_NONCE, HEADER_SIGNATURE_ALGORITHM,
+        HEADER_SIGNATURE_VERSION, HEADER_TIMESTAMP, SIGNATURE_ALGORITHM, SIGNATURE_VERSION,
+        SigningInputs, canonical_query, sign,
+    },
     core::{
-        Clock, ConfigurationError, Endpoints, Error, RateLimitKind, TransportFailure, VenueMessage,
+        Clock, ConfigurationError, Endpoints, Error, RateLimitKind, TransportFailure,
+        ValidationError, VenueMessage,
     },
 };
 
-const HEADER_APP_KEY: &str = "x-app-key";
 const HEADER_SIGNATURE: &str = "x-signature";
-const HEADER_SIGNATURE_ALGORITHM: &str = "x-signature-algorithm";
-const HEADER_SIGNATURE_VERSION: &str = "x-signature-version";
-const HEADER_TIMESTAMP: &str = "x-timestamp";
-const HEADER_NONCE: &str = "x-signature-nonce";
 const HEADER_VERSION: &str = "x-version";
 const HEADER_ACCESS_TOKEN: &str = "x-access-token";
 const HEADER_REQUEST_ID: &str = "x-request-id";
@@ -50,27 +51,30 @@ pub(super) struct TransportContext<'a> {
     pub(super) access_token: Option<&'a str>,
 }
 
+fn append_query_pairs(url: &mut url::Url, query: &BTreeMap<String, Vec<String>>) {
+    if query.is_empty() {
+        return;
+    }
+    let mut pairs = url.query_pairs_mut();
+    for (name, values) in canonical_query(query) {
+        for value in values {
+            pairs.append_pair(name, value);
+        }
+    }
+}
+
 pub(super) async fn execute_signed(
     context: &TransportContext<'_>,
     request: SignedRequest<'_>,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let mut url = context.endpoints.url(request.path)?;
-    if !request.query.is_empty() {
-        let mut pairs = url.query_pairs_mut();
-        for (name, values) in request.query {
-            let mut sorted = values.clone();
-            sorted.sort();
-            for value in &sorted {
-                pairs.append_pair(name, value);
-            }
-        }
-    }
+    append_query_pairs(&mut url, request.query);
 
     let host = host_header_value(&url)?;
     let timestamp_text = format_timestamp(context.clock.now())?;
     let nonce = (context.nonce_source)()?;
     if nonce.is_empty() || nonce.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
-        return Err(Error::Signing);
+        return Err(Error::Validation(ValidationError::Nonce));
     }
     let signature = sign(
         context.credentials,
@@ -113,18 +117,24 @@ pub(super) async fn execute_signed(
         .get(HEADER_REQUEST_ID)
         .and_then(|value| value.to_str().ok())
         .map(str::to_owned);
-    if !status.is_success() {
-        let body = read_bounded_response(request.operation, response, context.response_limit)
-            .await
-            .unwrap_or_default();
-        return Err(http_error(
+    let retry_after = retry_after_header(response.headers(), context.clock.now());
+    match read_bounded_response(request.operation, response, context.response_limit).await {
+        Ok(body) if status.is_success() => Ok(body),
+        Ok(body) => Err(http_error(
             request.operation,
             status.as_u16(),
             request_id,
+            retry_after,
             &body,
-        ));
+        )),
+        Err(body_error) => Err(Error::HttpBodyUnreadable {
+            operation: request.operation,
+            status: status.as_u16(),
+            request_id,
+            retry_after,
+            body_error: Box::new(body_error),
+        }),
     }
-    read_bounded_response(request.operation, response, context.response_limit).await
 }
 
 pub(super) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, Error> {
@@ -219,7 +229,12 @@ fn request_headers(
         input.signature,
         true,
     )?;
-    insert_header(&mut headers, header::HOST, input.host, false)?;
+    insert_header(
+        &mut headers,
+        HeaderName::from_static(HEADER_HOST),
+        input.host,
+        false,
+    )?;
     insert_header(&mut headers, header::USER_AGENT, USER_AGENT, false)?;
     if let Some(token) = context.access_token {
         insert_header(
@@ -262,8 +277,8 @@ fn insert_header(
     value: &str,
     sensitive: bool,
 ) -> Result<(), Error> {
-    let mut header =
-        HeaderValue::from_str(value).map_err(|_| Error::Validation("invalid request header"))?;
+    let mut header = HeaderValue::from_str(value)
+        .map_err(|_| Error::Validation(ValidationError::RequestHeader))?;
     header.set_sensitive(sensitive);
     headers.insert(name, header);
     Ok(())
@@ -273,7 +288,7 @@ async fn read_bounded_response(
     operation: &'static str,
     response: reqwest::Response,
     limit: usize,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
     if response
         .content_length()
@@ -282,7 +297,7 @@ async fn read_bounded_response(
         return Err(Error::ResponseTooLarge { operation, limit });
     }
     let mut stream = response.bytes_stream();
-    let mut body = Vec::new();
+    let mut body = Zeroizing::new(Vec::new());
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|error| Error::Transport {
             operation,
@@ -295,7 +310,7 @@ async fn read_bounded_response(
         let next = body
             .len()
             .checked_add(chunk.len())
-            .ok_or(Error::Configuration(ConfigurationError::LimitOverflow))?;
+            .ok_or(Error::ResponseTooLarge { operation, limit })?;
         if next > limit {
             return Err(Error::ResponseTooLarge { operation, limit });
         }
@@ -304,27 +319,48 @@ async fn read_bounded_response(
     Ok(body)
 }
 
+fn retry_after_header(headers: &HeaderMap, now: jiff::Timestamp) -> Option<Duration> {
+    let value = headers.get(header::RETRY_AFTER)?;
+    let text = value.to_str().ok()?.trim();
+    if let Ok(seconds) = text.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let retry_at = jiff::fmt::rfc2822::parse(text).ok()?.timestamp();
+    if retry_at <= now {
+        return Some(Duration::ZERO);
+    }
+    Duration::try_from(retry_at.duration_since(now)).ok()
+}
+
 fn http_error(
     operation: &'static str,
     status: u16,
     request_id: Option<String>,
+    retry_after: Option<Duration>,
     body: &[u8],
 ) -> Error {
-    let value = serde_json::from_slice::<Value>(body).ok();
-    let error_code = value
-        .as_ref()
-        .and_then(|value| value.get("error_code").or_else(|| value.get("code")))
-        .and_then(scalar_text);
-    let message = value
-        .as_ref()
-        .and_then(|value| value.get("message").or_else(|| value.get("msg")))
-        .and_then(|value| value.as_str())
-        .map(|text| VenueMessage::new(text.to_owned()));
+    let mut value = serde_json::from_slice::<Value>(body).ok();
+    let error_code = value.as_mut().and_then(|value| {
+        let object = value.as_object_mut()?;
+        let code = object
+            .remove("error_code")
+            .or_else(|| object.remove("code"))?;
+        scalar_text(&code)
+    });
+    let message = value.as_mut().and_then(|value| {
+        let object = value.as_object_mut()?;
+        let text = object.remove("message").or_else(|| object.remove("msg"))?;
+        match text {
+            Value::String(text) => Some(VenueMessage::new(text)),
+            _ => None,
+        }
+    });
     Error::Http {
         operation,
         status,
         error_code,
         request_id,
+        retry_after,
         message,
     }
 }
@@ -370,6 +406,7 @@ mod tests {
             "create_token",
             417,
             Some("request-123".to_owned()),
+            Some(Duration::from_secs(120)),
             br#"{"error_code":"VERIFY_FAILURE_EXCEED_LIMIT","message":"sensitive detail"}"#,
         );
         assert!(matches!(
@@ -379,8 +416,11 @@ mod tests {
                 status: 417,
                 error_code: Some(code),
                 request_id: Some(request_id),
+                retry_after: Some(retry_after),
                 ..
-            } if code == "VERIFY_FAILURE_EXCEED_LIMIT" && request_id == "request-123"
+            } if code == "VERIFY_FAILURE_EXCEED_LIMIT"
+                && request_id == "request-123"
+                && *retry_after == Duration::from_secs(120)
         ));
         assert!(!format!("{error} {error:?}").contains("sensitive detail"));
         assert_eq!(error.error_code(), Some("VERIFY_FAILURE_EXCEED_LIMIT"));
@@ -393,5 +433,66 @@ mod tests {
         } else {
             panic!("fixture error must retain the provider message");
         }
+    }
+
+    #[test]
+    fn retry_after_header_parses_delta_seconds_and_http_date() {
+        let now = jiff::Timestamp::from_second(1_700_000_000)
+            .unwrap_or_else(|error| panic!("fixture timestamp must be valid: {error}"));
+        let mut headers = HeaderMap::new();
+        assert_eq!(retry_after_header(&headers, now), None);
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("120"));
+        assert_eq!(
+            retry_after_header(&headers, now),
+            Some(Duration::from_secs(120))
+        );
+        headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static("Tue, 14 Nov 2023 22:14:20 GMT"),
+        );
+        assert_eq!(
+            retry_after_header(&headers, now),
+            Some(Duration::from_secs(60))
+        );
+        headers.insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_static("Tue, 14 Nov 2023 22:13:20 GMT"),
+        );
+        assert_eq!(retry_after_header(&headers, now), Some(Duration::ZERO));
+        headers.insert(header::RETRY_AFTER, HeaderValue::from_static("later"));
+        assert_eq!(retry_after_header(&headers, now), None);
+    }
+
+    #[test]
+    fn url_query_pairs_follow_canonical_query_order() {
+        let mut query = BTreeMap::new();
+        query.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
+        query.insert("a".to_owned(), vec!["x".to_owned()]);
+        query.insert("unused".to_owned(), Vec::new());
+        let mut url = url::Url::parse("https://example.test/openapi/config")
+            .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
+        append_query_pairs(&mut url, &query);
+        assert_eq!(
+            url.as_str(),
+            "https://example.test/openapi/config?a=x&b=1&b=2"
+        );
+    }
+
+    #[test]
+    fn insert_header_reports_typed_validation_failure_without_inserting() {
+        let mut headers = HeaderMap::new();
+        let error = insert_header(
+            &mut headers,
+            HeaderName::from_static("x-fixture"),
+            "invalid\nvalue",
+            false,
+        )
+        .err()
+        .unwrap_or_else(|| panic!("invalid header value must be refused"));
+        assert!(matches!(
+            error,
+            Error::Validation(ValidationError::RequestHeader)
+        ));
+        assert!(headers.is_empty());
     }
 }

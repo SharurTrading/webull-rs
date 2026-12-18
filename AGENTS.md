@@ -26,10 +26,14 @@ operation is required.
 - **WB-BOUNDARY-01:** Depend only on general Rust ecosystem libraries. Never import
   a consuming platform's code, types, rules, credentials, fixtures, or runtime. Keep
   provider semantics in this crate and business policy in its consumer.
-- **WB-DECIMAL-01:** Public financial fields use `rust_decimal::Decimal`. Parse
-  decimal wire strings without an intermediate float. Checked arithmetic reports
-  overflow and division by zero. Quantity, money, price, and percentage semantics
-  remain distinct; never silently round operator inputs.
+- **WB-DECIMAL-01:** Public financial fields use `rust_decimal::Decimal`,
+  re-exported as `webull_client::Decimal`. Decode precise decimal wire values from
+  their exact text without an intermediate float, using an exact parser such as
+  `Decimal::from_str_exact`; never a generic serde path that accepts JSON numbers
+  or floats or silently rounds. A value that cannot be represented exactly is a
+  decode error. Checked arithmetic reports overflow and division by zero. Quantity,
+  money, price, and percentage semantics remain distinct; never silently round
+  operator inputs.
 - **LAW-INVARIANT:** A supposedly impossible branch is not permission to invent
   a business value or silently abandon work. Exhaustive matches, failed
   conversions and missing required state must not fabricate a side, price,
@@ -151,10 +155,21 @@ operation is required.
   enforce it at the time of implementation.
 - Document public APIs, error conditions, cancellation, ordering, ownership, and
   partial-response semantics. Use typed `thiserror` errors at library boundaries.
+  Re-export any dependency type named in a public signature (for example `Decimal`
+  and `Timestamp`) so consumers can name it without adding that dependency.
 - Validate provider identities in newtypes with private fields. Public enums and
   response-only structs that may grow are `#[non_exhaustive]`. Requests use validated
   constructors/builders; use a builder when more than two optional settings exist.
 - Borrow inputs unless ownership is required. Keep locks short and named by owner.
+- **WB-MAP-01:** Choose a map from its ordering contract. A map whose iteration
+  order is part of the protocol or output — signing query and header parameters,
+  canonical serialization, deterministic results — uses `BTreeMap`; signing and
+  canonicalization paths never use a hash map. An unordered map whose keys are
+  provider data or internal identifiers, where hash security is not a concern,
+  uses `ahash::AHashMap`; a map whose keys can be chosen by untrusted third-party
+  input keeps a collision-resistant hasher. Do not expose hash-map iteration
+  order through the public API. Add the `ahash` dependency only with the first map
+  that needs it; adding it before a use is an unused dependency.
 - No production `unwrap`, `expect`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`,
   assertions, or unsafe code. Tests may assert. No `catch_unwind` as error handling.
 - Use `tracing` with credential-safe structured fields. Never log each market tick.

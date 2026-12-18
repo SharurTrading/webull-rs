@@ -6,5 +6,6 @@
 mod model;
 mod wire;
 
+pub(crate) use model::is_valid_token_value;
 pub use model::{AccessToken, ApiConfig, Authentication, TokenStatus};
 pub(crate) use wire::{decode_config, decode_token, encode_token_request};

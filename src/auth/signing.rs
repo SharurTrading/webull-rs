@@ -14,6 +14,12 @@ use crate::core::Error;
 
 pub(crate) const SIGNATURE_ALGORITHM: &str = "HMAC-SHA256";
 pub(crate) const SIGNATURE_VERSION: &str = "1.0";
+pub(crate) const HEADER_APP_KEY: &str = "x-app-key";
+pub(crate) const HEADER_TIMESTAMP: &str = "x-timestamp";
+pub(crate) const HEADER_SIGNATURE_ALGORITHM: &str = "x-signature-algorithm";
+pub(crate) const HEADER_SIGNATURE_VERSION: &str = "x-signature-version";
+pub(crate) const HEADER_NONCE: &str = "x-signature-nonce";
+pub(crate) const HEADER_HOST: &str = "host";
 
 /// Deterministic signing inputs shared with headers outside the signature.
 pub(crate) struct SigningInputs<'a> {
@@ -25,34 +31,75 @@ pub(crate) struct SigningInputs<'a> {
     pub(crate) nonce: &'a str,
 }
 
+/// Returns query pairs in the canonical order shared by signing and the
+/// transmitted URL: keys in `BTreeMap` order, each key's values sorted, and
+/// keys with no values omitted because transport sends no pair for them.
+pub(crate) fn canonical_query(query: &BTreeMap<String, Vec<String>>) -> Vec<(&str, Vec<&str>)> {
+    query
+        .iter()
+        .filter(|(_, values)| !values.is_empty())
+        .map(|(name, values)| {
+            let mut sorted: Vec<&str> = values.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            (name.as_str(), sorted)
+        })
+        .collect()
+}
+
 /// Computes the documented Webull signature and returns it as standard base64.
+///
+/// Follows the [signature documentation](https://developer.webull.com/apis/docs/authentication/signature):
+/// HMAC-SHA256 over the URL-encoded signing string, with the uppercase SHA256
+/// body hash. The AU copy of the page currently shows an MD5 body hash and a
+/// different result in its worked example while its own algorithm text
+/// specifies SHA256; the US page's SHA256 example is the one this function and
+/// its test pin.
 pub(crate) fn sign(credentials: &Credentials, inputs: &SigningInputs<'_>) -> Result<String, Error> {
     if inputs.path.is_empty() {
         return Err(Error::Signing);
     }
 
-    let mut parameters: BTreeMap<String, Vec<String>> = inputs.query.clone();
-    for (name, value) in [
-        ("x-app-key", credentials.app_key()),
-        ("x-timestamp", inputs.timestamp),
-        ("x-signature-algorithm", SIGNATURE_ALGORITHM),
-        ("x-signature-version", SIGNATURE_VERSION),
-        ("x-signature-nonce", inputs.nonce),
-        ("host", inputs.host),
-    ] {
+    let parameters = {
+        // A query key with no values is not transmitted in the URL, so it must
+        // not contribute to the signature. `canonical_query` owns value
+        // ordering for both signing and URL construction; values are sorted
+        // again after merging the signing headers in case a header and query
+        // parameter share a name.
+        let mut parameters: BTreeMap<&str, Vec<&str>> =
+            canonical_query(inputs.query).into_iter().collect();
+        for (name, value) in [
+            (HEADER_APP_KEY, credentials.app_key()),
+            (HEADER_TIMESTAMP, inputs.timestamp),
+            (HEADER_SIGNATURE_ALGORITHM, SIGNATURE_ALGORITHM),
+            (HEADER_SIGNATURE_VERSION, SIGNATURE_VERSION),
+            (HEADER_NONCE, inputs.nonce),
+            (HEADER_HOST, inputs.host),
+        ] {
+            parameters.entry(name).or_default().push(value);
+        }
         parameters
-            .entry(name.to_owned())
-            .or_default()
-            .push(value.to_owned());
-    }
+    };
 
-    let mut joined_parameters = Vec::with_capacity(parameters.len());
-    for (name, mut values) in parameters {
-        values.sort();
-        let joined = values.join("&");
-        joined_parameters.push(format!("{name}={joined}"));
-    }
-    let str1 = joined_parameters.join("&");
+    let str1 = {
+        let mut str1 = String::new();
+        for (name, mut values) in parameters {
+            values.sort_unstable();
+            if !str1.is_empty() {
+                str1.push('&');
+            }
+            str1.push_str(name);
+            str1.push('=');
+            let mut values = values.iter();
+            if let Some(first) = values.next() {
+                str1.push_str(first);
+                for value in values {
+                    str1.push('&');
+                    str1.push_str(value);
+                }
+            }
+        }
+        str1
+    };
 
     let mut string_to_sign = String::with_capacity(
         inputs.path.len() + str1.len() + if inputs.body.is_some() { 66 } else { 0 },
@@ -102,6 +149,11 @@ fn percent_encode_unreserved(value: &str) -> String {
 mod tests {
     use super::*;
 
+    // The US signature page's worked example (SHA256 body hash, result
+    // WmKFp...). The AU copy of the page currently shows an MD5 body hash
+    // E296... and result kvlS6... in its worked example, contradicting its own
+    // HMAC-SHA256 algorithm text; do not change this fixture to match the
+    // inconsistent AU example.
     #[test]
     fn documented_worked_example_produces_documented_signature() {
         let credentials = Credentials::new(
@@ -163,10 +215,75 @@ mod tests {
         assert_eq!(first, second);
     }
 
+    fn sign_with_query(credentials: &Credentials, query: &BTreeMap<String, Vec<String>>) -> String {
+        sign(
+            credentials,
+            &SigningInputs {
+                host: "api.webull.com",
+                path: "/openapi/config",
+                query,
+                body: None,
+                timestamp: "2026-01-01T00:00:00Z",
+                nonce: "0123456789abcdef0123456789abcdef",
+            },
+        )
+        .unwrap_or_else(|error| panic!("fixture request must sign: {error}"))
+    }
+
     #[test]
-    fn duplicate_parameter_values_are_sorted_and_joined() {
-        let encoded = percent_encode_unreserved("/p?a=1&a=2");
-        assert_eq!(encoded, "%2Fp%3Fa%3D1%26a%3D2");
-        assert!(percent_encode_unreserved("-._~").eq("-._~"));
+    fn percent_encoding_leaves_only_unreserved_characters() {
+        assert_eq!(
+            percent_encode_unreserved("/p?a=1&a=2"),
+            "%2Fp%3Fa%3D1%26a%3D2"
+        );
+        assert_eq!(percent_encode_unreserved("-._~"), "-._~");
+    }
+
+    #[test]
+    fn duplicate_query_values_are_sorted_before_signing() {
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        let mut ascending = BTreeMap::new();
+        ascending.insert("a".to_owned(), vec!["1".to_owned(), "2".to_owned()]);
+        let mut descending = BTreeMap::new();
+        descending.insert("a".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
+        let mut single = BTreeMap::new();
+        single.insert("a".to_owned(), vec!["1".to_owned()]);
+        let ascending_signature = sign_with_query(&credentials, &ascending);
+        assert_eq!(
+            ascending_signature,
+            sign_with_query(&credentials, &descending),
+            "duplicate query values must be sorted before joining"
+        );
+        assert_ne!(
+            ascending_signature,
+            sign_with_query(&credentials, &single),
+            "every duplicate query value must contribute to the signature"
+        );
+    }
+
+    #[test]
+    fn canonical_query_sorts_keys_and_values_and_omits_empty_value_vectors() {
+        let mut query = BTreeMap::new();
+        query.insert("b".to_owned(), vec!["2".to_owned(), "1".to_owned()]);
+        query.insert("a".to_owned(), vec!["z".to_owned()]);
+        query.insert("unused".to_owned(), Vec::new());
+        assert_eq!(
+            canonical_query(&query),
+            vec![("a", vec!["z"]), ("b", vec!["1", "2"])],
+        );
+    }
+
+    #[test]
+    fn empty_query_value_vectors_are_not_signed() {
+        let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials must build: {error}"));
+        let mut with_empty_key = BTreeMap::new();
+        with_empty_key.insert("unused".to_owned(), Vec::new());
+        let without_query = BTreeMap::new();
+        assert_eq!(
+            sign_with_query(&credentials, &with_empty_key),
+            sign_with_query(&credentials, &without_query),
+        );
     }
 }

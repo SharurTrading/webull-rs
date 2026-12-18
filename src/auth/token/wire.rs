@@ -3,13 +3,16 @@
 
 //! Token and application-config wire encoding.
 
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 use serde_json::Value;
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::token::model::{AccessToken, ApiConfig, TokenStatus},
+    auth::{
+        is_valid_token_value,
+        token::model::{AccessToken, ApiConfig, TokenStatus},
+    },
     core::{DecodeFailure, Error},
 };
 
@@ -20,10 +23,16 @@ pub(crate) struct TokenRequest<'a> {
     token: Option<&'a str>,
 }
 
-pub(crate) fn encode_token_request(existing: Option<&str>) -> Result<Zeroizing<Vec<u8>>, Error> {
+/// Encodes the request body for the [Create Token](https://developer.webull-uk.com/apis/docs/reference/create-token.md)
+/// and [Check Token](https://developer.webull-uk.com/apis/docs/reference/check-token.md)
+/// endpoints, leaving the token out when no existing token is supplied.
+pub(crate) fn encode_token_request(
+    operation: &'static str,
+    existing: Option<&str>,
+) -> Result<Zeroizing<Vec<u8>>, Error> {
     serde_json::to_vec(&TokenRequest { token: existing })
         .map(Zeroizing::new)
-        .map_err(|_| Error::Signing)
+        .map_err(|_| Error::Encode { operation })
 }
 
 pub(crate) fn decode_config(operation: &'static str, body: &[u8]) -> Result<ApiConfig, Error> {
@@ -33,7 +42,7 @@ pub(crate) fn decode_config(operation: &'static str, body: &[u8]) -> Result<ApiC
     })?;
     let object = value.as_object().ok_or(Error::Decode {
         operation,
-        failure: DecodeFailure::InvalidField("token_check_enabled"),
+        failure: DecodeFailure::UnexpectedShape,
     })?;
     let token_check_enabled = match object.get("token_check_enabled") {
         Some(Value::Bool(enabled)) => *enabled,
@@ -55,18 +64,29 @@ pub(crate) fn decode_config(operation: &'static str, body: &[u8]) -> Result<ApiC
     })
 }
 
+/// Decodes a token create/check response.
+///
+/// `expires_at` is a Unix timestamp in milliseconds and `status` uses the
+/// documented lifecycle values; an unknown status is retained rather than
+/// coerced. See the [Create Token](https://developer.webull-uk.com/apis/docs/reference/create-token.md)
+/// and [Check Token](https://developer.webull-uk.com/apis/docs/reference/check-token.md)
+/// references.
 pub(crate) fn decode_token(operation: &'static str, body: &[u8]) -> Result<AccessToken, Error> {
     let value: Value = serde_json::from_slice(body).map_err(|_| Error::Decode {
         operation,
         failure: DecodeFailure::Json,
     })?;
-    let object = value.as_object().ok_or(Error::Decode {
-        operation,
-        failure: DecodeFailure::InvalidField("token"),
-    })?;
+    let Value::Object(mut object) = value else {
+        return Err(Error::Decode {
+            operation,
+            failure: DecodeFailure::UnexpectedShape,
+        });
+    };
 
-    let token = match object.get("token") {
-        Some(Value::String(token)) if !token.is_empty() => token,
+    // Take ownership of the token string so it moves into zeroizing storage
+    // instead of being cloned out of a `Value` that drops it unzeroized.
+    let token = match object.remove("token") {
+        Some(Value::String(token)) => SecretString::from(token),
         None | Some(Value::Null) => {
             return Err(Error::Decode {
                 operation,
@@ -80,10 +100,15 @@ pub(crate) fn decode_token(operation: &'static str, body: &[u8]) -> Result<Acces
             });
         }
     };
-    let token = SecretString::from(token.clone());
+    if !is_valid_token_value(token.expose_secret()) {
+        return Err(Error::Decode {
+            operation,
+            failure: DecodeFailure::InvalidField("token"),
+        });
+    }
 
-    let status = match object.get("status") {
-        Some(Value::String(status)) => TokenStatus::from_wire(status),
+    let status = match object.remove("status") {
+        Some(Value::String(status)) => TokenStatus::from_wire(&status),
         None | Some(Value::Null) => {
             return Err(Error::Decode {
                 operation,
@@ -99,13 +124,13 @@ pub(crate) fn decode_token(operation: &'static str, body: &[u8]) -> Result<Acces
     };
 
     let expiry = object
-        .get("expires_at")
-        .or_else(|| object.get("expires"))
+        .remove("expires_at")
+        .or_else(|| object.remove("expires"))
         .ok_or(Error::Decode {
             operation,
             failure: DecodeFailure::MissingField("expires_at"),
         })?;
-    let millis = parse_milliseconds(expiry).ok_or(Error::Decode {
+    let millis = parse_milliseconds(&expiry).ok_or(Error::Decode {
         operation,
         failure: DecodeFailure::InvalidField("expires_at"),
     })?;
@@ -152,6 +177,22 @@ mod tests {
     }
 
     #[test]
+    fn decode_token_preserves_an_unknown_status_as_unusable() {
+        let token = decode_token(
+            "create_token",
+            br#"{"token":"synthetic-token","expires_at":1735689600000,"status":"FUTURE_STATE"}"#,
+        )
+        .unwrap_or_else(|error| panic!("unknown status must remain a decoded status: {error}"));
+        assert_eq!(
+            token.status(),
+            &TokenStatus::Unknown("FUTURE_STATE".to_owned())
+        );
+        let before_expiry = jiff::Timestamp::from_second(1_700_000_000)
+            .unwrap_or_else(|error| panic!("fixture instant must be valid: {error}"));
+        assert!(!token.is_usable_at(before_expiry));
+    }
+
+    #[test]
     fn decode_token_refuses_missing_or_malformed_fields() {
         for (body, failure) in [
             (
@@ -189,6 +230,54 @@ mod tests {
     }
 
     #[test]
+    fn non_object_json_bodies_are_reported_as_unexpected_shape() {
+        for body in [b"[]".as_slice(), b"\"text\"".as_slice(), b"null".as_slice()] {
+            let token_error = decode_token("create_token", body)
+                .err()
+                .unwrap_or_else(|| panic!("non-object token body must fail"));
+            assert!(matches!(
+                token_error,
+                Error::Decode {
+                    operation: "create_token",
+                    failure: DecodeFailure::UnexpectedShape,
+                }
+            ));
+            let config_error = decode_config("config", body)
+                .err()
+                .unwrap_or_else(|| panic!("non-object config body must fail"));
+            assert!(matches!(
+                config_error,
+                Error::Decode {
+                    operation: "config",
+                    failure: DecodeFailure::UnexpectedShape,
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn decode_token_rejects_values_that_cannot_be_sent_as_a_header() {
+        for token in ["", " token", "token ", "to ken", "to\nken", "t\u{00f6}ken"] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "token": token,
+                "expires_at": 1_735_689_600_000_u64,
+                "status": "NORMAL",
+            }))
+            .unwrap_or_else(|error| panic!("fixture body must encode: {error}"));
+            let error = decode_token("create_token", &body)
+                .err()
+                .unwrap_or_else(|| panic!("token {token:?} must be rejected"));
+            assert!(matches!(
+                error,
+                Error::Decode {
+                    operation: "create_token",
+                    failure: DecodeFailure::InvalidField("token"),
+                }
+            ));
+        }
+    }
+
+    #[test]
     fn access_token_debug_output_is_redacted() {
         let token = decode_token(
             "create_token",
@@ -202,10 +291,10 @@ mod tests {
 
     #[test]
     fn encode_token_request_omits_absent_token_and_uses_compact_json() {
-        let empty = encode_token_request(None)
+        let empty = encode_token_request("create_token", None)
             .unwrap_or_else(|error| panic!("empty token body must encode: {error}"));
         assert_eq!(empty.as_slice(), b"{}");
-        let existing = encode_token_request(Some("synthetic-token"))
+        let existing = encode_token_request("create_token", Some("synthetic-token"))
             .unwrap_or_else(|error| panic!("existing token body must encode: {error}"));
         assert_eq!(existing.as_slice(), br#"{"token":"synthetic-token"}"#);
     }

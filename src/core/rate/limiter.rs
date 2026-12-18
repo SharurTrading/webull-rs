@@ -8,8 +8,8 @@ use std::{collections::VecDeque, sync::Arc};
 use parking_lot::Mutex;
 use tokio::{sync::Notify, time::Instant};
 
-use super::{MAX_EXIT_RESERVE, RateLimitConfig, RateLimitExceeded, RateLimitKind};
-use crate::core::error::{ConfigurationError, Error};
+use super::{RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind};
+use crate::core::error::Error;
 
 const MAX_INITIAL_CAPACITY: usize = 1_024;
 
@@ -17,21 +17,22 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 ///
 /// Clones share the same counters, so requests across client clones and
 /// threads count against one set of provider budgets. Admission is atomic:
-/// exactly `max_requests` attempts fit within each rolling window, and every
-/// later attempt is refused with the earliest retry delay.
+/// up to `max_requests` aggregate attempts fit within each rolling window, and
+/// every later attempt is refused with the earliest retry delay. Ordinary
+/// order-mutation requests stop below the configured exit reserve, while
+/// [`Self::try_acquire_exit`] may use the full order-mutation limit.
 #[derive(Clone)]
 pub struct RateLimiter {
     state: Arc<State>,
 }
 
 struct State {
-    config: RateLimitConfig,
     inner: Mutex<Inner>,
     changed: Notify,
 }
 
 struct Inner {
-    exit_reserve: usize,
+    config: RateLimitConfig,
     windows: Windows,
 }
 
@@ -63,22 +64,29 @@ impl Windows {
     }
 }
 
-fn window_capacity(limit: super::RateLimit) -> usize {
+fn window_capacity(limit: RateLimit) -> usize {
     limit.max_requests().min(MAX_INITIAL_CAPACITY)
+}
+
+/// Selects whether an admission may use the reserve-protected capacity.
+#[derive(Clone, Copy)]
+enum Admission {
+    Ordinary(RateLimitKind),
+    Exit,
 }
 
 impl RateLimiter {
     /// Creates a limiter using the supplied category budgets.
+    ///
+    /// The configuration's constructors guarantee that the exit reserve is
+    /// smaller than the order-mutation request limit, so ordinary
+    /// order-mutation capacity is always positive.
     #[must_use]
     pub fn new(config: RateLimitConfig) -> Self {
-        let exit_reserve = config.exit_reserve();
+        let windows = Windows::new(config);
         Self {
             state: Arc::new(State {
-                config,
-                inner: Mutex::new(Inner {
-                    exit_reserve,
-                    windows: Windows::new(config),
-                }),
+                inner: Mutex::new(Inner { config, windows }),
                 changed: Notify::new(),
             }),
         }
@@ -87,37 +95,27 @@ impl RateLimiter {
     /// Returns the configured category budgets, including the live exit reserve.
     #[must_use]
     pub fn config(&self) -> RateLimitConfig {
-        let exit_reserve = self.state.inner.lock().exit_reserve;
-        self.state.config.with_current_exit_reserve(exit_reserve)
+        self.state.inner.lock().config
     }
 
     /// Replaces the order-mutation exit reserve at runtime.
     ///
     /// Zero releases the reserve. Changes apply to every clone sharing this
-    /// limiter, preserve accepted admissions, and wake ordinary waiters so
-    /// they recheck capacity.
+    /// limiter, preserve accepted admissions, and wake waiters so they recheck
+    /// capacity. The same validation rules as
+    /// [`RateLimitConfig::with_exit_reserve`] apply.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] when `reserve` exceeds
-    /// [`MAX_EXIT_RESERVE`] or is not smaller than the order-mutation request
-    /// limit. Invalid changes leave the current reserve unchanged.
+    /// Returns [`Error::Configuration`] when `reserve` exceeds the maximum
+    /// exit reserve or is not smaller than the order-mutation request limit.
+    /// Invalid changes leave the current reserve unchanged.
     pub fn set_exit_reserve(&self, reserve: usize) -> Result<(), Error> {
-        let order_mutation_limit = self.state.config.order_mutation().max_requests();
-        if reserve > MAX_EXIT_RESERVE {
-            return Err(Error::Configuration(
-                ConfigurationError::ExitReserveExceedsMaximum,
-            ));
-        }
-        if reserve >= order_mutation_limit {
-            return Err(Error::Configuration(
-                ConfigurationError::ExitReserveExhaustsCapacity,
-            ));
-        }
         let changed = {
             let mut inner = self.state.inner.lock();
-            let changed = inner.exit_reserve != reserve;
-            inner.exit_reserve = reserve;
+            let next = inner.config.with_exit_reserve(reserve)?;
+            let changed = next != inner.config;
+            inner.config = next;
             changed
         };
         if changed {
@@ -136,7 +134,7 @@ impl RateLimiter {
     ///
     /// Returns [`RateLimitExceeded`] when the category's rolling window is full.
     pub fn try_acquire(&self, kind: RateLimitKind) -> Result<(), RateLimitExceeded> {
-        self.try_acquire_inner(kind, false)
+        self.try_acquire_inner(Admission::Ordinary(kind))
     }
 
     /// Attempts to admit one order-mutation request eligible for reserved exit capacity.
@@ -149,21 +147,29 @@ impl RateLimiter {
     /// Returns [`RateLimitExceeded`] when the aggregate order-mutation window
     /// is full.
     pub fn try_acquire_exit(&self) -> Result<(), RateLimitExceeded> {
-        self.try_acquire_inner(RateLimitKind::OrderMutation, true)
+        self.try_acquire_inner(Admission::Exit)
     }
 
-    fn try_acquire_inner(
-        &self,
-        kind: RateLimitKind,
-        is_exit: bool,
-    ) -> Result<(), RateLimitExceeded> {
-        let limit = self.state.config.limit(kind);
-        let now = Instant::now();
+    fn try_acquire_inner(&self, admission: Admission) -> Result<(), RateLimitExceeded> {
         let mut inner = self.state.inner.lock();
-        let capacity = if kind == RateLimitKind::OrderMutation && !is_exit {
-            limit.max_requests().saturating_sub(inner.exit_reserve)
-        } else {
-            limit.max_requests()
+        // Sample the clock while holding the admission lock: a timestamp taken
+        // before a contended lock would record the admission earlier than it
+        // happened and could expire it before a real rolling window elapses.
+        let now = Instant::now();
+        let (kind, limit, capacity) = match admission {
+            Admission::Ordinary(kind) => {
+                let limit = inner.config.limit(kind);
+                let capacity = if kind == RateLimitKind::OrderMutation {
+                    inner.config.ordinary_order_mutation_capacity()
+                } else {
+                    limit.max_requests()
+                };
+                (kind, limit, capacity)
+            }
+            Admission::Exit => {
+                let limit = inner.config.order_mutation();
+                (RateLimitKind::OrderMutation, limit, limit.max_requests())
+            }
         };
         let admitted = inner.windows.for_kind(kind);
         while admitted
@@ -176,7 +182,7 @@ impl RateLimiter {
             admitted.push_back(now);
             Ok(())
         } else {
-            let index = admitted.len().saturating_sub(capacity);
+            let index = admitted.len() - capacity;
             let retry_after = admitted.get(index).map_or(limit.window(), |entry| {
                 limit
                     .window()
@@ -188,7 +194,10 @@ impl RateLimiter {
 
     /// Waits asynchronously until one ordinary request in `kind` may be admitted.
     ///
-    /// Dropping the future before admission leaves no reservation behind.
+    /// # Cancel safety
+    ///
+    /// Dropping the future before admission leaves no reservation behind:
+    /// capacity is consumed only when an admission succeeds.
     pub async fn acquire(&self, kind: RateLimitKind) {
         loop {
             let notified = self.state.changed.notified();
@@ -215,10 +224,17 @@ impl Default for RateLimiter {
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Barrier, thread, time::Duration};
+    use std::{
+        sync::{Barrier, mpsc},
+        thread,
+        time::Duration,
+    };
 
     use super::*;
-    use crate::core::rate::RateLimit;
+    use crate::core::{
+        error::ConfigurationError,
+        rate::{MAX_EXIT_RESERVE, RateLimit},
+    };
 
     const DOCUMENTED_KINDS: [RateLimitKind; 4] = [
         RateLimitKind::MarketData,
@@ -236,6 +252,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
         let config = RateLimitConfig::default()
             .with_order_mutation(limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
             .with_exit_reserve(reserve)
             .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
         RateLimiter::new(config)
@@ -270,6 +287,7 @@ mod tests {
     fn rate_limit_rejects_zero_requests_or_zero_window() {
         assert!(RateLimit::new(0, Duration::from_secs(1)).is_err());
         assert!(RateLimit::new(1, Duration::ZERO).is_err());
+        assert!(RateLimit::new(1, Duration::MAX).is_err());
     }
 
     #[test]
@@ -346,6 +364,40 @@ mod tests {
         assert!(
             expected < THREADS * ATTEMPTS_PER_THREAD,
             "the concurrent attempt count must exceed the documented limit"
+        );
+    }
+
+    #[test]
+    fn admission_timestamp_is_sampled_after_waiting_for_the_limiter_lock() {
+        let window = Duration::from_millis(200);
+        let limiter = RateLimiter::new(single_limit_config(
+            RateLimit::new(1, window)
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        ));
+        let lock_holder = limiter.state.inner.lock();
+        let (started_tx, started_rx) = mpsc::channel();
+        let worker = {
+            let limiter = limiter.clone();
+            thread::spawn(move || {
+                started_tx
+                    .send(())
+                    .unwrap_or_else(|_| panic!("test coordination channel must stay open"));
+                limiter.try_acquire(RateLimitKind::Auth)
+            })
+        };
+        started_rx
+            .recv()
+            .unwrap_or_else(|_| panic!("worker must report that it started"));
+        thread::sleep(window + Duration::from_millis(50));
+        drop(lock_holder);
+
+        worker
+            .join()
+            .unwrap_or_else(|_| panic!("worker thread must not panic"))
+            .unwrap_or_else(|error| panic!("blocked attempt must be admitted: {error}"));
+        assert!(
+            limiter.try_acquire(RateLimitKind::Auth).is_err(),
+            "an admission must not be timestamped before it acquired the lock"
         );
     }
 
@@ -441,7 +493,9 @@ mod tests {
 
         let small_limit = RateLimit::new(5, Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
-        let small = config.with_order_mutation(small_limit);
+        let small = config
+            .with_order_mutation(small_limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
         assert!(matches!(
             small.with_exit_reserve(5),
             Err(Error::Configuration(
@@ -455,6 +509,101 @@ mod tests {
                 .exit_reserve(),
             4
         );
+    }
+
+    #[test]
+    fn reducing_the_order_mutation_limit_below_the_reserve_is_rejected() {
+        let reserved = RateLimitConfig::default()
+            .with_exit_reserve(MAX_EXIT_RESERVE)
+            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+        let too_small = RateLimit::new(MAX_EXIT_RESERVE, Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        assert!(matches!(
+            reserved.with_order_mutation(too_small),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExhaustsCapacity
+            ))
+        ));
+        assert_eq!(reserved.exit_reserve(), MAX_EXIT_RESERVE);
+        assert_eq!(reserved.order_mutation().max_requests(), 600);
+
+        let one_ordinary_slot = RateLimit::new(MAX_EXIT_RESERVE + 1, Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let adjusted = reserved
+            .with_order_mutation(one_ordinary_slot)
+            .unwrap_or_else(|error| panic!("reserve below the new limit must be valid: {error}"));
+        assert_eq!(adjusted.exit_reserve(), MAX_EXIT_RESERVE);
+        assert_eq!(adjusted.ordinary_order_mutation_capacity(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn builder_sequence_cannot_drop_ordinary_capacity_to_zero() {
+        let reserved = RateLimitConfig::default()
+            .with_exit_reserve(MAX_EXIT_RESERVE)
+            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+        let tiny = RateLimit::new(5, Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        assert!(matches!(
+            reserved.with_order_mutation(tiny),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExhaustsCapacity
+            ))
+        ));
+
+        let limit = RateLimit::new(5, Duration::from_secs(10))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let config = RateLimitConfig::default()
+            .with_exit_reserve(2)
+            .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"))
+            .with_order_mutation(limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        assert_eq!(config.ordinary_order_mutation_capacity(), 3);
+        let limiter = RateLimiter::new(config);
+        for _ in 0..3 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_err());
+        for _ in 0..2 {
+            assert!(limiter.try_acquire_exit().is_ok());
+        }
+        assert!(limiter.try_acquire_exit().is_err());
+    }
+
+    #[test]
+    fn configuration_and_runtime_exit_reserve_validation_agree() {
+        for limit_requests in [1, 5, 50, 51, 600] {
+            for reserve in [0, 1, 4, 50, 51] {
+                let limit = RateLimit::new(limit_requests, Duration::from_secs(60))
+                    .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+                let base = RateLimitConfig::default()
+                    .with_order_mutation(limit)
+                    .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+                let config_result = base.with_exit_reserve(reserve);
+                let limiter = RateLimiter::new(base);
+                let runtime_result = limiter.set_exit_reserve(reserve);
+                match (config_result, runtime_result) {
+                    (Ok(config), Ok(())) => {
+                        assert_eq!(config.exit_reserve(), reserve);
+                        assert_eq!(limiter.config().exit_reserve(), reserve);
+                    }
+                    (Err(config_error), Err(runtime_error)) => {
+                        assert_eq!(
+                            config_error.to_string(),
+                            runtime_error.to_string(),
+                            "limit {limit_requests}, reserve {reserve}"
+                        );
+                        assert_eq!(
+                            limiter.config().exit_reserve(),
+                            0,
+                            "a rejected runtime reserve must not change the limiter"
+                        );
+                    }
+                    _ => panic!(
+                        "configuration and runtime validation disagree for limit {limit_requests}, reserve {reserve}"
+                    ),
+                }
+            }
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -581,6 +730,26 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn dropping_a_waiting_acquire_leaves_no_reservation_behind() {
+        let limiter = reserved_limiter(5, 2);
+        for _ in 0..3 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+        {
+            let waiting = limiter.acquire(RateLimitKind::OrderMutation);
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+        }
+
+        limiter
+            .set_exit_reserve(0)
+            .unwrap_or_else(|error| panic!("releasing the reserve must succeed: {error}"));
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn releasing_the_reserve_wakes_all_ordinary_waiters_without_advancing_time() {
         let limiter = reserved_limiter(5, 2);
         for _ in 0..3 {
@@ -608,6 +777,7 @@ mod tests {
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
         let config = RateLimitConfig::default()
             .with_order_mutation(limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
             .with_exit_reserve(MAX_EXIT_RESERVE)
             .unwrap_or_else(|error| panic!("maximum reserve must be valid: {error}"));
         let limiter = RateLimiter::new(config);

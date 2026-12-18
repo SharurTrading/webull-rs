@@ -6,10 +6,14 @@
 use std::{fmt, time::Duration};
 
 use thiserror::Error;
+use tokio::time::Instant;
 
 use crate::core::error::{ConfigurationError, Error};
 
 /// Hard maximum number of order-mutation requests that may be reserved for exits.
+///
+/// A reserve must also be strictly smaller than the order-mutation request
+/// limit; see [`RateLimitConfig::with_exit_reserve`].
 pub const MAX_EXIT_RESERVE: usize = 50;
 
 /// One rolling-window request limit.
@@ -25,12 +29,10 @@ impl RateLimit {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when `max_requests` or `window` is
-    /// zero, or when the window cannot be represented on the monotonic clock.
+    /// zero, or when the window cannot be represented on the monotonic clock
+    /// used for admission.
     pub fn new(max_requests: usize, window: Duration) -> Result<Self, Error> {
-        if max_requests == 0
-            || window.is_zero()
-            || std::time::Instant::now().checked_add(window).is_none()
-        {
+        if max_requests == 0 || window.is_zero() || Instant::now().checked_add(window).is_none() {
             return Err(Error::Configuration(ConfigurationError::InvalidRateLimit));
         }
         Ok(Self {
@@ -86,11 +88,19 @@ impl fmt::Display for RateLimitKind {
 
 /// Rolling-window limits for each Webull request category.
 ///
-/// [`Default`] uses the documented Webull Agent Skills limits: 300 market-data
-/// requests per 60 seconds, 600 order place/replace/cancel requests per 60
-/// seconds, 2 order-query requests per 2 seconds, and 10 authentication
-/// requests per 30 seconds. The exit reserve defaults to zero and applies to
-/// the order-mutation budget.
+/// [`Default`] uses the category budgets from the
+/// [Webull AU Agent Skills rate limits](https://developer.webull.com.au/apis/docs/ai-friendly-resources/skills/):
+/// 300 market-data requests per 60 seconds, 600 order place/replace/cancel
+/// requests per 60 seconds, 2 order-query requests per 2 seconds, and 10
+/// authentication requests per 30 seconds. The exit reserve defaults to zero
+/// and applies to the order-mutation budget. Every constructor rejects a
+/// reserve that is not smaller than the order-mutation request limit, so
+/// ordinary order-mutation capacity is always positive.
+///
+/// The provider's [per-endpoint rate-limit reference](https://developer.webull.com/apis/docs/rate-limits/)
+/// is more granular and environment-specific; callers using custom endpoints
+/// should confirm that these shared category budgets stay within that
+/// deployment's documented limits.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct RateLimitConfig {
@@ -132,16 +142,8 @@ impl RateLimitConfig {
     /// [`MAX_EXIT_RESERVE`], or when it is not smaller than the order-mutation
     /// request limit.
     pub fn with_exit_reserve(mut self, reserve: usize) -> Result<Self, Error> {
-        if reserve > MAX_EXIT_RESERVE {
-            return Err(Error::Configuration(
-                ConfigurationError::ExitReserveExceedsMaximum,
-            ));
-        }
-        if reserve >= self.order_mutation.max_requests {
-            return Err(Error::Configuration(
-                ConfigurationError::ExitReserveExhaustsCapacity,
-            ));
-        }
+        validate_exit_reserve(self.order_mutation, reserve)
+            .map_err(ExitReserveViolation::into_error)?;
         self.exit_reserve = reserve;
         Ok(self)
     }
@@ -152,11 +154,6 @@ impl RateLimitConfig {
         self.exit_reserve
     }
 
-    pub(crate) const fn with_current_exit_reserve(mut self, reserve: usize) -> Self {
-        self.exit_reserve = reserve;
-        self
-    }
-
     /// Replaces the market-data budget.
     #[must_use]
     pub const fn with_market_data(mut self, limit: RateLimit) -> Self {
@@ -165,10 +162,20 @@ impl RateLimitConfig {
     }
 
     /// Replaces the order place/replace/cancel budget.
-    #[must_use]
-    pub const fn with_order_mutation(mut self, limit: RateLimit) -> Self {
-        self.order_mutation = limit;
-        self
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] when the current exit reserve is not
+    /// smaller than `limit.max_requests()`. The reserve is never lowered or
+    /// reset to make the replacement fit.
+    pub const fn with_order_mutation(mut self, limit: RateLimit) -> Result<Self, Error> {
+        match validate_exit_reserve(limit, self.exit_reserve) {
+            Ok(()) => {
+                self.order_mutation = limit;
+                Ok(self)
+            }
+            Err(violation) => Err(violation.into_error()),
+        }
     }
 
     /// Replaces the order-query budget.
@@ -217,6 +224,47 @@ impl RateLimitConfig {
             RateLimitKind::Auth => self.auth,
         }
     }
+
+    /// Returns the order-mutation capacity left for ordinary requests.
+    ///
+    /// Every constructor rejects an exit reserve that is not smaller than the
+    /// order-mutation request limit, so the result is always positive.
+    pub(crate) const fn ordinary_order_mutation_capacity(self) -> usize {
+        self.order_mutation.max_requests() - self.exit_reserve
+    }
+}
+
+/// Why an exit reserve cannot be applied to an order-mutation limit.
+#[derive(Clone, Copy)]
+enum ExitReserveViolation {
+    ExceedsMaximum,
+    ExhaustsCapacity,
+}
+
+impl ExitReserveViolation {
+    const fn into_error(self) -> Error {
+        match self {
+            Self::ExceedsMaximum => {
+                Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
+            }
+            Self::ExhaustsCapacity => {
+                Error::Configuration(ConfigurationError::ExitReserveExhaustsCapacity)
+            }
+        }
+    }
+}
+
+const fn validate_exit_reserve(
+    limit: RateLimit,
+    reserve: usize,
+) -> Result<(), ExitReserveViolation> {
+    if reserve > MAX_EXIT_RESERVE {
+        Err(ExitReserveViolation::ExceedsMaximum)
+    } else if reserve >= limit.max_requests() {
+        Err(ExitReserveViolation::ExhaustsCapacity)
+    } else {
+        Ok(())
+    }
 }
 
 impl Default for RateLimitConfig {
@@ -232,11 +280,16 @@ impl Default for RateLimitConfig {
 }
 
 /// Refusal returned when a category's rolling window is already full.
+///
+/// `retry_after` is the earliest delay after which retrying the same admission
+/// class may fit, assuming the reserve and accepted admissions do not change
+/// in the meantime. A refusal reserves no capacity.
 #[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
 #[error("{kind} rate limit exceeded; retry after {retry_after:?}")]
 pub struct RateLimitExceeded {
     /// Category whose rolling window is full.
     pub kind: RateLimitKind,
-    /// Earliest delay after which the next request may fit.
+    /// Earliest delay after which retrying the same admission class may fit.
     pub retry_after: Duration,
 }

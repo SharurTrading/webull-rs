@@ -9,6 +9,10 @@
 //! Callers acquire credentials and choose whether to persist a verified token;
 //! this crate never reads environment files or writes secrets to disk.
 //!
+//! The crate is asynchronous and targets a caller-owned Tokio runtime. It
+//! spawns no background tasks, starts no runtime, and performs no automatic
+//! retries.
+//!
 //! Webull authenticates each request with an HMAC-SHA256 signature and, when
 //! token checking is enabled for the application, an additional access token
 //! obtained through the Webull app 2FA flow. [`Client::authenticate`] runs the
@@ -27,6 +31,9 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! The example is `no_run` because authentication contacts Webull. Offline
+//! contract tests use [`Endpoints::custom`] with a loopback fixture server.
 
 mod auth;
 mod client;
@@ -44,11 +51,15 @@ pub use core::Endpoints;
 pub use core::VenueMessage;
 /// Time source abstraction for deterministic request signing.
 pub use core::{Clock, SystemClock};
-/// Client errors, configuration failures, and transport categories.
-pub use core::{ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure};
+/// Client errors, configuration failures, validation failures, and transport categories.
+pub use core::{
+    ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure, ValidationError,
+};
 /// Shared Webull request rate limits and rolling-window admission.
 pub use core::{
     MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimiter,
 };
+/// UTC timestamp type used in public clock and token-expiry APIs.
+pub use jiff::Timestamp;
 /// Decimal type used for provider prices, money, volumes, and percentages.
 pub use rust_decimal::Decimal;

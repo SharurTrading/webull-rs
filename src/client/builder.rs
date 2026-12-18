@@ -9,9 +9,9 @@ use parking_lot::Mutex;
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::{
-    auth::Credentials,
+    auth::{Credentials, is_valid_token_value},
     client::{
-        api::Client,
+        api::{Client, TokenState},
         transport::{build_http_client, generate_nonce},
     },
     core::{
@@ -62,12 +62,16 @@ impl ClientBuilder {
     }
 
     /// Sets the per-request HTTP timeout. The default is 15 seconds.
+    ///
+    /// A zero timeout is rejected by [`ClientBuilder::build`].
     pub fn request_timeout(mut self, timeout: Duration) -> Self {
         self.request_timeout = timeout;
         self
     }
 
     /// Sets the maximum response body size in bytes. The default is 16 MiB.
+    ///
+    /// A zero limit is rejected by [`ClientBuilder::build`].
     pub fn response_limit(mut self, limit: usize) -> Self {
         self.response_limit = limit;
         self
@@ -81,8 +85,10 @@ impl ClientBuilder {
 
     /// Replaces the source of per-request signature nonces.
     ///
-    /// The source must return a fresh nonce for every request. Production
-    /// callers should keep the default cryptographic random source.
+    /// The source must return a fresh non-empty nonce made only of visible
+    /// ASCII characters for every request; an invalid nonce is refused with
+    /// [`Error::Validation`] before the request is sent. Production callers
+    /// should keep the default cryptographic random source.
     pub fn nonce_source(
         mut self,
         source: impl Fn() -> Result<String, Error> + Send + Sync + 'static,
@@ -96,7 +102,12 @@ impl ClientBuilder {
     /// [`Client::authenticate`] passes this value to the create-token request
     /// so the provider can validate and reuse the existing token instead of
     /// creating a new 2FA challenge. The token is not sent as an active
-    /// request header until authentication succeeds.
+    /// request header until authentication succeeds, and it is zeroized when
+    /// dropped.
+    ///
+    /// [`ClientBuilder::build`] rejects an empty token or one containing
+    /// characters outside visible ASCII, because such a token cannot be sent
+    /// unchanged as an HTTP header value.
     pub fn existing_access_token(mut self, token: impl Into<String>) -> Self {
         self.existing_access_token = Some(SecretString::from(token.into()));
         self
@@ -105,6 +116,7 @@ impl ClientBuilder {
     /// Sets how long [`Client::authenticate`] waits for a pending token.
     ///
     /// The default is five minutes, matching the provider's verification window.
+    /// A zero timeout is rejected by [`ClientBuilder::build`].
     pub fn token_wait_timeout(mut self, timeout: Duration) -> Self {
         self.token_wait_timeout = timeout;
         self
@@ -112,16 +124,18 @@ impl ClientBuilder {
 
     /// Sets the interval between token status checks while verification is pending.
     ///
-    /// The default is five seconds.
+    /// The default is five seconds. A zero interval is rejected by
+    /// [`ClientBuilder::build`].
     pub fn token_poll_interval(mut self, interval: Duration) -> Self {
         self.token_poll_interval = interval;
         self
     }
 
-    /// Replaces this client's private category rate-limit budgets.
+    /// Replaces this client's category rate-limit budgets.
     ///
     /// The default uses the documented Webull limits. Clones of the built
-    /// client share the resulting limiter.
+    /// client share the resulting limiter. A limiter passed through
+    /// [`ClientBuilder::rate_limiter`] is shared explicitly instead.
     pub fn rate_limits(mut self, config: RateLimitConfig) -> Self {
         self.rate_limiter = RateLimiter::new(config);
         self
@@ -140,8 +154,10 @@ impl ClientBuilder {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] when a timeout or limit is zero, a
-    /// supplied existing token is invalid, or TLS/HTTP client setup fails.
+    /// Returns [`Error::Configuration`] when the request timeout, response
+    /// limit, token polling interval, or token wait timeout is zero, when a
+    /// supplied existing access token is empty or contains characters outside
+    /// visible ASCII, or when TLS/HTTP client setup fails.
     pub fn build(self) -> Result<Client, Error> {
         if self.request_timeout.is_zero() {
             return Err(Error::Configuration(
@@ -163,13 +179,12 @@ impl ClientBuilder {
                 ConfigurationError::InvalidTokenWaitDuration,
             ));
         }
-        if let Some(existing) = &self.existing_access_token {
-            let value = existing.expose_secret();
-            if value.is_empty() || value.trim() != value || value.chars().any(char::is_control) {
-                return Err(Error::Configuration(
-                    ConfigurationError::InvalidExistingToken,
-                ));
-            }
+        if let Some(existing) = &self.existing_access_token
+            && !is_valid_token_value(existing.expose_secret())
+        {
+            return Err(Error::Configuration(
+                ConfigurationError::InvalidExistingToken,
+            ));
         }
         let http = build_http_client(self.request_timeout)?;
         Ok(Client {
@@ -179,8 +194,9 @@ impl ClientBuilder {
             response_limit: self.response_limit,
             clock: self.clock,
             nonce_source: self.nonce_source,
-            token: Arc::new(Mutex::new(None)),
-            existing_access_token: Arc::new(Mutex::new(self.existing_access_token)),
+            token_state: Arc::new(Mutex::new(TokenState::with_pending_existing(
+                self.existing_access_token,
+            ))),
             token_wait_timeout: self.token_wait_timeout,
             token_poll_interval: self.token_poll_interval,
             rate_limiter: self.rate_limiter,

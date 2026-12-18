@@ -45,7 +45,8 @@ pub enum ConfigurationError {
     /// A required credential value was missing.
     #[error("missing credential: {0}")]
     MissingCredential(CredentialField),
-    /// A credential value was empty, padded, or not a valid header value.
+    /// A credential value was empty, had surrounding whitespace, or contained
+    /// a character not permitted for that field.
     #[error("invalid credential: {0}")]
     InvalidCredential(CredentialField),
     /// The configured request timeout was zero.
@@ -69,7 +70,8 @@ pub enum ConfigurationError {
     /// The token wait deadline could not be represented.
     #[error("token wait duration is out of range")]
     InvalidTokenWaitDuration,
-    /// A supplied existing access token was empty or padded.
+    /// A supplied existing access token was empty or contained a character
+    /// outside visible ASCII, so it could not be sent as a header value.
     #[error("existing access token is invalid")]
     InvalidExistingToken,
     /// The TLS trust configuration could not be built.
@@ -78,16 +80,13 @@ pub enum ConfigurationError {
     /// The HTTP transport client could not be built.
     #[error("HTTP client configuration failed")]
     HttpClientBuild,
-    /// The response body limit or another counter overflowed.
-    #[error("internal limit overflow")]
-    LimitOverflow,
 }
 
 /// Safe category for a failure before a complete HTTP response arrived.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum TransportFailure {
-    /// Complete response headers timed out.
+    /// The request timed out before complete response headers arrived.
     ResponseHeadersTimeout,
     /// The request failed before complete response headers arrived.
     ResponseHeadersFailed,
@@ -103,29 +102,63 @@ pub enum TransportFailure {
 pub enum DecodeFailure {
     /// The response body was not valid JSON.
     Json,
+    /// The response body was valid JSON but not the expected object shape.
+    UnexpectedShape,
     /// A required JSON field was absent.
     MissingField(&'static str),
     /// A JSON field was present but had an unsupported shape or value.
     InvalidField(&'static str),
 }
 
+/// A request value rejected by pre-send validation.
+#[derive(Clone, Copy, Debug, Eq, Error, PartialEq)]
+#[non_exhaustive]
+pub enum ValidationError {
+    /// The injected nonce source returned an empty nonce or one containing a
+    /// character outside visible ASCII.
+    #[error("request nonce must be non-empty visible ASCII characters")]
+    Nonce,
+    /// A generated or derived value could not be represented as an HTTP header
+    /// value.
+    #[error("request header value is not valid")]
+    RequestHeader,
+}
+
 /// Client errors never retain request headers, tokens, or raw response bodies.
+///
+/// Provider error text is retained only as a redacted, zeroizing
+/// [`VenueMessage`]. HTTP errors retain the safe status, venue error code,
+/// request identifier, and parsed `Retry-After` timing when the provider
+/// supplied them; a body that could not be read keeps its status and the typed
+/// read failure as [`Self::HttpBodyUnreadable`]. Unknown venue error codes are
+/// reported as received and are never treated as a definitive rejection; the
+/// client performs no automatic retries.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum Error {
     /// Invalid client or endpoint configuration.
     #[error("configuration error: {0}")]
     Configuration(ConfigurationError),
-    /// Invalid caller input rejected before network admission.
-    #[error("invalid input: {0}")]
-    Validation(&'static str),
+    /// A request value failed validation before the request was sent.
+    #[error("invalid request value: {0}")]
+    Validation(ValidationError),
+    /// A request body could not be encoded before any request was sent.
+    #[error("{operation} request body could not be encoded")]
+    Encode {
+        /// Operation identity, never a signed URL.
+        operation: &'static str,
+    },
     /// Signing the request failed before any request was sent.
     #[error("request signing failed")]
     Signing,
     /// The operating system random source failed to produce a nonce.
     #[error("secure random source failed")]
     Randomness,
-    /// The HTTP request failed without a complete response.
+    /// The HTTP request failed before complete response headers arrived.
+    ///
+    /// Body-read failures after headers arrived are reported as
+    /// [`Self::HttpBodyUnreadable`] with their HTTP status; no partial body is
+    /// retained or exposed.
     #[error("{operation} failed during transport: {category:?}")]
     Transport {
         /// Operation identity, never a signed URL.
@@ -134,20 +167,58 @@ pub enum Error {
         category: TransportFailure,
     },
     /// The provider answered with a non-success HTTP status.
+    ///
+    /// The variant is non-exhaustive so additional safe provider evidence can
+    /// be retained without breaking pattern matches.
     #[error("{operation} returned HTTP {status}{}", HttpCodeSuffix(error_code.as_deref()))]
+    #[non_exhaustive]
     Http {
         /// Operation identity, never a signed URL.
         operation: &'static str,
         /// HTTP status code.
         status: u16,
-        /// Provider error code, when the response carried one.
+        /// Provider error code, when the response carried one. Unknown future
+        /// codes are preserved verbatim and do not imply definitive rejection.
         error_code: Option<String>,
         /// Provider request identifier, when present.
         request_id: Option<String>,
-        /// Provider explanation, redacted in formatting and debugging.
+        /// Retry timing parsed from the provider's `Retry-After` header, when
+        /// the header was present and parseable as delta-seconds or an
+        /// HTTP-date. `None` when the header was absent or unparseable.
+        retry_after: Option<Duration>,
+        /// Provider explanation, redacted in formatting and debugging and
+        /// zeroized on drop.
         message: Option<VenueMessage>,
     },
+    /// The provider answered with an HTTP status, but the response body could
+    /// not be read.
+    ///
+    /// This covers successful and non-success statuses alike. HTTP status,
+    /// request identifier, `Retry-After` timing, and the typed body-read
+    /// failure are retained; the venue error code and message are unavailable
+    /// because the body could not be read. No default or empty body is
+    /// substituted for the failed read.
+    #[error("{operation} returned HTTP {status}; the response body could not be read")]
+    #[non_exhaustive]
+    HttpBodyUnreadable {
+        /// Operation identity, never a signed URL.
+        operation: &'static str,
+        /// HTTP status code.
+        status: u16,
+        /// Provider request identifier, when present.
+        request_id: Option<String>,
+        /// Retry timing parsed from the provider's `Retry-After` header, when
+        /// the header was present and parseable.
+        retry_after: Option<Duration>,
+        /// Typed failure while reading the response body.
+        #[source]
+        body_error: Box<Error>,
+    },
     /// The response exceeded the configured streaming size bound.
+    ///
+    /// Reported as the source of [`Self::HttpBodyUnreadable`] so the HTTP
+    /// status is retained. The partial body read before the bound was
+    /// recognized is discarded and zeroized; it is not exposed.
     #[error("{operation} response exceeded the configured {limit}-byte limit")]
     ResponseTooLarge {
         /// Operation identity, never a signed URL.
@@ -156,6 +227,9 @@ pub enum Error {
         limit: usize,
     },
     /// A successful response did not match the expected wire model.
+    ///
+    /// The response body is not retained; only the safe failure category is
+    /// kept.
     #[error("{operation} returned an invalid response: {failure:?}")]
     Decode {
         /// Operation identity, never a signed URL.
@@ -171,11 +245,30 @@ pub enum Error {
         /// Last observed token status.
         last_status: TokenStatus,
     },
-    /// Token status is not usable for authenticated requests.
-    #[error("access token is not usable: {status}")]
+    /// Token lifecycle status is not usable for authenticated requests.
+    ///
+    /// Returned when the provider reports a status other than `NORMAL` or
+    /// `PENDING`, including `EXPIRED`, `INVALID`, and unrecognized future
+    /// statuses.
+    #[error("access token is not usable (provider status: {status})")]
     TokenNotUsable {
-        /// Observed unusable token status.
+        /// Observed provider token status.
         status: TokenStatus,
+    },
+    /// A `NORMAL` token's expiry has passed according to the client clock.
+    ///
+    /// The observed provider status is preserved rather than rewritten to
+    /// `EXPIRED`, and the provider expiry and the clock value used for the
+    /// check are retained as evidence. The token is neither installed nor
+    /// sent.
+    #[error("access token expired at {expires_at} (checked at {now}; provider status: {status})")]
+    TokenExpired {
+        /// Observed provider token status.
+        status: TokenStatus,
+        /// Expiry reported by the provider.
+        expires_at: jiff::Timestamp,
+        /// Client clock value used for the expiry check.
+        now: jiff::Timestamp,
     },
 }
 
