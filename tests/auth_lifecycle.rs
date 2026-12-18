@@ -169,7 +169,7 @@ async fn clearing_after_config_refunds_queued_authentication_and_prevents_token_
 }
 
 #[tokio::test]
-async fn clearing_during_signing_prevents_token_request_commit() {
+async fn clearing_during_nonce_preparation_prevents_token_request_commit() {
     let server = MockServer::start_async().await;
     let config = server
         .mock_async(|when, then| {
@@ -216,7 +216,7 @@ async fn clearing_during_signing_prevents_token_request_commit() {
 }
 
 #[tokio::test]
-async fn direct_config_rechecks_installed_token_after_signing_and_refunds_admission() {
+async fn clearing_installed_token_during_nonce_preparation_refuses_config_and_refunds() {
     let server = MockServer::start_async().await;
     let unsigned = server
         .mock_async(|when, then| {

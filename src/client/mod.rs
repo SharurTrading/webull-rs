@@ -5,6 +5,7 @@
 
 mod api;
 mod builder;
+mod rest_connection;
 pub(crate) mod transport;
 
 pub use api::Client;

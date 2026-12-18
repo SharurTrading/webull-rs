@@ -203,14 +203,18 @@ impl Drop for AuthenticationAttempt<'_> {
 
 /// Async Webull `OpenAPI` client.
 ///
-/// Clones share the HTTP client, the token lifecycle state (installed token
-/// and pending reuse hint), and the rate-limit budgets. The caller owns the
-/// Tokio runtime, including its I/O and time drivers. Each REST request owns
-/// its HTTP/1 connection and has no automatic retry or idle connection reuse.
+/// Clones share the HTTP client, its one idle transport slot, the token lifecycle
+/// state (installed token and pending reuse hint), and the rate-limit budgets.
+/// The caller owns the Tokio runtime, including its I/O and time drivers.
+/// Each REST request exclusively drives its HTTP/1 connection. A clean,
+/// fully flushed connection may return to the idle slot for reuse in the same
+/// runtime until 15 seconds of idle age. Concurrent requests can establish
+/// separate connections. No automatic retry or background connection task runs.
 /// Remote hostname resolution is explicitly supplied by the caller.
 ///
 /// Rate admission is awaited before a request is signed, so the request
-/// timestamp and signature are produced after any queue wait. Admission is
+/// timestamp and signature are produced after the queue wait and connection
+/// preparation. Admission is
 /// bounded by the configured admission timeout (by default the request
 /// timeout). A refused admission or queued deadline expiry returns
 /// [`Error::RateLimitExceeded`] with the operation, category, reason, and
