@@ -131,7 +131,7 @@ impl RateLimitConfig {
     /// Returns [`Error::Configuration`] when `reserve` exceeds
     /// [`MAX_EXIT_RESERVE`], or when it is not smaller than the order-mutation
     /// request limit.
-    pub const fn with_exit_reserve(mut self, reserve: usize) -> Result<Self, Error> {
+    pub fn with_exit_reserve(mut self, reserve: usize) -> Result<Self, Error> {
         if reserve > MAX_EXIT_RESERVE {
             return Err(Error::Configuration(
                 ConfigurationError::ExitReserveExceedsMaximum,

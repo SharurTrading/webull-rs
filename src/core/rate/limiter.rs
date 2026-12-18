@@ -553,6 +553,118 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn ordinary_waiter_stays_blocked_when_exits_consume_the_reserve() {
+        let limiter = reserved_limiter(5, 2);
+        for _ in 0..3 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+        let waiter_limiter = limiter.clone();
+        let waiter = tokio::spawn(async move {
+            waiter_limiter.acquire(RateLimitKind::OrderMutation).await;
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+
+        assert!(limiter.try_acquire_exit().is_ok());
+        assert!(limiter.try_acquire_exit().is_ok());
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "exit admissions must not release the aggregate limit to ordinary waiters"
+        );
+        assert!(limiter.try_acquire_exit().is_err());
+
+        tokio::time::advance(Duration::from_secs(10)).await;
+        waiter
+            .await
+            .unwrap_or_else(|error| panic!("waiting task must finish: {error}"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn releasing_the_reserve_wakes_all_ordinary_waiters_without_advancing_time() {
+        let limiter = reserved_limiter(5, 2);
+        for _ in 0..3 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+
+        let first = limiter.acquire(RateLimitKind::OrderMutation);
+        let second = limiter.acquire(RateLimitKind::OrderMutation);
+        tokio::pin!(first, second);
+        assert!(futures_util::poll!(first.as_mut()).is_pending());
+        assert!(futures_util::poll!(second.as_mut()).is_pending());
+
+        let started = tokio::time::Instant::now();
+        limiter
+            .set_exit_reserve(0)
+            .unwrap_or_else(|error| panic!("releasing the reserve must succeed: {error}"));
+        assert!(futures_util::poll!(first.as_mut()).is_ready());
+        assert!(futures_util::poll!(second.as_mut()).is_ready());
+        assert_eq!(tokio::time::Instant::now(), started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_reserve_cap_of_fifty_limits_ordinary_requests_but_not_exits() {
+        let limit = RateLimit::new(60, Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let config = RateLimitConfig::default()
+            .with_order_mutation(limit)
+            .with_exit_reserve(MAX_EXIT_RESERVE)
+            .unwrap_or_else(|error| panic!("maximum reserve must be valid: {error}"));
+        let limiter = RateLimiter::new(config);
+        for _ in 0..10 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_err());
+        for _ in 0..MAX_EXIT_RESERVE {
+            assert!(limiter.try_acquire_exit().is_ok());
+        }
+        assert!(limiter.try_acquire_exit().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exit_reserve_only_applies_to_order_mutation_bucket() {
+        let limiter = reserved_limiter(5, 4);
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_err());
+        assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
+        assert!(limiter.try_acquire(RateLimitKind::MarketData).is_ok());
+        assert!(limiter.try_acquire(RateLimitKind::OrderQuery).is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn runtime_reserve_changes_preserve_admissions_and_retry_timing() {
+        let limiter = reserved_limiter(5, 2);
+        for _ in 0..3 {
+            assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        }
+        tokio::time::advance(Duration::from_secs(3)).await;
+        limiter
+            .set_exit_reserve(0)
+            .unwrap_or_else(|error| panic!("releasing the reserve must succeed: {error}"));
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+        let refused = limiter
+            .try_acquire(RateLimitKind::OrderMutation)
+            .err()
+            .unwrap_or_else(|| panic!("full aggregate window must refuse"));
+        assert_eq!(refused.retry_after, Duration::from_secs(7));
+
+        limiter
+            .set_exit_reserve(4)
+            .unwrap_or_else(|error| panic!("increasing the reserve must succeed: {error}"));
+        let refused = limiter
+            .try_acquire(RateLimitKind::OrderMutation)
+            .err()
+            .unwrap_or_else(|| panic!("raised reserve must refuse ordinary requests"));
+        assert_eq!(refused.retry_after, Duration::from_secs(10));
+        let exit_refused = limiter
+            .try_acquire_exit()
+            .err()
+            .unwrap_or_else(|| panic!("full aggregate window must refuse exits"));
+        assert_eq!(exit_refused.retry_after, Duration::from_secs(7));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn runtime_reserve_changes_wake_ordinary_waiters_and_reject_invalid_values() {
         let limiter = reserved_limiter(5, 2);
         for _ in 0..3 {
