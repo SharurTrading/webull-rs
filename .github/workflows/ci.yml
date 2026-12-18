@@ -7,20 +7,25 @@ on:
   pull_request:
   push:
     branches: [main]
+  schedule:
+    - cron: "17 6 * * 1"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# WB-CI-01 requires every PR and main push to run the complete gate set. Keep
+# the jobs below unconditional: schedule and workflow_dispatch runs also use
+# full scope. Path filtering that skips these checks is not permitted here.
 jobs:
   quality:
     name: quality
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -46,6 +51,12 @@ jobs:
           # Discard caches containing extracted sources and exercise post-job cleanup.
           key: package-sources-excluded
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          fallback: none
+          tool: cargo-nextest@0.9.140
+
       - name: Formatting
         run: cargo fmt --all -- --check
 
@@ -53,10 +64,16 @@ jobs:
         run: bash scripts/ci/check_spdx_headers.sh
 
       - name: Clippy
-        run: cargo clippy --all-targets --all-features --locked -- -D warnings
+        run: >-
+          cargo clippy --all-targets --all-features --locked --
+          -D warnings
+          -D clippy::pedantic
+          -D clippy::await_holding_lock
+          -D clippy::expect_used
+          -D clippy::unwrap_used
 
       - name: Tests
-        run: cargo test --all-targets --all-features --locked
+        run: cargo nextest run --all-targets --all-features --locked --no-fail-fast
 
       - name: Documentation tests
         run: cargo test --doc --all-features --locked

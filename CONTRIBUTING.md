@@ -13,8 +13,13 @@ The checked-in toolchain installs Rust, Clippy, and rustfmt. Local checks are:
 ```sh
 cargo fmt --all -- --check
 bash scripts/ci/check_spdx_headers.sh
-cargo clippy --all-targets --all-features --locked -- -D warnings
-cargo test --all-targets --all-features --locked
+cargo clippy --all-targets --all-features --locked -- \
+  -D warnings \
+  -D clippy::pedantic \
+  -D clippy::await_holding_lock \
+  -D clippy::expect_used \
+  -D clippy::unwrap_used
+cargo nextest run --all-targets --all-features --locked --no-fail-fast
 cargo test --doc --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --all-features --no-deps --locked
 cargo package --locked
@@ -24,10 +29,11 @@ npx --yes markdownlint-cli2@0.23.3
 gitleaks git --no-banner --redact --log-opts="--all" .
 ```
 
-Install `cargo-deny`, `cargo-audit`, Gitleaks, and Node.js separately when running
-their checks locally; CI pins its tool versions. Package verification requires a
-clean checkout. Before the first commit, `cargo package --locked --allow-dirty` can
-validate local work without publishing anything.
+Install `cargo-deny`, `cargo-audit`, `cargo-nextest`, Gitleaks, and Node.js
+separately when running their checks locally; CI pins its tool versions.
+Package verification requires a clean checkout. Before the first commit,
+`cargo package --locked --allow-dirty` can validate local work without publishing
+anything.
 
 Optionally enable the formatting/Clippy pre-commit hook:
 
