@@ -9,10 +9,12 @@ use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, Visitor},
 };
+use zeroize::Zeroize;
 
+use crate::trading_account::AccountTaxType;
 use crate::{Decimal, Timestamp, VenueMessage, core::wire, market_data::StockSymbol};
 
-use super::{ClientOrderId, OrderId, OrderPaginationKey};
+use super::{ClientOrderId, ComboOrderId, OrderId, OrderPaginationKey, TradeId};
 
 /// Supported US equity order sides, as listed by the AU order route schemas.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -51,6 +53,12 @@ pub enum TimeInForce {
     Day,
     /// Good-till-canceled (`GTC`).
     Gtc,
+    /// Immediate-or-cancel (`IOC`), regional read evidence outside the submission ceiling.
+    Ioc,
+    /// Good-till-date (`GTD`), regional read evidence outside the submission ceiling.
+    Gtd,
+    /// Fill-or-kill (`FOK`), regional read evidence outside the submission ceiling.
+    Fok,
 }
 
 /// Trading scope requested for a US equity order; distinct from an observed
@@ -67,6 +75,12 @@ pub enum OrderTradingSession {
     Night,
     /// Includes overnight hours (`ALL_DAY`).
     AllDay,
+    /// Legacy Hong Kong response spelling (`Y`); unavailable for US equity submission.
+    #[serde(rename = "Y")]
+    LegacyYes,
+    /// Legacy Hong Kong response spelling (`N`); unavailable for US equity submission.
+    #[serde(rename = "N")]
+    LegacyNo,
 }
 
 /// The provider's reported order sizing method.
@@ -115,6 +129,32 @@ impl UnknownOrderStatus {
     }
 }
 
+/// Exact provider text used as read-only order-scope evidence. It is
+/// redacted and zeroized, and does not grant permission to trade a product.
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[serde(try_from = "String")]
+pub struct OrderEvidenceCode(VenueMessage);
+
+impl TryFrom<String> for OrderEvidenceCode {
+    type Error = &'static str;
+
+    fn try_from(mut value: String) -> Result<Self, Self::Error> {
+        if value.is_empty() || value.chars().any(char::is_control) {
+            value.zeroize();
+            return Err("invalid provider order evidence");
+        }
+        Ok(Self(VenueMessage::new(value)))
+    }
+}
+
+impl OrderEvidenceCode {
+    /// Returns the original provider text explicitly; never log it automatically.
+    #[must_use]
+    pub fn expose_sensitive_text(&self) -> &str {
+        self.0.expose_sensitive_text()
+    }
+}
+
 /// Status reported by Webull's order endpoints. An unrecognized status is never
 /// decoded to a known rejection, acceptance, or fill status.
 #[derive(Debug, Eq, PartialEq)]
@@ -126,6 +166,8 @@ pub enum OrderStatus {
     Submitted,
     /// Canceled (`CANCELED`).
     Canceled,
+    /// Canceled (`CANCELLED`), as documented in US, BR and MX REST references.
+    Cancelled,
     /// Fully filled (`FILLED`).
     Filled,
     /// Failed (`FAILED`).
@@ -144,6 +186,7 @@ impl OrderStatus {
             Self::Pending => Some("PENDING"),
             Self::Submitted => Some("SUBMITTED"),
             Self::Canceled => Some("CANCELED"),
+            Self::Cancelled => Some("CANCELLED"),
             Self::Filled => Some("FILLED"),
             Self::Failed => Some("FAILED"),
             Self::PartialFilled => Some("PARTIAL_FILLED"),
@@ -168,6 +211,7 @@ impl<'de> Deserialize<'de> for OrderStatus {
                     "PENDING" => OrderStatus::Pending,
                     "SUBMITTED" => OrderStatus::Submitted,
                     "CANCELED" => OrderStatus::Canceled,
+                    "CANCELLED" => OrderStatus::Cancelled,
                     "FILLED" => OrderStatus::Filled,
                     "FAILED" => OrderStatus::Failed,
                     "PARTIAL_FILLED" => OrderStatus::PartialFilled,
@@ -192,6 +236,21 @@ pub struct PreviewEstimate {
     /// Estimated transaction fees.
     #[serde(deserialize_with = "wire::decimal")]
     pub estimated_transaction_fee: Decimal,
+    /// Hong Kong estimated fee breakdown.
+    #[serde(default, deserialize_with = "optional_object")]
+    pub estimated_transaction_fee_detail: Option<PreviewFeeDetail>,
+}
+
+/// Estimated fee breakdown documented by the Hong Kong preview response.
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PreviewFeeDetail {
+    /// Estimated commission breakdown.
+    #[serde(default, deserialize_with = "optional_object")]
+    pub commission: Option<Commission>,
+    /// Estimated itemized fee breakdown.
+    #[serde(default, deserialize_with = "optional_objects")]
+    pub fees: Option<Vec<Fee>>,
 }
 
 fn timestamp<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
@@ -242,6 +301,14 @@ pub struct OrderDetails {
     pub order_type: OrderType,
     /// Instrument type, when supplied.
     pub instrument_type: Option<OrderInstrumentType>,
+    /// Explicit provider market code, when supplied.
+    pub market: Option<OrderEvidenceCode>,
+    /// Explicit provider product category, when supplied.
+    pub category: Option<OrderEvidenceCode>,
+    /// Provider option strategy discriminator, if supplied.
+    pub option_strategy: Option<OrderEvidenceCode>,
+    /// Provider algorithm discriminator, if supplied.
+    pub algo_type: Option<OrderEvidenceCode>,
     /// Requested session scope, when supplied.
     pub support_trading_session: Option<OrderTradingSession>,
     /// Order duration.
@@ -258,12 +325,24 @@ pub struct OrderDetails {
     /// Stop trigger price, when supplied.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
     pub stop_price: Option<Decimal>,
-    /// Order placement time.
-    #[serde(deserialize_with = "timestamp")]
-    pub place_time: Timestamp,
-    /// Most recent fill time, when supplied.
+    /// Order placement time using the AU and other regional `place_time` spelling.
+    #[serde(default, deserialize_with = "optional_timestamp")]
+    pub place_time: Option<Timestamp>,
+    /// Placement time using the US, HK and JP `place_time_at` spelling.
+    #[serde(default, deserialize_with = "optional_timestamp")]
+    pub place_time_at: Option<Timestamp>,
+    /// Most recent fill time using the `filled_time` spelling.
     #[serde(default, deserialize_with = "optional_timestamp")]
     pub filled_time: Option<Timestamp>,
+    /// Most recent fill time using the `filled_time_at` spelling.
+    #[serde(default, deserialize_with = "optional_timestamp")]
+    pub filled_time_at: Option<Timestamp>,
+    /// Account tax classification reported in Japan.
+    pub account_tax_type: Option<AccountTaxType>,
+    /// Provider margin type text reported in Japan.
+    pub margin_type: Option<String>,
+    /// Japan history execution identifier, where supplied.
+    pub trade_id: Option<TradeId>,
 }
 
 /// One order returned by the open-orders or order-history route.
@@ -276,6 +355,8 @@ pub struct ListedOrder {
     /// Total order quantity, optional since the AU 2026-12-05 changelog update.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
     pub total_quantity: Option<Decimal>,
+    /// Sizing method, required by the US listing references.
+    pub entrust_type: Option<EntrustType>,
 }
 
 fn optional_object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
@@ -351,12 +432,114 @@ pub struct Fee {
 #[derive(Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct OrderGroup<T> {
-    /// Caller-assigned identifier for this normal order.
-    pub client_order_id: ClientOrderId,
+    /// Caller-assigned identifier in the group envelope when provided.
+    /// The US reference permits absence; the nested order retains its own ID.
+    pub client_order_id: Option<ClientOrderId>,
+    /// Provider combination identity, if independently supplied.
+    pub combo_order_id: Option<ComboOrderId>,
     /// Provider combination type.
     pub combo_type: OrderComboType,
     /// The single order in the provider envelope.
     pub order: T,
+}
+
+/// Documented provider order-combination codes observed by listing routes.
+/// Only NORMAL is supported for order submission.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ListedComboType {
+    /// Normal single order.
+    Normal,
+    /// Master order in a combination.
+    Master,
+    /// Take-profit order in a combination.
+    StopProfit,
+    /// Stop-loss order in a combination.
+    StopLoss,
+    /// One triggers other.
+    Oto,
+    /// One cancels other.
+    Oco,
+    /// One triggers one cancels other.
+    Otoco,
+}
+
+/// Positive provider evidence that an order listing row is outside the
+/// supported normal US stock/ETF contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OutsideScopeReason {
+    /// The provider returned a documented non-normal order combination.
+    Combination,
+    /// The provider returned another instrument product type.
+    InstrumentType,
+    /// The provider explicitly reported another market.
+    Market,
+    /// The provider explicitly reported another product category.
+    Category,
+    /// The provider reported an unsupported, documented order type.
+    OrderType,
+    /// The provider reported an algorithmic order.
+    Algorithm,
+    /// The provider reported a multi-leg option strategy.
+    OptionStrategy,
+}
+
+/// Read-only identification and discriminator evidence from an order outside
+/// the supported equity contract. It carries no trading or fill authority.
+#[derive(Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OutsideScopeOrder {
+    /// Nested caller order ID, when supplied.
+    pub client_order_id: Option<ClientOrderId>,
+    /// Nested venue order ID, when supplied.
+    pub order_id: Option<OrderId>,
+    /// Provider symbol text, when supplied.
+    pub symbol: Option<OrderEvidenceCode>,
+    /// Provider instrument type.
+    pub instrument_type: Option<OrderEvidenceCode>,
+    /// Explicit market code, when supplied.
+    pub market: Option<OrderEvidenceCode>,
+    /// Explicit product category, when supplied.
+    pub category: Option<OrderEvidenceCode>,
+    /// Provider order type.
+    pub order_type: Option<OrderEvidenceCode>,
+    /// Provider algorithm type, when supplied.
+    pub algo_type: Option<OrderEvidenceCode>,
+    /// Provider option strategy, when supplied.
+    pub option_strategy: Option<OrderEvidenceCode>,
+    /// Provider status text, retained without assigning business meaning.
+    pub status: Option<OrderEvidenceCode>,
+}
+
+/// A group identified as outside the supported US equity contract by explicit
+/// provider evidence. Group and nested order identities remain independent.
+#[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct OutsideScopeOrderGroup {
+    /// Positive scope discriminator.
+    pub reason: OutsideScopeReason,
+    /// Provider combination type.
+    pub combo_type: ListedComboType,
+    /// Group caller order ID, if supplied.
+    pub client_order_id: Option<ClientOrderId>,
+    /// Provider combination identity, if supplied.
+    pub combo_order_id: Option<ComboOrderId>,
+    /// Nested identifying evidence in provider source order.
+    pub orders: Vec<OutsideScopeOrder>,
+}
+
+/// One ordered listing entry. Equity rows are fully validated against the
+/// supported NORMAL contract; known outside-scope groups retain only
+/// read-only provider identity and discriminator evidence.
+#[derive(Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OrderPageEntry {
+    /// In-scope normal order.
+    Equity(Box<OrderGroup<ListedOrder>>),
+    /// Positively identified outside-scope order group.
+    OutsideScope(OutsideScopeOrderGroup),
 }
 
 /// One cursor-paginated page of history or open orders.
@@ -364,7 +547,7 @@ pub struct OrderGroup<T> {
 #[non_exhaustive]
 pub struct OrderPage {
     /// Order rows in provider response order.
-    pub data: Vec<OrderGroup<ListedOrder>>,
+    pub data: Vec<OrderPageEntry>,
     /// Opaque next-page cursor, absent on the final page.
     pub pagination_key: Option<OrderPaginationKey>,
 }

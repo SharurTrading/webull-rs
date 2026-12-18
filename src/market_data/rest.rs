@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! Signed AU market data HTTP route bindings.
+//! Signed regional market data HTTP route bindings.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -10,9 +10,9 @@ use serde::Serialize;
 use crate::{Client, DecodeFailure, Error};
 
 use super::{
-    FootprintRequest, Footprints, HistoricalBarsQuery, HistoricalBarsRequest, HistoryBarsBatch,
-    QuoteRequest, Quotes, Snapshot, SnapshotRequest, StockCategory, StockSymbol, TickRequest,
-    Ticks, wire,
+    FootprintRequest, Footprints, HistoricalBarSessions, HistoricalBarsQuery,
+    HistoricalBarsRequest, HistoryBarsBatch, QuoteRequest, Quotes, Snapshot, SnapshotRequest,
+    StockCategory, StockDataContract, StockSymbol, TickRequest, Ticks, wire,
 };
 
 const VERSION: &str = "v3";
@@ -90,6 +90,8 @@ impl Client {
     /// Returns a typed authentication, rate-admission, transport, venue, or
     /// decode failure. A mismatched response symbol is invalid evidence.
     pub async fn stock_ticks(&self, request: &TickRequest) -> Result<Ticks, Error> {
+        let contract = StockDataContract::for_region(self.endpoints().region());
+        contract.validate_category(request.category)?;
         let mut query = Query::new();
         query_pair(&mut query, "symbol", request.symbol.as_str());
         query_pair(&mut query, "category", request.category.as_str());
@@ -107,6 +109,17 @@ impl Client {
             |operation, body| {
                 let response: Ticks = wire::decode_object(operation, body)?;
                 verify_symbol(operation, &request.symbol, &response.symbol)?;
+                if contract.requires_tick_session()
+                    && response
+                        .result
+                        .iter()
+                        .any(|tick| tick.trading_session.is_none())
+                {
+                    return Err(Error::Decode {
+                        operation,
+                        failure: DecodeFailure::MissingField("trading_session"),
+                    });
+                }
                 Ok(response)
             },
         )
@@ -122,6 +135,8 @@ impl Client {
     /// Returns a typed authentication, rate-admission, transport, venue, or
     /// decode failure, including unsolicited or duplicate response symbol rows.
     pub async fn stock_snapshots(&self, request: &SnapshotRequest) -> Result<Vec<Snapshot>, Error> {
+        StockDataContract::for_region(self.endpoints().region())
+            .validate_category(request.category)?;
         let mut query = Query::new();
         query_pair(&mut query, "symbols", joined_symbols(&request.symbols));
         query_pair(&mut query, "category", request.category.as_str());
@@ -161,6 +176,8 @@ impl Client {
     /// Returns a typed authentication, rate-admission, transport, venue, or
     /// decode failure. A mismatched response symbol is invalid evidence.
     pub async fn stock_quotes(&self, request: &QuoteRequest) -> Result<Quotes, Error> {
+        let contract = StockDataContract::for_region(self.endpoints().region());
+        contract.validate_category(request.category)?;
         let mut query = Query::new();
         query_pair(&mut query, "symbol", request.symbol.as_str());
         query_pair(&mut query, "category", request.category.as_str());
@@ -178,6 +195,18 @@ impl Client {
             |operation, body| {
                 let response: Quotes = wire::decode_object(operation, body)?;
                 verify_symbol(operation, &request.symbol, &response.symbol)?;
+                if contract.requires_quote_order()
+                    && response
+                        .asks
+                        .iter()
+                        .chain(&response.bids)
+                        .any(|level| level.order.is_none())
+                {
+                    return Err(Error::Decode {
+                        operation,
+                        failure: DecodeFailure::MissingField("order"),
+                    });
+                }
                 Ok(response)
             },
         )
@@ -196,6 +225,8 @@ impl Client {
         &self,
         request: &FootprintRequest,
     ) -> Result<Vec<Footprints>, Error> {
+        StockDataContract::for_region(self.endpoints().region())
+            .validate_footprint_timespan(request.timespan)?;
         let mut query = Query::new();
         query_pair(&mut query, "symbols", joined_symbols(&request.symbols));
         query_pair(&mut query, "category", StockCategory::UsStock.as_str());
@@ -269,6 +300,8 @@ impl Client {
         symbols: &[StockSymbol],
         query: &HistoricalBarsQuery,
     ) -> Result<HistoryBarsBatch, Error> {
+        let contract = StockDataContract::for_region(self.endpoints().region());
+        contract.validate_bar_query(query)?;
         let body = crate::core::wire::encode(operation, &HistoricalBarsBody { symbols, query })?;
         self.market_data_post(
             operation,
@@ -282,6 +315,18 @@ impl Client {
                     symbols,
                     response.result.iter().map(|row| &row.symbol),
                 )?;
+                if contract.requires_bar_sessions()
+                    && response
+                        .result
+                        .iter()
+                        .flat_map(|row| &row.result)
+                        .any(|bar| bar.trading_sessions == HistoricalBarSessions::Omitted)
+                {
+                    return Err(Error::Decode {
+                        operation,
+                        failure: DecodeFailure::MissingField("trading_sessions"),
+                    });
+                }
                 Ok(response)
             },
         )

@@ -3,9 +3,13 @@
 
 //! Validated order submissions and query filters.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::{Timestamp, market_data::StockSymbol, trading_account::AccountId};
+use crate::{
+    Timestamp,
+    market_data::StockSymbol,
+    trading_account::{AccountId, AccountTaxType},
+};
 
 use super::{
     ClientOrderId, EntrustType, OrderCashAmount, OrderPaginationKey, OrderPrice, OrderQuantity,
@@ -111,6 +115,7 @@ pub struct NewOrder {
     pub(super) size: OrderSize,
     pub(super) support_trading_session: OrderTradingSession,
     pub(super) time_in_force: TimeInForce,
+    pub(super) japan: Option<JapanEquitySettings>,
 }
 
 impl NewOrder {
@@ -135,13 +140,60 @@ impl NewOrder {
             size: sizing,
             support_trading_session,
             time_in_force,
+            japan: None,
         }
+    }
+
+    /// Supplies the explicit Japan US-equity order settings. Required for
+    /// orders routed through Japan; rejected by other regional deployments.
+    #[must_use]
+    pub fn with_japan_settings(mut self, settings: JapanEquitySettings) -> Self {
+        self.japan = Some(settings);
+        self
     }
 
     /// Returns the caller-supplied order identity.
     #[must_use]
     pub fn client_order_id(&self) -> &ClientOrderId {
         &self.client_order_id
+    }
+}
+
+/// Trade currency for a Japan cash-account purchase of US equities.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[non_exhaustive]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum JapanTradeCurrency {
+    /// Japanese yen.
+    Jpy,
+    /// US dollars.
+    Usd,
+}
+
+/// Japan-specific US-equity request fields. The caller supplies account tax
+/// classification explicitly; the venue determines account eligibility.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JapanEquitySettings {
+    pub(super) account_tax_type: AccountTaxType,
+    pub(super) trade_currency: Option<JapanTradeCurrency>,
+}
+
+impl JapanEquitySettings {
+    /// Selects the required account tax classification without inferring it.
+    #[must_use]
+    pub const fn new(account_tax_type: AccountTaxType) -> Self {
+        Self {
+            account_tax_type,
+            trade_currency: None,
+        }
+    }
+
+    /// Selects the trade currency for a cash-account purchase of a US stock.
+    /// The caller is responsible for knowing whether the account is a cash account.
+    #[must_use]
+    pub const fn with_trade_currency(mut self, currency: JapanTradeCurrency) -> Self {
+        self.trade_currency = Some(currency);
+        self
     }
 }
 
@@ -303,7 +355,8 @@ impl OrderHistoryRequest {
 }
 
 /// Builder for documented optional history filters. The venue enforces its
-/// six-month look-back policy using venue time.
+/// regional look-back policy using venue time (AU documents six months;
+/// the US reference documents history available from 2018-05-21).
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct OrderHistoryRequestBuilder {

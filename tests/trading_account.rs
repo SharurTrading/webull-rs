@@ -8,8 +8,8 @@ use serde_json::json;
 use std::time::Duration;
 
 use webull_client::{
-    Client, Credentials, Decimal, Endpoints, Error, RateLimit, RateLimitConfig, RateLimitKind,
-    RateLimiter,
+    Client, Credentials, Decimal, Endpoints, Environment, Error, RateLimit, RateLimitConfig,
+    RateLimitKind, RateLimiter, Region,
     market_data::{StockCategory, StockSymbol},
     trading_account::{
         AccountClass, AccountId, AccountRequestError, AccountType, InstrumentPaginationKey,
@@ -18,6 +18,10 @@ use webull_client::{
 };
 
 async fn fixture_client(server: &MockServer) -> Client {
+    fixture_client_with_region(server, None).await
+}
+
+async fn fixture_client_with_region(server: &MockServer, region: Option<Region>) -> Client {
     let config = server
         .mock_async(|when, then| {
             when.method(GET).path("/openapi/config");
@@ -27,7 +31,18 @@ async fn fixture_client(server: &MockServer) -> Client {
         .await;
     let client = Client::builder(
         Credentials::new("fixture-app-key", "fixture-app-secret").expect("fixture credentials"),
-        Endpoints::custom(&server.base_url()).expect("fixture endpoints"),
+        region
+            .map_or_else(
+                || Endpoints::custom(&server.base_url()),
+                |region| {
+                    Endpoints::custom_for_region(
+                        region,
+                        Environment::Production,
+                        &server.base_url(),
+                    )
+                },
+            )
+            .expect("fixture endpoints"),
     )
     .build()
     .expect("fixture client");
@@ -55,6 +70,179 @@ fn instrument(symbol: &str, id: &str) -> serde_json::Value {
         "maintenance_margin_short":"0.7", "easy_to_borrow":false,
         "lot_size":"1", "currency":"USD", "sub_category":"COMMON_STOCK"
     })
+}
+
+#[test]
+fn documented_regional_account_classification_and_optional_position_identity_decode() {
+    let account = serde_json::from_value::<webull_client::trading_account::Account>(json!({
+        "account_id":"fixture-us-account",
+        "account_type":"MARGIN",
+        "account_class":"INDIVIDUAL_MARGIN",
+        "account_label":"Individual Margin"
+    }))
+    .expect("documented US account class");
+    assert_eq!(account.account_id.as_str(), "fixture-us-account");
+    assert_eq!(account.account_class, Some(AccountClass::IndividualMargin));
+    let position =
+        serde_json::from_value::<webull_client::trading_account::AccountPosition>(json!({
+            "currency":"JPY","quantity":"1","symbol":"AAPL","instrument_type":"EQUITY",
+            "last_price":"120.0","cost_price":"121.0","unrealized_profit_loss":"-1",
+            "available_quantity":"1","market_value":"120","exchange_code":"NSQ",
+            "instrument_id":"913256135","base_currency":"JPY","fx_rate":"1",
+            "base_currency_market_value":"120","account_tax_type":"GENERAL"
+        }))
+        .expect("documented JP position without position_id");
+    assert_eq!(position.quantity, decimal("1"));
+    assert!(position.position_id.is_none());
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "all regional account routes are exercised in the same schema fixture matrix"
+)]
+async fn regional_account_routes_retain_documented_fields_and_us_instrument_filter() {
+    for (region, account_type, account_class, currency) in [
+        (Region::Au, "CASH", "INDIVIDUAL_CASH", "USD"),
+        (Region::Us, "MARGIN", "INDIVIDUAL_MARGIN", "USD"),
+        (Region::Hk, "MARGIN", "INDIVIDUAL_MRGN", "HKD"),
+        (Region::Jp, "US_MARGIN", "INDIVIDUAL_US_MARGIN", "JPY"),
+        (Region::Sg, "MARGIN", "INDIVIDUAL_MRGN", "USD"),
+        (Region::Th, "CASH", "INDIVIDUAL_CASH", "THB"),
+        (Region::My, "CASH", "INDIVIDUAL_CASH", "USD"),
+        (Region::Uk, "CASH", "STOCK_ISA_CASH", "GBP"),
+        (Region::Br, "CASH", "INDIVIDUAL_CASH", "USD"),
+        (Region::Mx, "CASH", "INDIVIDUAL_CASH", "USD"),
+        (Region::Za, "CASH", "INDIVIDUAL_CASH", "USD"),
+        (Region::Eu, "US_MARGIN", "INDIVIDUAL_US_OPTION", "EUR"),
+    ] {
+        let server = MockServer::start_async().await;
+        let client = fixture_client_with_region(&server, Some(region)).await;
+        let list = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/accounts/list")
+                    .header("x-version", "v3");
+                then.json_body(json!([{
+                    "account_id":"fixture-account",
+                    "account_type":account_type,
+                    "account_class":account_class,
+                }]));
+            })
+            .await;
+        let mut assets = json!({
+            "currency":currency,"cash_balance":"1.25","market_value":"10","unrealized_profit_loss":"-0.25",
+        });
+        if region != Region::Us {
+            assets["buying_power"] = json!("5");
+        }
+        if matches!(region, Region::Hk | Region::My) {
+            assets["settled_cash"] = json!("1.25");
+            assets["unsettled_cash"] = json!("0");
+            assets["available_withdrawal"] = json!("3.0558743194E8");
+            assets["interests_unpaid"] = json!("0");
+        }
+        let mut balance = json!({
+            "total_asset_currency":currency,"total_cash_balance":"1.25",
+            "total_market_value":"10","total_unrealized_profit_loss":"-0.25",
+            "account_currency_assets":[assets],
+        });
+        if matches!(region, Region::Us | Region::Hk) {
+            balance["total_net_liquidation_value"] = json!("11.25");
+        }
+        if region == Region::Us {
+            balance["total_day_profit_loss"] = json!("0.25");
+        }
+        let balances = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/assets/balances/get")
+                    .query_param("account_id", account().as_str());
+                then.json_body(balance.clone());
+            })
+            .await;
+        let mut position = json!({
+            "position_id":"fixture-position",
+            "symbol":"AAPL","currency":currency,"instrument_type":"EQUITY",
+            "quantity":"0.25","last_price":"100","cost_price":"101","unrealized_profit_loss":"-0.25",
+        });
+        if region == Region::Jp {
+            position
+                .as_object_mut()
+                .expect("fixture object")
+                .remove("position_id");
+            position["instrument_id"] = json!("fixture-instrument");
+            position["exchange_code"] = json!("NASDAQ");
+            position["available_quantity"] = json!("0.25");
+            position["market_value"] = json!("25");
+            position["base_currency"] = json!("JPY");
+            position["fx_rate"] = json!("145");
+            position["base_currency_market_value"] = json!("3625");
+            position["account_tax_type"] = json!("GENERAL");
+        }
+        let positions = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/assets/positions/list")
+                    .query_param("account_id", account().as_str());
+                then.json_body(json!([position]));
+            })
+            .await;
+        let profiles = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/instruments/stocks/profiles/list")
+                    .query_param("category", "US_STOCK");
+                then.json_body(json!({"data":[instrument("AAPL","fixture-instrument")]}));
+            })
+            .await;
+        assert_eq!(
+            client.account_list().await.expect("regional account list")[0]
+                .account_id
+                .as_str(),
+            "fixture-account"
+        );
+        let balance = client
+            .account_balance(&account())
+            .await
+            .expect("regional balance");
+        assert_eq!(balance.balance.total_asset_currency.as_str(), currency);
+        assert_eq!(
+            balance.balance.account_currency_assets[0].buying_power,
+            (region != Region::Us).then(|| decimal("5"))
+        );
+        assert_eq!(
+            balance.balance.account_currency_assets[0].available_withdrawal,
+            matches!(region, Region::Hk | Region::My).then(|| decimal("305587431.94"))
+        );
+        let positions_result = client
+            .account_positions(&account())
+            .await
+            .expect("regional positions");
+        assert_eq!(
+            positions_result.positions[0].position_id.is_some(),
+            region != Region::Jp
+        );
+        assert_eq!(positions_result.positions[0].quantity, decimal("0.25"));
+        if region == Region::Jp {
+            assert_eq!(positions_result.positions[0].fx_rate, Some(decimal("145")));
+        }
+        let request = StockInstrumentRequest::builder()
+            .build()
+            .expect("fixture request");
+        assert_eq!(
+            client
+                .stock_instruments(&request)
+                .await
+                .expect("regional instruments")
+                .data[0]
+                .category,
+            StockCategory::UsStock
+        );
+        for mock in [list, balances, positions, profiles] {
+            mock.assert_async().await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -175,14 +363,20 @@ async fn account_routes_preserve_account_metadata_exact_balances_and_positions()
     );
     assert_eq!(
         result.balance.account_currency_assets[0].buying_power,
-        decimal("22.05")
+        Some(decimal("22.05"))
     );
     let result = client
         .account_positions(&requested)
         .await
         .expect("fixture positions");
     assert_eq!(result.account_id, requested);
-    assert_eq!(result.positions[0].position_id.as_str(), "position-0001");
+    assert_eq!(
+        result.positions[0]
+            .position_id
+            .as_ref()
+            .map(webull_client::trading_account::PositionId::as_str),
+        Some("position-0001")
+    );
     assert_eq!(result.positions[0].quantity, decimal("0.125000000001"));
     assert_eq!(result.positions[0].last_price, decimal("123.000000000012"));
     assert_eq!(

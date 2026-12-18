@@ -3,9 +3,11 @@
 
 //! Validated market data route requests.
 
+use jiff::{SignedDuration, tz::Offset};
 use serde::Serialize;
 
 use super::{MarketDataRequestError, StockCategory, StockSymbol, TradingSession, TradingSessions};
+use crate::Timestamp;
 
 pub(super) fn validate_symbols(
     symbols: &[StockSymbol],
@@ -165,7 +167,9 @@ impl QuoteRequest {
     }
 }
 
-/// AU footprint granularities, restricted to those listed on the route.
+/// Documented stock footprint granularities across the regional references.
+/// JP's explicit interval enum differs from other reviewed regions, and the
+/// client validates the applicable enum before sending a request.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FootprintTimespan {
@@ -177,8 +181,24 @@ pub enum FootprintTimespan {
     M1,
     /// Five minutes (`M5`).
     M5,
+    /// Fifteen minutes (`M15`, JP).
+    M15,
     /// Thirty minutes (`M30`).
     M30,
+    /// Sixty minutes (`M60`, JP).
+    M60,
+    /// One hundred twenty minutes (`M120`, JP).
+    M120,
+    /// Two hundred forty minutes (`M240`, JP).
+    M240,
+    /// Daily (`D`, JP).
+    D,
+    /// Weekly (`W`, JP).
+    W,
+    /// Monthly (`M`, JP).
+    M,
+    /// Yearly (`Y`, JP).
+    Y,
 }
 
 impl FootprintTimespan {
@@ -190,7 +210,15 @@ impl FootprintTimespan {
             Self::S15 => "S15",
             Self::M1 => "M1",
             Self::M5 => "M5",
+            Self::M15 => "M15",
             Self::M30 => "M30",
+            Self::M60 => "M60",
+            Self::M120 => "M120",
+            Self::M240 => "M240",
+            Self::D => "D",
+            Self::W => "W",
+            Self::M => "M",
+            Self::Y => "Y",
         }
     }
 }
@@ -280,7 +308,8 @@ impl FootprintRequestBuilder {
     }
 }
 
-/// Historical-bar granularities listed by the AU batch reference.
+/// Historical-bar granularities listed by the regional batch references.
+/// The US reference excludes the second-based granularities.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum BarTimespan {
@@ -312,18 +341,46 @@ pub enum BarTimespan {
     Y,
 }
 
+/// Price adjustment filter documented for the US and HK historical-bars
+/// routes. Other regions reject an explicitly selected adjustment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[non_exhaustive]
+pub enum BarAdjustment {
+    /// No adjustment (`NO_ADJ`).
+    #[serde(rename = "NO_ADJ")]
+    NoAdjustment,
+    /// Forward adjustment (`PRE_ADJ`).
+    #[serde(rename = "PRE_ADJ")]
+    Forward,
+    /// Backward adjustment (`AFTER_ADJ`).
+    #[serde(rename = "AFTER_ADJ")]
+    Backward,
+}
+
 /// Historical bar settings shared by single-symbol and batch queries.
 /// See the [AU historical bars reference](https://developer.webull.com.au/apis/docs/reference/historical-bars.md).
 #[derive(Clone, Debug, Serialize)]
 pub struct HistoricalBarsQuery {
-    category: StockCategory,
-    timespan: BarTimespan,
+    pub(super) category: StockCategory,
+    pub(super) timespan: BarTimespan,
     #[serde(skip_serializing_if = "Option::is_none")]
     count: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     real_time_required: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     trading_sessions: Option<TradingSessions>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "super::wire::optional_timestamp_milliseconds"
+    )]
+    pub(super) start_time: Option<Timestamp>,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "super::wire::optional_timestamp_milliseconds"
+    )]
+    pub(super) end_time: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) adjust_type: Option<BarAdjustment>,
 }
 
 impl HistoricalBarsQuery {
@@ -335,6 +392,9 @@ impl HistoricalBarsQuery {
             count: None,
             real_time_required: None,
             trading_sessions: None,
+            start_time: None,
+            end_time: None,
+            adjust_type: None,
         })
     }
 }
@@ -352,9 +412,11 @@ impl HistoricalBarsQueryBuilder {
         self
     }
 
-    /// Sets the literal `real_time_required` wire flag. The batch route's
-    /// description says `true` pulls completed bars up to the previous whole
-    /// hour and `false` includes the latest data. Omission retains provider behavior.
+    /// Sets the literal boolean `real_time_required` wire flag. The AU
+    /// reference says `true` pulls completed bars and `false` includes the
+    /// latest data. The US description uses Y/N wording with reversed
+    /// semantics but its JSON schema is boolean. Omission retains provider
+    /// defaults in each deployment.
     pub fn real_time_required(mut self, required: bool) -> Self {
         self.0.real_time_required = Some(required);
         self
@@ -366,11 +428,36 @@ impl HistoricalBarsQueryBuilder {
         self
     }
 
+    /// Sets the start of the time range, documented for US, HK and JP.
+    /// The builder checks exact millisecond precision, range ordering, and
+    /// the published maximum when both bounds are supplied.
+    pub fn start_time(mut self, timestamp: Timestamp) -> Self {
+        self.0.start_time = Some(timestamp);
+        self
+    }
+
+    /// Sets the end of the time range, documented for US, HK and JP.
+    /// Provider delay permissions can affect the returned range.
+    pub fn end_time(mut self, timestamp: Timestamp) -> Self {
+        self.0.end_time = Some(timestamp);
+        self
+    }
+
+    /// Sets the price adjustment filter, documented for US and HK.
+    pub fn adjust_type(mut self, adjustment: BarAdjustment) -> Self {
+        self.0.adjust_type = Some(adjustment);
+        self
+    }
+
     /// Completes checked historical bar settings.
     ///
     /// # Errors
     ///
-    /// A count outside the interval's supported range is rejected.
+    /// A count outside the interval's supported range, a sub-millisecond time
+    /// bound, or an inverted time range is rejected. Paired time bounds may
+    /// span at most 180 days for minute bars and five calendar years for
+    /// daily bars. Daily limits use the UTC anniversary of the start time,
+    /// with February 29 clamped to February 28 in a non-leap destination year.
     pub fn build(self) -> Result<HistoricalBarsQuery, MarketDataRequestError> {
         let query = self.0;
         let max = if query.timespan == BarTimespan::M1 {
@@ -381,8 +468,56 @@ impl HistoricalBarsQueryBuilder {
         if let Some(count) = query.count {
             validate_count(count, max)?;
         }
+        if query
+            .start_time
+            .into_iter()
+            .chain(query.end_time)
+            .any(|timestamp| timestamp.as_nanosecond() % 1_000_000 != 0)
+        {
+            return Err(MarketDataRequestError::TimePrecision);
+        }
+        if let (Some(start), Some(end)) = (query.start_time, query.end_time) {
+            if start > end {
+                return Err(MarketDataRequestError::TimeRange);
+            }
+            match query.timespan {
+                BarTimespan::M1
+                | BarTimespan::M5
+                | BarTimespan::M15
+                | BarTimespan::M30
+                | BarTimespan::M60
+                | BarTimespan::M120
+                | BarTimespan::M240
+                    if end.duration_since(start) > SignedDuration::from_hours(180 * 24) =>
+                {
+                    return Err(MarketDataRequestError::MinuteBarRange);
+                }
+                BarTimespan::D if exceeds_five_calendar_years(start, end) => {
+                    return Err(MarketDataRequestError::DailyBarRange);
+                }
+                _ => {}
+            }
+        }
         Ok(query)
     }
+}
+
+/// Compare the UTC anniversary directly against the end date. This also
+/// handles dates near the representable timestamp limit without constructing
+/// an anniversary beyond the range of a timestamp.
+fn exceeds_five_calendar_years(start: Timestamp, end: Timestamp) -> bool {
+    let start = Offset::UTC.to_datetime(start);
+    let end = Offset::UTC.to_datetime(end);
+    let years = i32::from(end.year()) - i32::from(start.year());
+    if years != 5 {
+        return years > 5;
+    }
+    let anniversary_day = if start.month() == 2 && start.day() == 29 && !end.date().in_leap_year() {
+        28
+    } else {
+        start.day()
+    };
+    (end.month(), end.day(), end.time()) > (start.month(), anniversary_day, start.time())
 }
 
 /// A batch request for up to 20 stock or ETF symbols using shared bar settings.

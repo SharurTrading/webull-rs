@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! AU trading instrument, account, balance, and position response models.
+//! Regional US stock instrument and read-only account response models.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     Decimal,
@@ -11,7 +11,10 @@ use crate::{
     market_data::{InstrumentId, StockCategory, StockSymbol},
 };
 
-use super::{AccountId, AccountNumber, CurrencyCode, InstrumentPaginationKey, PositionId, UserId};
+use super::{
+    AccountId, AccountNumber, CurrencyCode, InstrumentPaginationKey, PositionId, PositionLegId,
+    UserId,
+};
 
 /// Provider tradable-status values published for stock instrument queries.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -40,7 +43,7 @@ impl InstrumentStatus {
     }
 }
 
-/// AU stock instrument directory sub-category. These are profile metadata;
+/// US stock instrument directory sub-category. These are profile metadata;
 /// a directory classification does not establish permission to place orders.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
@@ -132,6 +135,13 @@ pub struct StockInstrument {
     pub currency: Option<CurrencyCode>,
     /// Provider stock instrument sub-category.
     pub sub_category: Option<InstrumentSubCategory>,
+    /// US directory ETF leverage flag, as reported by the provider.
+    pub etf_leveraged_flag: Option<String>,
+    /// US directory ETF leverage factor.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub etf_leveraged_factor: Option<Decimal>,
+    /// Whether the provider identifies a listed ETF as tracking crypto assets.
+    pub crypto_etf: Option<bool>,
 }
 
 /// One provider page of instrument profiles, in provider response order.
@@ -146,7 +156,7 @@ pub struct StockInstrumentPage {
     pub pagination_key: Option<InstrumentPaginationKey>,
 }
 
-/// Account type reported by the AU account list reference.
+/// Exact account type reported by the regional account list references.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AccountType {
@@ -156,9 +166,15 @@ pub enum AccountType {
     /// Margin account.
     #[serde(rename = "MARGIN")]
     Margin,
+    /// Japanese, UK or EU US margin account (`US_MARGIN`).
+    #[serde(rename = "US_MARGIN")]
+    UsMargin,
+    /// Japanese US option account classification; read-only evidence.
+    #[serde(rename = "US_OPTION")]
+    UsOption,
 }
 
-/// Account classification returned by the AU account list reference.
+/// Regional account classification, including accounts outside equity trading scope.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AccountClass {
@@ -168,6 +184,54 @@ pub enum AccountClass {
     /// Individual US margin account (`INDIVIDUAL_US_MARGIN`).
     #[serde(rename = "INDIVIDUAL_US_MARGIN")]
     IndividualUsMargin,
+    /// US individual margin account.
+    #[serde(rename = "INDIVIDUAL_MARGIN")]
+    IndividualMargin,
+    /// Hong Kong and Singapore individual margin account.
+    #[serde(rename = "INDIVIDUAL_MRGN")]
+    IndividualMrgn,
+    /// Japanese/EU individual US option account.
+    #[serde(rename = "INDIVIDUAL_US_OPTION")]
+    IndividualUsOption,
+    /// US Roth IRA.
+    #[serde(rename = "ROTH_IRA")]
+    RothIra,
+    /// US traditional IRA.
+    #[serde(rename = "TRADITIONAL_IRA")]
+    TraditionalIra,
+    /// US rollover IRA.
+    #[serde(rename = "ROLLOVER_IRA")]
+    RolloverIra,
+    /// US managed Roth IRA.
+    #[serde(rename = "MANAGED_ROTH_IRA")]
+    ManagedRothIra,
+    /// US managed traditional IRA.
+    #[serde(rename = "MANAGED_TRADITIONAL_IRA")]
+    ManagedTraditionalIra,
+    /// US crypto account; read-only account evidence.
+    #[serde(rename = "CRYPTO")]
+    Crypto,
+    /// US futures account; read-only account evidence.
+    #[serde(rename = "FUTURES")]
+    Futures,
+    /// US event-contract cash account; read-only account evidence.
+    #[serde(rename = "EVENTS_CASH")]
+    EventsCash,
+    /// Hong Kong futures margin account; read-only account evidence.
+    #[serde(rename = "FUTURES_MRGN")]
+    FuturesMrgn,
+    /// Hong Kong institutional cash account.
+    #[serde(rename = "INSTITUTIONAL_CASH")]
+    InstitutionalCash,
+    /// Hong Kong institutional margin account.
+    #[serde(rename = "INSTITUTIONAL_MRGN")]
+    InstitutionalMrgn,
+    /// Hong Kong institutional futures margin account.
+    #[serde(rename = "INSTITUTIONAL_FUTURES_MRGN")]
+    InstitutionalFuturesMrgn,
+    /// UK stocks and shares ISA cash account.
+    #[serde(rename = "STOCK_ISA_CASH")]
+    StockIsaCash,
 }
 
 /// One account visible to the caller's authenticated application.
@@ -184,6 +248,8 @@ pub struct Account {
     pub account_type: Option<AccountType>,
     /// Provider classification, when supplied.
     pub account_class: Option<AccountClass>,
+    /// Provider account label, in regions whose reference includes it.
+    pub account_label: Option<String>,
 }
 
 /// Balance evidence scoped to the requested account. The provider body does not
@@ -197,7 +263,7 @@ pub struct AccountBalance {
     pub balance: AccountBalanceDetails,
 }
 
-/// Required balance fields published by the AU account-balance reference.
+/// Common aggregate balance fields and additional documented regional evidence.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct AccountBalanceDetails {
@@ -215,6 +281,49 @@ pub struct AccountBalanceDetails {
     /// Per-currency balance details, in provider response order.
     #[serde(deserialize_with = "wire::objects")]
     pub account_currency_assets: Vec<AccountCurrencyAssets>,
+    /// Total net account value (US/HK).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub total_net_liquidation_value: Option<Decimal>,
+    /// Total daily profit or loss (US/HK).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub total_day_profit_loss: Option<Decimal>,
+    /// Maintenance margin requirement.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub maintenance_margin: Option<Decimal>,
+    /// Used margin.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub used_margin: Option<Decimal>,
+    /// Margin reserved for open orders.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub used_margin_for_open_order: Option<Decimal>,
+    /// Initial margin requirement.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub init_margin: Option<Decimal>,
+    /// Intraday margin requirement.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub intraday_margin: Option<Decimal>,
+    /// Margin excess.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub margin_excess: Option<Decimal>,
+    /// Provider-reported margin ratio, without rescaling.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub margin_ratio: Option<Decimal>,
+    /// Japan one-day margin used.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub one_day_used_margin: Option<Decimal>,
+    /// Japan one-day margin reserved for open orders.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub one_day_used_margin_for_open_order: Option<Decimal>,
+    /// Malaysia equity account cash.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub total_equity_cash_balance: Option<Decimal>,
+    /// Malaysia option account cash (read-only account evidence).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub total_option_cash_balance: Option<Decimal>,
+    /// US day trades remaining, as a provider text count or `UNLIMITED`.
+    pub day_trades_left: Option<String>,
+    /// Open margin calls, preserving the US scalar or HK array wire shape.
+    pub open_margin_calls: Option<OpenMarginCalls>,
 }
 
 /// Detailed account assets denominated in one reported currency.
@@ -229,21 +338,122 @@ pub struct AccountCurrencyAssets {
     /// Holding market value.
     #[serde(deserialize_with = "wire::decimal")]
     pub market_value: Decimal,
-    /// Provider buying power.
-    #[serde(deserialize_with = "wire::decimal")]
-    pub buying_power: Decimal,
+    /// Provider buying power. The US reference permits absence.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub buying_power: Option<Decimal>,
     /// Unrealized profit or loss.
     #[serde(deserialize_with = "wire::decimal")]
     pub unrealized_profit_loss: Decimal,
+    /// Settled cash.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub settled_cash: Option<Decimal>,
+    /// Unsettled cash.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub unsettled_cash: Option<Decimal>,
+    /// In-transit funds.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub held_amount: Option<Decimal>,
+    /// Frozen funds.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub frozen_amount: Option<Decimal>,
+    /// Unpaid interest.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub interests_unpaid: Option<Decimal>,
+    /// Net liquidation value.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub net_liquidation_value: Option<Decimal>,
+    /// Option buying power (read-only account evidence).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub option_buying_power: Option<Decimal>,
+    /// Day-trade buying power.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub day_buying_power: Option<Decimal>,
+    /// Overnight buying power.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub overnight_buying_power: Option<Decimal>,
+    /// Night-trading buying power.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub night_trading_buying_power: Option<Decimal>,
+    /// Daily profit or loss.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub day_profit_loss: Option<Decimal>,
+    /// Used margin.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub used_margin: Option<Decimal>,
+    /// Margin reserved for open orders.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub used_margin_for_open_order: Option<Decimal>,
+    /// Initial margin.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub init_margin: Option<Decimal>,
+    /// Maintenance margin.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub maintenance_margin: Option<Decimal>,
+    /// Intraday margin.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub intraday_margin: Option<Decimal>,
+    /// Margin excess.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub margin_excess: Option<Decimal>,
+    /// Provider-reported margin ratio, without rescaling.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub margin_ratio: Option<Decimal>,
+    /// Japan one-day margin buying power.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub one_day_buying_power: Option<Decimal>,
+    /// Malaysia stock buying power.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub equity_buying_power: Option<Decimal>,
+    /// Withdrawable balance (read-only evidence); regional examples include exact scientific notation.
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
+    pub available_withdrawal: Option<Decimal>,
 }
 
-/// Instrument type published for account positions in the AU reference.
+/// Documented provider margin-call code.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum MarginCall {
+    /// Provider margin-call code (`EM`).
+    Em,
+    /// Provider margin-call code (`RM`).
+    Rm,
+    /// Provider margin-call code (`RT`).
+    Rt,
+    /// Provider margin-call code (`DT`).
+    Dt,
+}
+
+/// Variation in the provider margin-call wire shape.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+#[serde(untagged)]
+pub enum OpenMarginCalls {
+    /// Scalar in the US account balance schema.
+    Scalar(MarginCall),
+    /// Array in the Hong Kong account balance schema.
+    List(Vec<MarginCall>),
+}
+
+/// Provider position instrument type, including read-only out-of-scope holdings.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum PositionInstrumentType {
-    /// US equity instrument (`EQUITY`).
+    /// Equity instrument (`EQUITY`); this code does not identify the market.
     #[serde(rename = "EQUITY")]
     Equity,
+    /// Option holding; no option trading capability implied.
+    #[serde(rename = "OPTION")]
+    Option,
+    /// Futures holding; no futures trading capability implied.
+    #[serde(rename = "FUTURES")]
+    Futures,
+    /// Crypto holding; no crypto trading capability implied.
+    #[serde(rename = "CRYPTO")]
+    Crypto,
+    /// Event-contract holding; no event-contract trading capability implied.
+    #[serde(rename = "EVENT")]
+    Event,
 }
 
 /// Position evidence scoped to the requested account; the venue response array
@@ -257,12 +467,12 @@ pub struct AccountPositions {
     pub positions: Vec<AccountPosition>,
 }
 
-/// Position fields required by the AU account positions reference.
+/// Provider position evidence, including additional regional fields.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct AccountPosition {
-    /// Provider position identity.
-    pub position_id: PositionId,
+    /// Provider position identity. Japan may identify a holding without this field.
+    pub position_id: Option<PositionId>,
     /// Currency of price and profit-or-loss evidence.
     pub currency: CurrencyCode,
     /// Reported position quantity with no implicit side or rounding.
@@ -281,4 +491,72 @@ pub struct AccountPosition {
     /// Reported unrealized profit or loss.
     #[serde(deserialize_with = "wire::decimal")]
     pub unrealized_profit_loss: Decimal,
+    /// Available quantity for trading in Japan.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub available_quantity: Option<Decimal>,
+    /// Market value in the original traded currency.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub market_value: Option<Decimal>,
+    /// Full security name when supplied.
+    pub symbol_name: Option<String>,
+    /// Provider exchange identity when supplied.
+    pub exchange_code: Option<String>,
+    /// Provider instrument identifier.
+    pub instrument_id: Option<InstrumentId>,
+    /// Japan account tax classification.
+    pub account_tax_type: Option<AccountTaxType>,
+    /// Base currency used for provider valuation.
+    pub base_currency: Option<CurrencyCode>,
+    /// Provider exchange rate used for valuation.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub fx_rate: Option<Decimal>,
+    /// Provider market value converted to the base currency.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub base_currency_market_value: Option<Decimal>,
+    /// Options strategy text on account position evidence; no trading capability implied.
+    pub option_strategy: Option<String>,
+    /// Event outcome text on read-only account evidence.
+    pub event_outcome: Option<String>,
+    /// Provider leg evidence as returned by the account route, in source order.
+    #[serde(default, deserialize_with = "wire::optional_objects")]
+    pub legs: Option<Vec<PositionLeg>>,
+}
+
+/// Japan account tax classification, also required when submitting US equity orders there.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, Eq, PartialEq)]
+#[non_exhaustive]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum AccountTaxType {
+    /// General account tax classification.
+    General,
+    /// Specific account tax classification.
+    Specific,
+}
+
+/// Read-only leg evidence embedded in regional account positions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PositionLeg {
+    /// Provider leg identity, when supplied.
+    pub leg_id: Option<PositionLegId>,
+    /// Security symbol as reported on the leg.
+    pub symbol: StockSymbol,
+    /// Leg quantity.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub quantity: Option<Decimal>,
+    /// Option type as reported; read-only account evidence.
+    pub option_type: Option<String>,
+    /// Provider option expiration date text.
+    pub option_expire_date: Option<String>,
+    /// Option exercise price.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub option_exercise_price: Option<Decimal>,
+    /// Shares per option contract.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub option_contract_multiplier: Option<Decimal>,
+    /// Number of shares delivered per contract.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub option_contract_deliverable: Option<Decimal>,
+    /// Provider expiration type text.
+    pub expiration_type: Option<String>,
 }

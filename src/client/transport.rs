@@ -31,8 +31,8 @@ use zeroize::Zeroizing;
 use crate::{
     auth::{
         AccessToken, Credentials, HEADER_APP_KEY, HEADER_HOST, HEADER_NONCE,
-        HEADER_SIGNATURE_ALGORITHM, HEADER_SIGNATURE_VERSION, HEADER_TIMESTAMP,
-        SIGNATURE_ALGORITHM, SIGNATURE_VERSION, SigningInputs, canonical_query, sign,
+        HEADER_SIGNATURE_ALGORITHM, HEADER_SIGNATURE_VERSION, HEADER_TIMESTAMP, SIGNATURE_VERSION,
+        SignatureAlgorithm, SigningInputs, canonical_query, sign,
     },
     core::{
         AddressResolver, Clock, ConfigurationError, ConnectSocketError, Endpoints, Error,
@@ -79,6 +79,7 @@ pub(super) struct SignedRequest<'a> {
 pub(super) struct TransportContext<'a> {
     pub(super) credentials: &'a Credentials,
     pub(super) endpoints: &'a Endpoints,
+    pub(super) signature_algorithm: SignatureAlgorithm,
     pub(super) http: &'a HttpClient,
     pub(super) resolver: Option<&'a dyn AddressResolver>,
     /// Endpoint-specific, compile-time routing headers outside the Webull
@@ -183,6 +184,7 @@ pub(super) async fn execute_signed(
     let signature = sign(
         context.credentials,
         &SigningInputs {
+            algorithm: context.signature_algorithm,
             host: &host,
             path: url.path(),
             query: &canonical,
@@ -493,7 +495,7 @@ fn request_headers(
     insert_header(
         &mut headers,
         HeaderName::from_static(HEADER_SIGNATURE_ALGORITHM),
-        SIGNATURE_ALGORITHM,
+        context.signature_algorithm.header(),
         false,
     )?;
     insert_header(
@@ -1296,6 +1298,7 @@ mod tests {
         let nonce_source = || Ok("fixed-nonce-123".to_owned());
         let limiter = RateLimiter::default();
         let context = TransportContext {
+            signature_algorithm: SignatureAlgorithm::HmacSha256,
             credentials: &credentials,
             endpoints: &endpoints,
             http: &http,
@@ -1346,6 +1349,7 @@ mod tests {
         let expected_signature = sign(
             &credentials,
             &SigningInputs {
+                algorithm: SignatureAlgorithm::HmacSha256,
                 host: &host,
                 path: "/openapi/config",
                 query: &expected_query,
@@ -1387,6 +1391,7 @@ mod tests {
         let nonce_source = || Ok("fixed-nonce-123".to_owned());
         let limiter = RateLimiter::default();
         let context = TransportContext {
+            signature_algorithm: SignatureAlgorithm::HmacSha256,
             credentials: &credentials,
             endpoints: &endpoints,
             http: &http,
@@ -1443,6 +1448,7 @@ mod tests {
         let expected_signature = sign(
             &credentials,
             &SigningInputs {
+                algorithm: SignatureAlgorithm::HmacSha256,
                 host: &host,
                 path: "/auth/tokens/check",
                 query: &expected_query,

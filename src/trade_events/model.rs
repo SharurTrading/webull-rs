@@ -8,6 +8,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     Decimal, Timestamp, VenueMessage,
+    core::wire,
     market_data::{InstrumentId, StockCategory, StockSymbol},
     trading_account::AccountId,
     trading_orders::{ClientOrderId, OrderId, OrderSide, OrderType},
@@ -125,6 +126,8 @@ event_codes! {
         Pending => "PENDING",
         /// Submitted (`SUBMITTED`).
         Submitted => "SUBMITTED",
+        /// Working (`WORKING`), as reported in the Mexico event examples.
+        Working => "WORKING",
         /// Canceled (`CANCELED`), the REST spelling.
         Canceled => "CANCELED",
         /// Cancelled (`CANCELLED`), the event reference spelling.
@@ -168,10 +171,10 @@ pub struct TradeEventFee {
     #[serde(rename = "type")]
     pub fee_type: Option<String>,
     /// Actual fee collected, when supplied.
-    #[serde(default, deserialize_with = "optional_event_decimal")]
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
     pub actual_value: Option<Decimal>,
     /// Receivable fee, when supplied.
-    #[serde(default, deserialize_with = "optional_event_decimal")]
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
     pub receivable_value: Option<Decimal>,
 }
 
@@ -184,8 +187,9 @@ pub struct TradeEventOrder {
     /// Provider order-event request identifier, distinct from the stream ID.
     #[serde(deserialize_with = "request_id")]
     pub request_id: VenueMessage,
-    /// Venue order identifier.
-    pub order_id: OrderId,
+    /// Venue order identifier when supplied. Some regional event references
+    /// report only the caller-assigned identity and event request ID.
+    pub order_id: Option<OrderId>,
     /// Caller-assigned client order identifier.
     pub client_order_id: ClientOrderId,
     /// Provider instrument identity.
@@ -197,13 +201,13 @@ pub struct TradeEventOrder {
     /// Provider security name, if supplied.
     pub short_name: Option<String>,
     /// Total order quantity reported by the provider.
-    #[serde(deserialize_with = "event_decimal")]
+    #[serde(deserialize_with = "wire::scientific_decimal")]
     pub qty: Decimal,
-    /// Fill price reported for the event; zero is preserved.
-    #[serde(deserialize_with = "event_decimal")]
-    pub filled_price: Decimal,
+    /// Fill price when reported; zero and documented regional absence remain distinct.
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
+    pub filled_price: Option<Decimal>,
     /// Filled quantity reported by Webull.
-    #[serde(deserialize_with = "event_decimal")]
+    #[serde(deserialize_with = "wire::scientific_decimal")]
     pub filled_qty: Decimal,
     /// Observed fill time when present, including provider offset handling.
     #[serde(default, deserialize_with = "optional_timestamp")]
@@ -217,10 +221,10 @@ pub struct TradeEventOrder {
     /// Order type.
     pub order_type: OrderType,
     /// Actual commission, when supplied.
-    #[serde(default, deserialize_with = "optional_event_decimal")]
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
     pub actual_commission: Option<Decimal>,
     /// Receivable commission, when supplied.
-    #[serde(default, deserialize_with = "optional_event_decimal")]
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
     pub receivable_commission: Option<Decimal>,
     /// Fees when supplied, preserving the distinction between absent and empty.
     #[serde(default, deserialize_with = "optional_fees")]
@@ -242,62 +246,6 @@ pub(super) fn request_id<'de, D: Deserializer<'de>>(
         return Err(de::Error::custom("invalid request identifier"));
     }
     Ok(value.into_message())
-}
-
-fn parse_event_decimal(value: &str) -> Option<Decimal> {
-    // The official AU event examples include scientific-notation zero
-    // `0E-10`. Decimal::from_scientific uses a non-exact mantissa parser;
-    // combine the exact mantissa with the exponent using checked integers.
-    let Some((base, exponent)) = value.split_once(['E', 'e']) else {
-        return Decimal::from_str_exact(value).ok();
-    };
-    let base = Decimal::from_str_exact(base).ok()?;
-    let exponent: i32 = exponent.parse().ok()?;
-    let scale = i32::try_from(base.scale()).ok()?.checked_sub(exponent)?;
-    let mut mantissa = base.mantissa();
-    if scale < 0 {
-        let power = scale.unsigned_abs();
-        mantissa = mantissa.checked_mul(10_i128.checked_pow(power)?)?;
-        Decimal::try_from_i128_with_scale(mantissa, 0).ok()
-    } else {
-        let mut scale = u32::try_from(scale).ok()?;
-        // A value with redundant trailing zeros can be represented exactly
-        // at a smaller scale; no significant digit may be discarded.
-        while scale > Decimal::MAX_SCALE && mantissa != 0 {
-            if mantissa % 10 != 0 {
-                return None;
-            }
-            mantissa /= 10;
-            scale -= 1;
-        }
-        if mantissa == 0 && scale > Decimal::MAX_SCALE {
-            scale = Decimal::MAX_SCALE;
-        }
-        Decimal::try_from_i128_with_scale(mantissa, scale).ok()
-    }
-}
-
-fn event_decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
-    struct DecimalText;
-    impl de::Visitor<'_> for DecimalText {
-        type Value = Decimal;
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("exact decimal text")
-        }
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Decimal, E> {
-            parse_event_decimal(value).ok_or_else(|| E::custom("invalid exact event decimal"))
-        }
-    }
-    deserializer.deserialize_str(DecimalText)
-}
-
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct EventDecimal(#[serde(deserialize_with = "event_decimal")] Decimal);
-fn optional_event_decimal<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Decimal>, D::Error> {
-    Option::<EventDecimal>::deserialize(deserializer).map(|value| value.map(|decoded| decoded.0))
 }
 
 fn optional_timestamp<'de, D: Deserializer<'de>>(
@@ -379,15 +327,15 @@ mod tests {
 
     #[test]
     fn exact_exponent_conversion_retains_documented_zero_and_refuses_rounding() {
-        let zero = parse_event_decimal("0E-10").expect("documented zero");
+        let zero = wire::parse_scientific_decimal("0E-10").expect("documented zero");
         assert_eq!(zero, Decimal::ZERO);
         assert_eq!(zero.scale(), 10);
         assert_eq!(
-            parse_event_decimal("1.234e-2"),
+            wire::parse_scientific_decimal("1.234e-2"),
             Decimal::from_str_exact("0.01234").ok()
         );
         assert_eq!(
-            parse_event_decimal("1.234e4"),
+            wire::parse_scientific_decimal("1.234e4"),
             Decimal::from_str_exact("12340").ok()
         );
         for invalid in [
@@ -396,8 +344,7 @@ mod tests {
             "1.123456789012345678901234567891e1",
             "1e99",
         ] {
-            assert_eq!(parse_event_decimal(invalid), None);
+            assert_eq!(wire::parse_scientific_decimal(invalid), None);
         }
-        assert!(serde_json::from_str::<EventDecimal>("1.0").is_err());
     }
 }

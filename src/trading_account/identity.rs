@@ -106,6 +106,11 @@ opaque_identity!(
     "position_id"
 );
 opaque_identity!(
+    /// Provider identity of a leg in read-only regional account position evidence.
+    PositionLegId,
+    "leg_id"
+);
+opaque_identity!(
     /// Opaque continuation key emitted by instrument profile pagination.
     /// Pass it back unchanged when requesting the next page.
     InstrumentPaginationKey,

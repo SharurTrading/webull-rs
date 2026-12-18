@@ -168,19 +168,19 @@ impl RateLimitKind {
 
 /// Rolling-window limits for each Webull request category.
 ///
-/// Budgets are selected by region and deployment environment. Built-in
-/// deployments use [`Self::for_region`], which implements the documented
+/// Budgets are selected by region and deployment environment. Endpoints with
+/// declared regional metadata use [`Self::for_region`], which implements the documented
 /// regional/environment table from `docs/rate-limits.md` (sources include the
 /// [US rate-limit reference](https://developer.webull.com/apis/docs/rate-limits/),
 /// the [EU rate-limit reference](https://developer.webull.eu/apis/docs/rate-limits/),
 /// the regional trade API overviews, and the Webull Agent Skills pages for
 /// authentication where published). `ClientBuilder` selects these defaults for
-/// the endpoint it is given; custom or unknown endpoints use [`Default`].
+/// the endpoint it is given; unqualified custom endpoints use [`Default`].
 ///
 /// [`Default`] is the US production configuration: 60 market-data requests per
 /// 60 seconds, 600 order-mutation requests per 60 seconds, 2 order-query
 /// requests per 2 seconds, and 10 authentication requests per 10 seconds. It is
-/// used for custom or unknown endpoints and as the policy fallback wherever a
+/// used for unqualified custom endpoints and as the policy fallback wherever a
 /// region or value is unpublished. Unpublished values use the US default for
 /// the environment: HK, JP, and ZA authentication use the US `10/10s` auth
 /// limit in production and test, and test environments other than US and EU

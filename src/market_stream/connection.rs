@@ -32,7 +32,7 @@ const RETENTION: Duration = Duration::from_secs(60);
 const CONNECTION_LIMIT: usize = 5;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
-/// Safe failure categories for live AU market streaming. A stream failure is
+/// Safe failure categories for live stock market streaming. A stream failure is
 /// delivered after previously accepted events; provider loss does not trigger
 /// automatic reconnection or re-subscription.
 #[derive(Debug, Error)]
@@ -658,7 +658,8 @@ pub struct MarketStream {
 }
 
 impl Client {
-    /// Opens a new AU WSS market-data connection for this client's deployment.
+    /// Opens the documented WSS market-data connection for this client's
+    /// built-in regional deployment.
     /// Authenticate first. An existing stream is never automatically replaced.
     ///
     /// # Errors
@@ -908,6 +909,8 @@ impl MarketStream {
     /// Returns typed HTTP/admission failures, encoding errors, and an
     /// interrupted outcome if the source socket was lost while waiting.
     pub async fn subscribe(&mut self, request: &MarketSubscribe) -> Result<(), MarketStreamError> {
+        crate::market_data::StockDataContract::for_region(self.client.endpoints().region())
+            .validate_category(request.category())?;
         let body = request.encode(&self.session)?;
         self.control_http(
             "market_stream_subscribe",
@@ -925,6 +928,8 @@ impl MarketStream {
         &mut self,
         selection: &MarketSubscription,
     ) -> Result<(), MarketStreamError> {
+        crate::market_data::StockDataContract::for_region(self.client.endpoints().region())
+            .validate_category(selection.category())?;
         let body = encode_unsubscribe(&self.session, Some(selection))?;
         self.control_http(
             "market_stream_unsubscribe",

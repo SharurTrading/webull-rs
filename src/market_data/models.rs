@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! AU market data response models from the route reference schemas.
+//! Market data response models from the regional route reference schemas.
 
 use std::{collections::BTreeMap, fmt};
 
@@ -76,8 +76,10 @@ pub struct Tick {
     pub volume: Decimal,
     /// Original trade direction evidence.
     pub side: TickSide,
-    /// Trading session reported for this trade.
-    pub trading_session: TradingSession,
+    /// Trading session reported for this trade. The AU, US and ZA routes
+    /// require this field; other regional references omit it.
+    #[serde(default, deserialize_with = "wire::present_trading_session")]
+    pub trading_session: Option<TradingSession>,
 }
 
 /// One real-time snapshot row. Optional fields may be absent when no trade
@@ -185,6 +187,21 @@ pub struct Snapshot {
     /// Overnight bid quantity.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
     pub ovn_bid_size: Option<Decimal>,
+    /// Turnover rate, in provider units (US and HK route references).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub turnover: Option<Decimal>,
+    /// Earnings per share (US and HK route references).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub eps: Option<Decimal>,
+    /// Trailing twelve months earnings per share (US and HK route references).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub eps_ttm: Option<Decimal>,
+    /// Shares per lot (US and HK route references).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub lot_size: Option<Decimal>,
+    /// Book value per share (US and HK route references).
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub bps: Option<Decimal>,
 }
 
 /// Market-depth snapshot for one stock or ETF, including the original ask and
@@ -335,11 +352,37 @@ pub struct HistoricalBar {
     /// Provider volume.
     #[serde(deserialize_with = "wire::decimal")]
     pub volume: Decimal,
-    /// Reported session selection, or `None` when Webull explicitly reports an
-    /// empty session for an aggregated bar.
+    /// Reported session evidence. AU and ZA require the field, while other
+    /// regional references omit it. Aggregated bars may report an empty value.
     #[serde(
+        default,
         alias = "trading_session",
         deserialize_with = "wire::historical_sessions"
     )]
-    pub trading_sessions: Option<TradingSessions>,
+    pub trading_sessions: HistoricalBarSessions,
+}
+
+/// Historical-bar session evidence, distinguishing an omitted regional
+/// field from an explicitly empty provider value.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum HistoricalBarSessions {
+    /// The provider response did not include a session field.
+    #[default]
+    Omitted,
+    /// The provider explicitly reported an empty session string.
+    Empty,
+    /// The exact reported selection, in provider order.
+    Reported(TradingSessions),
+}
+
+impl HistoricalBarSessions {
+    /// Returns the actual session selection when present.
+    #[must_use]
+    pub const fn selection(&self) -> Option<&TradingSessions> {
+        match self {
+            Self::Reported(sessions) => Some(sessions),
+            Self::Omitted | Self::Empty => None,
+        }
+    }
 }

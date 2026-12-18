@@ -44,11 +44,24 @@ The reviewed lockfile resolves the following relevant packages.
 | `h2` | 0.4.21 | Caller-polled HTTP/2 connection and HPACK framing; sensitive metadata marked sensitive. |
 | `rustls` | 0.23.49 | TLS record plaintext and cryptographic state; explicit roots and provider. |
 | `tokio-rustls` | 0.26.6 | TLS I/O adapter driven by the request or stream owner. |
-| `serde_json` | 1.0.157 | Escaped JSON string parsing scratch space; no raw parse errors exposed. |
+| `serde_json` | 1.0.157 | Escaped JSON string parsing scratch space; mixed order pages borrow raw row slices only during classification inside the zeroizing response buffer. No raw parse errors or raw rows are exposed. |
 | `aws-lc-rs` | 1.20.0 | HMAC key state; caller-provided zeroizing output buffer. |
+| `md-5` / `digest` / `block-buffer` | 0.11.0 / 0.11.3 / 0.12.2 | Explicit Hong Kong legacy body digest; enabled `zeroize` wipes digest state and buffered input on drop, with caller-owned zeroizing digest output. |
 | `bytes` / `http` | 1.12.2 / 1.6.0 | Owner-backed request bytes and sensitive header storage. |
 | `tokio` | 1.54.2 | Numeric socket connection and timers; no implicit hostname resolution. |
 | `tracing` | 0.1.45 | Scoped no-subscriber dispatch for dependency HTTP/2 diagnostics. |
+
+The [Hong Kong Signature reference](https://developer.webull.hk/apis/docs/authentication/signature.md)
+documents a legacy HMAC-SHA1 signature over the MD5 body digest, while the
+current official SDK selects HMAC-SHA256 across regions. The client defaults
+to SHA256 for all regions. An explicitly HK-qualified deployment may select
+`SignatureAlgorithm::HmacSha1Legacy` where the provider requires that dialect.
+The algorithm is fixed at build time; a failed request never triggers another
+algorithm or an automatic retry. The new dependency's pinned
+[`Md5Core` drop implementation](https://docs.rs/crate/md-5/0.11.0/source/src/block_api.rs)
+and [`BlockBuffer` drop implementation](https://docs.rs/crate/block-buffer/0.12.2/source/src/lib.rs)
+are enabled through `md-5`'s `zeroize` feature. Transient digest compression
+buffers are dependency-owned under the audited boundary.
 
 `h2` 0.4.21 can include peer-supplied GOAWAY debug data in frame diagnostics.
 The HTTP/2 owner disables these dependency diagnostics within its scoped

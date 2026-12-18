@@ -10,9 +10,9 @@ SPDX-License-Identifier: MIT-0
 [![license: MIT-0](https://img.shields.io/badge/license-MIT--0-blue.svg)](LICENSE)
 
 > [!WARNING]
-> **Pre-release — live execution verification pending.** The AU product
-> contract is covered by deterministic fixtures and read-only market-data
-> probes. Live order execution requires a separately authorized demo test.
+> **Pre-release — live execution verification pending.** The regional product
+> contracts use deterministic fixtures; read-only live market-data probes have
+> been performed in AU. Live order execution requires a separately authorized demo test.
 > Remaining live verification is tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 An independent, unofficial Rust inner client for Webull APIs, maintained by
@@ -21,7 +21,8 @@ endorsed by Webull.
 
 ## Product scope
 
-The operator's covered product is **Webull Australia (AU)**: US equities (stocks
+The client targets all twelve documented Webull regions. The **Webull Australia
+(AU)** catalogue determines the supported product families: US equities (stocks
 and ETFs) with Market, Limit, Stop Loss, and Stop Loss Limit orders; the AU
 Trading API's listed instruments, account, order, and trade-event groups; and
 the AU Market Data API's US Stocks and ETFs, US Overnight Session, and
@@ -30,11 +31,12 @@ Historical Bars, and MQTT Subscribe/Unsubscribe. Options, futures, crypto, event
 contracts, A-share/HK/other markets, and unlisted order types or features are out
 of scope until official AU product pages and/or the AU changelog list them.
 
-Endpoint and rate-limit infrastructure remains region-generic. The product
-modules implement the listed AU HTTP market data, MQTT over secure WebSocket,
+The product modules use the selected region's documented endpoints, wire
+formats and capabilities for the AU-listed HTTP market data, secure MQTT,
 instruments, accounts, stock order lifecycle, and both gRPC and SSE trade-event
-channels. See [docs/product-scope.md](docs/product-scope.md) for the coverage
-statement, verification status, sources, and changelog review process.
+channels where available. See [docs/product-scope.md](docs/product-scope.md)
+for the regional coverage statement, verification status, sources, and
+changelog review process.
 
 - [Market data HTTP](docs/market-data-http.md)
 - [Market data streaming](docs/market-data-streaming.md)
@@ -45,8 +47,11 @@ statement, verification status, sources, and changelog review process.
 
 `Client::builder` requires both the credentials and an explicit `Endpoints`
 deployment; there is no default region. Built-in endpoints also select the
-rate-limit defaults for that region and environment, while custom endpoints use
-the US production defaults. Where a regional or test value is not published, the
+rate-limit defaults for that region and environment, while unqualified custom
+endpoints use the US production defaults. `Endpoints::custom_for_region`
+declares the dialect and rates for an explicit trusted deployment or synthetic
+fixture; an unqualified custom endpoint retains the original AU wire dialect.
+Where a regional or test value is not published, the
 client uses US defaults as a policy fallback, not a provider claim. Rate limits
 are not 100% known or consistent between Webull regions; see the
 [rate-limit guide](docs/rate-limits.md) for the verified tables, confidence
@@ -61,12 +66,24 @@ retain their own policy against shared history. Custom HTTPS origin aliases
 share that history as well. Supplying `.rate_limiter(...)` selects a caller-owned
 limiter. Loopback fixtures use independent pools by default.
 
+`Client::connect_market_stream` and `Client::subscribe_trade_events` choose the
+documented service hosts for the region and environment of a built-in REST
+deployment. Use `MarketStreamEndpoint::for_region` and
+`TradeEventEndpoint::for_region` when resolving those hosts before the runtime.
+Explicit REST deployments also require explicit stream/event endpoints via the
+respective `*_at` methods.
+
 Each REST request owns its HTTP connection and performs no automatic retry.
 Remote endpoint resolution is caller-owned through `ClientBuilder::resolver`.
 Supply a `StaticResolver` with pre-resolved addresses or an `AddressResolver`
 implementation owned by the consuming runtime. The live examples resolve
 their chosen hosts before starting Tokio. The audited dependency-memory
 boundary is described in [SECURITY.md](SECURITY.md).
+
+The official SDK's HMAC-SHA256 authentication is the default everywhere.
+For Hong Kong credentials using the region's documented legacy signing dialect,
+explicitly select `SignatureAlgorithm::HmacSha1Legacy` through the builder.
+Other deployments reject that setting before sending a request.
 
 ```rust
 use std::time::Duration;

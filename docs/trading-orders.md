@@ -3,11 +3,14 @@ SPDX-FileCopyrightText: 2026 Kevin Monaghan
 SPDX-License-Identifier: MIT-0
 -->
 
-# AU stock order HTTP contract
+# Regional US equity HTTP contract
 
 The AU [Trading API overview][overview] and [Stock Trading][stock] pages list
-normal orders for stocks and ETFs on the US market. The `trading_orders` module
-binds all seven listed HTTP order operations. This is provider-native transport
+normal orders for stocks and ETFs on the US market. The AU product family is
+the coverage ceiling, and all 12 regional trading API references expose the
+same seven order paths and four in-scope order kinds for US equities. The
+`trading_orders` module binds those operations across regional deployments.
+This is provider-native transport
 and evidence. Trading policy, order intent, positions, and reconciliation belong
 to the consuming platform. Scope and wire evidence were checked on 2026-12-18.
 
@@ -28,6 +31,68 @@ which the [pinned official v3 SDK implementation][sdk-place] adds from `US`
 market and `EQUITY` instrument type. The generated AU route reference omits
 that routing header. The header is specific to this order shape; it does not
 provide a customizable product escape hatch.
+
+## Regional capability and wire differences
+
+The supported product is US stocks/ETFs on each documented regional deployment.
+Account entitlements still determine acceptance. For explicit regional custom URLs
+use `Endpoints::custom_for_region`. Existing unclassified custom endpoints retain
+the AU order dialect.
+
+| Region and official trading overview | US equity mutation settings | Read evidence |
+| --- | --- | --- |
+| [AU][au-overview] | All four session values, documented sides | `place_time`, `filled_time`, `CANCELED` |
+| [US][us-overview] | Same four order kinds; extended hours supported | `place_time_at`, `filled_time_at`, `CANCELLED`; listing sizing required |
+| [HK][hk-overview] | Same four order kinds and US stock session values | `place_time_at`, `filled_time_at`; optional preview fee detail |
+| [JP][jp-overview] | Required explicit account tax type; optional purchase currency | `place_time_at`, `filled_time_at`; account tax type |
+| [SG][sg-overview] | Same four order kinds and session values | `place_time`, `filled_time` |
+| [TH][th-overview] | BUY and SELL only; same four session values | `place_time`, `filled_time` |
+| [MY][my-overview] | CORE only | `place_time`, `filled_time` |
+| [UK][uk-overview] | BUY and SELL, CORE only | `place_time`, `filled_time` |
+| [BR][br-overview] | CORE only | `place_time`, `filled_time`, `CANCELLED` |
+| [MX][mx-overview] | CORE only | `place_time`, `filled_time`, `CANCELLED` |
+| [ZA][za-overview] | Same four order kinds and session values | `place_time`, `filled_time` |
+| [EU][eu-overview] | BUY and SELL; CORE and ALL | `place_time`, `filled_time` |
+
+BR, MX, MY and UK product feature matrices explicitly mark extended hours
+unavailable, whereas their generated place/preview enums include extended
+session values. The client follows the product capability matrices for
+submissions until the provider resolves that discrepancy. TH, UK and EU
+place/preview route enums limit side to BUY/SELL. EU and UK route schemas omit
+NIGHT/ALL_DAY. The US and HK references list additional order durations, and
+HK provides legacy session spellings Y/N; these are retained as read evidence.
+Submissions remain limited to DAY/GTC and the AU-supported US equity session
+values. Regional capability validation occurs before rate admission and send.
+
+Japan's [Place][jp-place] and [Preview][jp-preview] references require
+`account_tax_type` (GENERAL or SPECIFIC), including US stock orders as shown by
+the [JP stock example][jp-stock]. Use `NewOrder::with_japan_settings` to select
+this explicitly. Japan cash-account purchases may also select JPY or USD via
+`JapanTradeCurrency`; the caller must know the account's eligibility.
+The client does not infer tax classification or currency.
+
+## Account and US instrument reads
+
+All 12 regional references describe the same four read operations:
+`GET /trading/instruments/stocks/profiles/list`, `GET /trading/accounts/list`,
+`GET /trading/assets/balances/get`, and `GET /trading/assets/positions/list`.
+The instrument query always selects US_STOCK, even in HK and JP where the
+reference includes other markets. US directory ETF leverage metadata is
+retained as reported. Account listing preserves documented regional account
+labels, classes and type spellings, including accounts outside the equity
+trading scope. Account positions preserve reported instrument types and
+read-only leg evidence; this does not enable orders for those products.
+
+US [balance][us-balance] permits absence of buying power and requires aggregate
+net liquidation and day profit/loss evidence. HK [balance][hk-balance] requires
+net liquidation and, with MY [balance][my-balance], settled/unsettled cash,
+withdrawable balance and unpaid interest. Exact scientific text is accepted
+for the withdrawable balance field. JP [positions][jp-position] permits absence
+of position ID and instead requires instrument identity, exchange, available
+quantity, original/base currency valuation and FX rate. AU still requires
+position ID and account buying power; all regions retain original currency
+codes. The account discovery schemas describe each deployment's account
+classifications and optional labels under the regional account-list reference.
 
 ## Requests and validation
 
@@ -52,7 +117,7 @@ as documented by the AU route references and the [2026-10-31 changelog entry][ch
   preview as well as place; the provider decides acceptance.
 - `OrderSide` accepts the documented route enum `BUY`, `SELL`, `SHORT`.
   `OrderTradingSession` preserves `CORE`, `ALL`, `NIGHT`, and `ALL_DAY`.
-  `TimeInForce` preserves `DAY` and `GTC`. Both fractional and short orders
+  `TimeInForce` preserves `DAY` and `GTC` for submissions. Both fractional and short orders
   depend on account permissions. The AU references provide enums and field
   requirements, but no complete per-session/side/sizing/type compatibility
   table; the client enforces the evidenced shape and preserves caller intent
@@ -64,8 +129,10 @@ as documented by the AU route references and the [2026-10-31 changelog entry][ch
 - History includes optional start time, end time and pagination key. The wire
   format is UTC `yyyy-MM-dd'T'HH:mm:ss.SSS'Z'`; timestamps that cannot be encoded
   exactly at millisecond precision and reversed ranges are rejected locally.
-  Omitted bounds retain provider defaults (last seven days; maximum look-back
-  six months). Venue time governs the look-back period. Open orders also
+  Omitted bounds retain the provider default (last seven days). Regional
+  look-back limits are enforced by the venue; AU documents a six-month maximum
+  and the [US history][us-history] reference documents availability from
+  2018-05-21. Open orders also
   accept the opaque cursor; detail reads use the caller ID. Each cursor is
   passed back without token transformation.
 
@@ -121,21 +188,39 @@ local work; a submitted order may remain active at the venue.
 
 Preview estimates, listing and detail envelopes, order records, and nested
 commission and fee breakdowns require named-field JSON objects. Order listing
-responses preserve source row order and the optional pagination cursor. A `NORMAL` envelope must contain exactly one
-order and agree with the nested client order identity; any missing or conflicting
-required field yields a typed decode failure. The [AU December changelog][changelog]
+responses preserve source row order and the optional pagination cursor. A
+`NORMAL` envelope must contain exactly one order. Any supplied envelope
+client order ID must agree with the nested identity; the US reference permits
+absence of the envelope ID, where the nested identity remains required.
+Any missing or conflicting required field yields a typed decode failure.
+The [AU December changelog][changelog]
 removed `total_quantity` as a requirement for the two listing routes, so it
-remains optional there. Order detail still requires that field and `entrust_type`.
+remains optional there; the [US history][us-history] and [open][us-open]
+references require both `total_quantity` and `entrust_type` in each listing row.
+Order detail still requires both fields across the regions.
+US/HK/JP references require `place_time_at`; AU removed that spelling in its
+2026-08-29 changelog and requires `place_time`. The client retains each
+supplied timestamp field independently, rejects contradictory values and
+validates the required spelling for the selected dialect.
 The detail response also retains optional commission and fee breakdowns.
 Order prices, share quantities, amounts, fees and commissions are exact decimal
 strings; numeric JSON values and unrepresentable values are refused. A future
 status is retained as explicit unknown evidence rather than interpreted as a
-fill or rejection. The documented `CANCELED` spelling is preserved.
+fill or rejection. The documented `CANCELED` and `CANCELLED` spellings are
+distinct known evidence. History and open-order pages have an ordered
+`OrderPageEntry` variant. A normal US equity order is strictly decoded into
+`Equity`; positively identified unsupported order combinations, instrument
+types, markets, categories or order styles produce `OutsideScope` with the
+reported group and nested identity and discriminator evidence. This permits
+mixed account pages to retain supported orders and cursors without creating
+trading APIs for other products. Unknown or malformed supported fields still
+produce typed decode errors; order detail remains strict.
 
 ## Verification
 
 `tests/trading_orders.rs` contains only synthetic loopback cases for every
-listed route. These exercise all four order kinds, fractional quantity and
+listed route across all 12 regional deployments, and `tests/trading_account.rs`
+pins the shared instrument/account routes and regional evidence. These exercise all four order kinds, fractional quantity and
 cash amount bodies, session and identity evidence, price and amount constraints,
 reservation admission, unknown and definitive failure codes, partial and
 mismatched acknowledgments, cursor pagination, and invalid response records.
@@ -154,3 +239,24 @@ and is tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3
 [detail]: https://developer.webull.com.au/apis/docs/reference/order-detail.md
 [changelog]: https://developer.webull.com.au/apis/docs/changelog.md
 [sdk-place]: https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/trade/request/v3/place_order_request.py#L34-L56
+[au-overview]: https://developer.webull.com.au/apis/docs/trade-api/overview.md
+[us-overview]: https://developer.webull.com/apis/docs/trade-api/overview.md
+[hk-overview]: https://developer.webull.hk/apis/docs/trade-api/overview.md
+[jp-overview]: https://developer.webull.co.jp/apis/docs/trade-api/overview.md
+[sg-overview]: https://developer.webull.com.sg/apis/docs/trade-api/overview.md
+[th-overview]: https://developer.webull.co.th/apis/docs/trade-api/overview.md
+[my-overview]: https://developer.webull.com.my/apis/docs/trade-api/overview.md
+[uk-overview]: https://developer.webull-uk.com/apis/docs/trade-api/overview.md
+[br-overview]: https://developer.webull.com.br/apis/docs/trade-api/overview.md
+[mx-overview]: https://developer.webull.com.mx/apis/docs/trade-api/overview.md
+[za-overview]: https://developer.webull.co.za/apis/docs/trade-api/overview.md
+[eu-overview]: https://developer.webull.eu/apis/docs/trade-api/overview.md
+[jp-stock]: https://developer.webull.co.jp/apis/docs/trade-api/stock.md
+[jp-place]: https://developer.webull.co.jp/apis/docs/reference/common-order-place.md
+[jp-preview]: https://developer.webull.co.jp/apis/docs/reference/common-order-preview.md
+[us-balance]: https://developer.webull.com/apis/docs/reference/account-balance.md
+[hk-balance]: https://developer.webull.hk/apis/docs/reference/query-account-balance.md
+[my-balance]: https://developer.webull.com.my/apis/docs/reference/account-balance.md
+[jp-position]: https://developer.webull.co.jp/apis/docs/reference/account-position.md
+[us-history]: https://developer.webull.com/apis/docs/reference/order-history.md
+[us-open]: https://developer.webull.com/apis/docs/reference/order-open.md

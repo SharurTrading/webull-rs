@@ -6,11 +6,11 @@
 use std::{collections::BTreeMap, fmt};
 
 use serde::{
-    Deserialize, Deserializer,
+    Deserialize, Deserializer, Serialize, Serializer,
     de::{self, MapAccess, Visitor},
 };
 
-use super::TradingSessions;
+use super::{HistoricalBarSessions, TradingSession, TradingSessions};
 use crate::core::wire::ExactDecimal;
 pub(super) use crate::core::wire::{
     decimal, decode_object, decode_objects, objects, optional_decimal, optional_objects,
@@ -101,22 +101,44 @@ pub(super) fn quote_milliseconds<'de, D: Deserializer<'de>>(
 /// session selection. Preserve that evidence without inventing a session.
 pub(super) fn historical_sessions<'de, D: Deserializer<'de>>(
     deserializer: D,
-) -> Result<Option<TradingSessions>, D::Error> {
+) -> Result<HistoricalBarSessions, D::Error> {
     struct SessionVisitor;
     impl Visitor<'_> for SessionVisitor {
-        type Value = Option<TradingSessions>;
+        type Value = HistoricalBarSessions;
         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
             formatter.write_str("an empty or comma-delimited session string")
         }
         fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
             if value.is_empty() {
-                Ok(None)
+                Ok(HistoricalBarSessions::Empty)
             } else {
-                TradingSessions::deserialize(de::value::StrDeserializer::<E>::new(value)).map(Some)
+                TradingSessions::deserialize(de::value::StrDeserializer::<E>::new(value))
+                    .map(HistoricalBarSessions::Reported)
             }
         }
     }
     deserializer.deserialize_str(SessionVisitor)
+}
+
+/// Optional only by omission: a present unknown, empty, or null trading
+/// session is invalid evidence regardless of regional field presence rules.
+pub(super) fn present_trading_session<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<TradingSession>, D::Error> {
+    TradingSession::deserialize(deserializer).map(Some)
+}
+
+#[expect(
+    clippy::ref_option,
+    reason = "serde serialize_with supplies a reference to the field type"
+)]
+pub(super) fn optional_timestamp_milliseconds<S: Serializer>(
+    timestamp: &Option<Timestamp>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    timestamp
+        .map(Timestamp::as_millisecond)
+        .serialize(serializer)
 }
 
 /// AU bars/footprints examples use an offset-bearing ISO-8601 string with a

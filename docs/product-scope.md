@@ -3,12 +3,12 @@ SPDX-FileCopyrightText: 2026 Kevin Monaghan
 SPDX-License-Identifier: MIT-0
 -->
 
-# Product scope: Webull Australia (AU)
+# Product scope: all Webull regions, AU-listed product families
 
-The operator's region is **Webull Australia (AU)**, and this document is the
-AU product coverage statement. It defines the products, markets, order types,
-endpoint groups, permissions, and event channels that this client may bind to or
-claim. It is a scope statement, not a delivery claim: see
+The client targets all twelve documented Webull regions. The **Webull Australia
+(AU)** catalogue defines the product-scope ceiling: the products, markets,
+order types, endpoint groups, permissions, and event channels this client may
+bind to where the selected region documents them. See
 [Current implementation status](#current-implementation-status).
 
 The AU product pages were checked on 2026-12-18. Their content, and the AU
@@ -17,45 +17,80 @@ scope as of that date.
 
 ## Scope and infrastructure
 
-- **Operator region:** Webull Australia (AU).
-- **Product bindings and claims are AU-only.** Do not infer AU support from US,
-  global, or other regional documentation, SDK capability, or a generic
-  changelog entry. A feature needs an AU product-page listing and a reviewed
-  entry in this document before it is in scope.
-- **Endpoint and rate-limit infrastructure stays region-generic.** `Region`,
-  `Environment`, `Endpoints`, and `RateLimitConfig::for_region` continue to
-  describe the provider's regional deployments and budgets. This scope rule
-  restricts product bindings and claims, not that plumbing; the client is not
-  AU-locked at the endpoint/rate layer. Choosing a non-AU `Region` does not
-  bring that region's products or features into this product scope.
+- **Deployment coverage:** US, HK, JP, SG, TH, AU, MY, UK, BR, MX, ZA and EU.
+- **Product bindings follow the regional intersection.** A capability must
+  belong to the AU-reviewed product scope and be documented for the selected
+  region. Do not infer AU support from other regional documentation, generic
+  SDK capability, or unrelated changelog entries. Regional differences in the
+  native request and response contracts of supported products are in scope.
+- **Regional semantics:** `Region`, `Environment`, `Endpoints`, and
+  `RateLimitConfig::for_region` select the deployment, rates and native API
+  dialect. Secure market-stream and trade-event service hosts follow the same
+  region and environment. Known unavailable capabilities are refused before
+  sending, and account-specific permissions remain provider-controlled.
 - **Product scope does not claim implementation.** A declaration here means the
-  operator intends to cover that AU surface; it does not mean the corresponding
-  route, fixture, or test exists. See [Current implementation
+  operator intends to cover the AU-listed surface in each region where
+  available. See [Current implementation
   status](#current-implementation-status) and WB-FOLLOWUP-01.
 - **Rate budgets are not authorization.** The rate tables in
   [docs/rate-limits.md](rate-limits.md) are admission budgets, not product
   authorization or implementation evidence.
 
+## Regional service endpoints
+
+The regional SDK environment tables identify the distinct REST, market-data
+broker and trade-event hosts. The secure market-data transport uses WebSocket
+port 8883 and `/mqtt`; the trade-event service uses TLS HTTP/2. These host
+selections are tested for both environments in all twelve regions. The regional
+SDK and API reference links are listed in the [rate-limit guide](rate-limits.md#sources).
+
+| Region | Market stream production | Market stream test | Trade events production | Trade events test |
+| --- | --- | --- | --- | --- |
+| US | `data-api.webull.com` | `data-api.sandbox.webull.com` | `events-api.webull.com` | `events-api.sandbox.webull.com` |
+| HK | `data-api.webull.hk` | `data-api.sandbox.webull.hk` | `events-api.webull.hk` | `events-api.sandbox.webull.hk` |
+| JP | `data-api.webull.co.jp` | `data-api.uat.webullbroker.com` | `events-api.webull.co.jp` | `jp-openapi-events.uat.webullbroker.com` |
+| SG | `data-api.webull.com.sg` | `data-api.uat.webullbroker.com` | `events-api.webull.com.sg` | `sg-events-api.uat.webullbroker.com` |
+| TH | `data-api.webull.co.th` | `data-api.uat.webullbroker.com` | `events-api.webull.co.th` | `th-events-api.uat.webullbroker.com` |
+| AU / ZA | `data-api.webull.com.au` | `data-api.uat.webullbroker.com` | `events-api.webull.com.au` | `au-events-api.uat.webullbroker.com` |
+| MY | `data-api.webull.com.my` | `data-api.uat.webullbroker.com` | `events-api.webull.com.my` | `my-events-api.uat.webullbroker.com` |
+| UK | `data-api.webull-uk.com` | `data-api.uat.webullbroker.com` | `events-api.webull-uk.com` | `uk-events-api.uat.webullbroker.com` |
+| BR | `data-api.webull.com` | `us-data-api.uat.webullbroker.com` | `events-api.webull.com` | `events-api.sandbox.webull.com` |
+| MX | `data-api.webull.com` | `us-data-api.uat.webullbroker.com` | `events-api.webull.com` | `us-openapi-quotes-api.uat.webullbroker.com` |
+| EU | `data-api.webull.com` | `us-data-api.uat.webullbroker.com` | `events-api.webull.eu` | `eu-events-api.uat.webullbroker.com` |
+
+The US [market-data FAQ](https://developer.webull.com/apis/docs/market-data-api/faq/)
+explicitly lists the secure sandbox WebSocket URL. The BR
+[trade-event reference](https://developer.webull.com.br/apis/docs/reference/custom/subscribe-trade-events.md)
+lists `events-api.sandbox.webull.com` while its SDK table lists a legacy UAT
+host. The event-specific reference governs the built-in BR test selection.
+The MX event reference lists production only; its
+[SDK environment table](https://developer.webull.com.mx/apis/docs/sdk.md)
+explicitly documents the UAT trade-event host shown above. These non-AU
+endpoints have synthetic verification and require regional credentials for
+live confirmation, tracked in [issue #6](https://github.com/SharurTrading/webull-rs/issues/6).
+Explicit endpoint constructors permit trusted deployment
+overrides without changing the selected regional dialect.
+
 ## Current implementation status
 
-The repository implements the listed AU product routes and shared client
-foundation. Verification is performed against synthetic loopback fixtures and
-read-only AU market data probes. Live execution verification is deferred to the
-operator's demo account. Remaining live verification is tracked in
+The regional product contracts are verified with synthetic loopback fixtures.
+Live read-only verification has been performed in AU. Live execution
+verification is deferred to the operator's demo account. Remaining live
+verification is tracked in
 [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 | Area | Current status |
 | --- | --- |
-| Credentials, HMAC-SHA256 signing, and request transport | Implemented |
+| Credentials, regional signature dialects, and request transport | Implemented |
 | Token lifecycle and `GET /openapi/config` | Implemented |
-| Endpoint selection (`Region`/`Environment`) and regional rate defaults | Implemented; infrastructure is region-generic |
+| Endpoint selection (`Region`/`Environment`) and regional rate defaults | Implemented across all twelve documented regions and both environments, with explicit custom deployment overrides |
 | Rate admission, exit reserve, and rate config | Implemented |
-| AU stock instruments, account list, balance, and positions | Typed bindings and local contract tests |
-| Preview, place, replace, cancel, order history, open orders, order detail | Typed bindings and local synthetic execution contracts; live execution deferred |
-| Trade events gRPC and SSE | Typed server-stream bindings and local HTTP/2 tests; live execution deferred |
-| Tick, snapshot, depth quotes, historical bars single and batch | Typed bindings, local contract tests and successful AU live reads |
-| Footprint | Typed binding and local contract tests; AU probe reported missing entitlement |
-| MQTT subscribe/unsubscribe and streaming event models | Secure WebSocket transport, local protocol tests, live quote/snapshot/tick delivery and successful cleanup |
+| Stock instruments, account list, balance, and positions | Typed bindings and regional contract tests |
+| Preview, place, replace, cancel, order history, open orders, order detail | Typed bindings and all-region synthetic execution contracts; live execution deferred |
+| Trade events gRPC and SSE | Typed server-stream bindings and regional HTTP/2 tests; live execution deferred |
+| Tick, snapshot, depth quotes, historical bars single and batch | Typed bindings, regional contract tests and successful AU live reads |
+| Footprint | Typed binding and regional contract tests; AU probe reported missing entitlement |
+| MQTT subscribe/unsubscribe and streaming event models | Secure WebSocket transport, regional endpoint and protocol tests, AU live quote/snapshot/tick delivery and successful cleanup |
 
 Product scope declarations in this document do not extend implementation or
 permission evidence. See the route-specific contract documents for semantics and
@@ -119,11 +154,10 @@ products:
 | US Market | Overnight Session | Subscribe Overnight Consolidated Level 2 for real-time 50-level depth |
 | US Market | Order Flow | Subscribe Order Flow Non-display for Footprint and Time Price Opportunity indicators |
 
-The overview cautions that market-data subscriptions purchased through the
+The AU overview cautions that market-data subscriptions purchased through the
 Webull mobile or desktop app are independent of OpenAPI, that a separate
 OpenAPI subscription is required, and that only one device may access LV1/LV2
-data at a time. The client's market-data scope depends on those AU permissions;
-a transport or fixture does not grant them.
+data at a time. Each deployment enforces its own market-data permissions.
 
 ### Available endpoints
 
@@ -168,16 +202,18 @@ changelog list them and this document is updated in a reviewed change:
   batch orders, combo or algo orders, and non-listed market-data modules.
 
 Out-of-scope products must not be exposed through generic endpoint escape
-hatches, fixtures, or documentation claims. The region-generic endpoint and
-rate infrastructure does not make an unlisted product part of AU scope.
+hatches, fixtures, or documentation claims. Regional response evidence about
+other products is preserved when the shared account APIs report it, subject to
+the appropriate capability restriction for creating requests.
 Future product families are tracked in
 [issue #4](https://github.com/SharurTrading/webull-rs/issues/4) and will be
 reviewed as Webull AU documents their availability.
 
 ## Changelog review
 
-The AU changelog is monitored because the reviewed product scope must follow
-provider changes. The source is the fixed, unauthenticated
+The AU changelog is monitored because it governs product-scope additions.
+Each supported product's regional API references and changelogs also govern
+its regional wire contract. The AU monitor's source is the fixed, unauthenticated
 [AU changelog.md](https://developer.webull.com.au/apis/docs/changelog.md) (human
 page: [AU changelog](https://developer.webull.com.au/apis/docs/changelog/)).
 The latest dated entry checked for this review was **2026-12-05**; the review

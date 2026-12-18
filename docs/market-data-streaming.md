@@ -3,19 +3,23 @@ SPDX-FileCopyrightText: 2026 Kevin Monaghan
 SPDX-License-Identifier: MIT-0
 -->
 
-# AU market-data streaming
+# Stock market-data streaming
 
-The `market_stream` module covers the AU MQTT 3.1.1 stock and ETF channels
+The `market_stream` module covers the AU-listed US stock and ETF MQTT 3.1.1 channels
 `quote`, `snapshot`, `tick`, `notice`, and `echo`, over the documented secure
-WebSocket endpoint. Plain remote TCP is excluded by WB-SECRET-01. Plain WebSocket
+regional WebSocket endpoints. Plain remote TCP is excluded by WB-SECRET-01. Plain WebSocket
 is permitted for exact loopback fixture hosts only. The subscription permissions
 (Nasdaq Basic, TotalView, and separately enabled overnight data) remain with the
 caller.
 
 ## Connection and subscription contract
 
-- The AU production endpoint is `wss://data-api.webull.com.au:8883/mqtt` and
-  the test endpoint is `wss://data-api.uat.webullbroker.com:8883/mqtt`.
+- Built-in REST clients select the market-stream endpoint for their region and
+  environment. See the [regional service endpoints](product-scope.md#regional-service-endpoints)
+  for the documented host matrix and sources. Custom REST endpoints require an
+  explicit validated WebSocket endpoint through `connect_market_stream_at`.
+  Region-less custom endpoints retain AU request validation. Explicitly
+  region-tagged custom endpoints select that region's request validation.
 - Connections select the MQTT WebSocket subprotocol, use MQTT level 4, clean
   session, a newly generated session ID, the app key as the username, and a
   fixed non-secret password. The REST app secret is never sent. TLS verification
@@ -30,8 +34,14 @@ caller.
   Subscribe includes the string `grab`, optional string `depth`, and optional
   boolean `overnight_required`; selective unsubscribe identifies its category,
   symbols and types. Unsubscribe-all omits the selection fields as the official
-  SDK permits. The HTTP rate limit is 60 operations per 60 seconds (AU
-  production); MQTT protocol control traffic has no published numeric budget.
+  SDK permits. The EU [Subscribe](https://developer.webull.eu/apis/docs/reference/subscribe.md)
+  and [Unsubscribe](https://developer.webull.eu/apis/docs/reference/unsubscribe.md)
+  request enums include `US_STOCK` only; ETF requests are refused locally for
+  those operations. All twelve stock-stream references define the same three
+  stock/ETF data types and US-stock-only overnight flag. Other local-market or
+  product categories are outside the AU-listed product ceiling. The HTTP
+  subscription budgets follow [regional rate defaults](rate-limits.md); MQTT
+  protocol control traffic has no published numeric budget.
 
 ## Delivery and lifecycle
 
@@ -79,7 +89,8 @@ without a status code remains distinct from abrupt transport loss. An incomplete
 closing handshake or an earlier unresolved ambiguous subscription is reported
 as a typed error. A retained control outcome remains available after shutdown.
 
-The protobuf messages follow the AU documented field tags. Financial strings
+The four common stock-feed protobuf message definitions are identical in all
+twelve reviewed regional streaming pages. Financial strings
 are parsed with exact `Decimal` conversion; invalid present values and missing
 required identities fail explicitly. The official Python SDK explains the
 millisecond Basic timestamp, optional `trading_session` field and optional
@@ -95,7 +106,8 @@ WebSocket control interleaving, MQTT QoS acknowledgements, buffered delivery
 and orderly shutdown, malformed precise values, explicit heartbeat timeout
 using controlled time, canceled signed controls and late result attribution,
 control refusal after ambiguity or closure, and connection-limit cooldown.
-On 2026-12-18 the AU
+The synthetic fixtures include regional validation for EU stock-only subscribe
+and unsubscribe. On 2026-12-18 the AU
 read-only probe observed quote, snapshot and tick events and successfully
 unsubscribed, drained and shut down its streaming connection.
 

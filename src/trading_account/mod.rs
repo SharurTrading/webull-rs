@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! Webull AU stock-instrument and read-only account API bindings.
+//! Regional Webull US stock-instrument and read-only account API bindings.
 //!
 //! Identities and cursor values retain their exact provider representation.
 //! Financial values decode from exact decimal strings, and requests preserve
@@ -14,11 +14,12 @@ mod rest;
 
 pub use identity::{
     AccountId, AccountNumber, AccountRequestError, CurrencyCode, InstrumentPaginationKey,
-    PositionId, UserId,
+    PositionId, PositionLegId, UserId,
 };
 pub use models::{
     Account, AccountBalance, AccountBalanceDetails, AccountClass, AccountCurrencyAssets,
-    AccountPosition, AccountPositions, AccountType, InstrumentStatus, InstrumentSubCategory,
-    PositionInstrumentType, StockInstrument, StockInstrumentPage,
+    AccountPosition, AccountPositions, AccountTaxType, AccountType, InstrumentStatus,
+    InstrumentSubCategory, MarginCall, OpenMarginCalls, PositionInstrumentType, PositionLeg,
+    StockInstrument, StockInstrumentPage,
 };
 pub use requests::{StockInstrumentRequest, StockInstrumentRequestBuilder};

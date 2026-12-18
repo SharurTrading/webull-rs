@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! AU normal single orders for US stocks and ETFs.
+//! Regional normal single orders for US stocks and ETFs.
 //!
 //! The client preserves provider identifiers, results, and uncertainty. The
 //! caller owns order intent, accounting, position state, and reconciliation.
@@ -13,13 +13,15 @@ mod requests;
 mod rest;
 
 pub use identity::{
-    ClientOrderId, OrderCashAmount, OrderId, OrderPaginationKey, OrderPrice, OrderQuantity,
-    OrderRequestError,
+    ClientOrderId, ComboOrderId, OrderCashAmount, OrderId, OrderPaginationKey, OrderPrice,
+    OrderQuantity, OrderRequestError, TradeId,
 };
 pub use models::{
-    Commission, DetailedOrder, EntrustType, Fee, ListedOrder, OrderComboType, OrderDetails,
-    OrderGroup, OrderInstrumentType, OrderPage, OrderSide, OrderStatus, OrderTradingSession,
-    OrderType, PreviewEstimate, TimeInForce, UnknownOrderStatus,
+    Commission, DetailedOrder, EntrustType, Fee, ListedComboType, ListedOrder, OrderComboType,
+    OrderDetails, OrderEvidenceCode, OrderGroup, OrderInstrumentType, OrderPage, OrderPageEntry,
+    OrderSide, OrderStatus, OrderTradingSession, OrderType, OutsideScopeOrder,
+    OutsideScopeOrderGroup, OutsideScopeReason, PreviewEstimate, PreviewFeeDetail, TimeInForce,
+    UnknownOrderStatus,
 };
 pub use mutation::{
     AcknowledgmentBodyState, AcknowledgmentFieldState, OrderAcknowledgment,
@@ -27,7 +29,7 @@ pub use mutation::{
     OrderMutationError,
 };
 pub use requests::{
-    CancelOrderRequest, NewOrder, NewOrderRequest, OpenOrdersRequest, OrderHistoryRequest,
-    OrderHistoryRequestBuilder, OrderKind, OrderSize, ReplaceOrderRequest,
-    ReplaceOrderRequestBuilder,
+    CancelOrderRequest, JapanEquitySettings, JapanTradeCurrency, NewOrder, NewOrderRequest,
+    OpenOrdersRequest, OrderHistoryRequest, OrderHistoryRequestBuilder, OrderKind, OrderSize,
+    ReplaceOrderRequest, ReplaceOrderRequestBuilder,
 };

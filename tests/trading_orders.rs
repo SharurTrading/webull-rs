@@ -7,16 +7,33 @@ use httpmock::prelude::*;
 use serde_json::json;
 use std::{str::FromStr, time::Duration};
 use webull_client::{
-    Client, Credentials, Decimal, Endpoints, Error, RateLimitKind, Timestamp, TransportFailure,
+    Client, Credentials, Decimal, Endpoints, Environment, Error, RateLimitKind, Region, Timestamp,
+    TransportFailure, ValidationError,
     market_data::StockSymbol,
-    trading_account::AccountId,
+    trading_account::{AccountId, AccountTaxType},
     trading_orders::{
-        CancelOrderRequest, ClientOrderId, NewOrder, NewOrderRequest, OpenOrdersRequest,
-        OrderAdmission, OrderCashAmount, OrderDisposition, OrderHistoryRequest, OrderKind,
-        OrderPrice, OrderQuantity, OrderSide, OrderSize, OrderStatus, OrderTradingSession,
-        ReplaceOrderRequest, TimeInForce,
+        CancelOrderRequest, ClientOrderId, JapanEquitySettings, JapanTradeCurrency,
+        ListedComboType, ListedOrder, NewOrder, NewOrderRequest, OpenOrdersRequest, OrderAdmission,
+        OrderCashAmount, OrderDisposition, OrderGroup, OrderHistoryRequest, OrderKind,
+        OrderPageEntry, OrderPrice, OrderQuantity, OrderSide, OrderSize, OrderStatus,
+        OrderTradingSession, OutsideScopeOrderGroup, OutsideScopeReason, ReplaceOrderRequest,
+        TimeInForce, TradeId,
     },
 };
+
+fn equity_entry(entry: &OrderPageEntry) -> &OrderGroup<ListedOrder> {
+    let OrderPageEntry::Equity(group) = entry else {
+        panic!("expected supported equity entry");
+    };
+    group
+}
+
+fn outside_entry(entry: &OrderPageEntry) -> &OutsideScopeOrderGroup {
+    let OrderPageEntry::OutsideScope(group) = entry else {
+        panic!("expected positively identified outside-scope evidence");
+    };
+    group
+}
 
 fn decimal(value: &str) -> Decimal {
     Decimal::from_str(value).unwrap_or_else(|error| panic!("fixture amount: {error}"))
@@ -56,10 +73,23 @@ fn request_body() -> serde_json::Value {
     json!({"account_id":"fixture-account","new_orders":[{"combo_type":"NORMAL","client_order_id":"fixture-order-01","instrument_type":"EQUITY","market":"US","symbol":"AAPL","order_type":"LIMIT","entrust_type":"QTY","support_trading_session":"CORE","time_in_force":"DAY","side":"BUY","quantity":"0.125","limit_price":"101.125"}]})
 }
 fn client(server: &MockServer) -> Client {
+    client_with_region(server, None)
+}
+fn client_with_region(server: &MockServer, region: Option<Region>) -> Client {
     Client::builder(
         Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials: {error}")),
-        Endpoints::custom(&server.base_url())
+        region
+            .map_or_else(
+                || Endpoints::custom(&server.base_url()),
+                |region| {
+                    Endpoints::custom_for_region(
+                        region,
+                        Environment::Production,
+                        &server.base_url(),
+                    )
+                },
+            )
             .unwrap_or_else(|error| panic!("fixture endpoints: {error}")),
     )
     .rate_limits(
@@ -176,6 +206,502 @@ fn order_row() -> serde_json::Value {
     json!({"client_order_id":"fixture-order-01","combo_type":"NORMAL","orders":[{"client_order_id":"fixture-order-01","order_id":"venue-order-1","symbol":"AAPL","side":"BUY","status":"PARTIAL_FILLED","order_type":"LIMIT","instrument_type":"EQUITY","support_trading_session":"CORE","time_in_force":"DAY","filled_quantity":"0.25","filled_price":"101.125","limit_price":"101.125","place_time":"2025-11-11T05:44:35.385Z"}]})
 }
 
+#[test]
+fn documented_us_order_time_at_and_cancelled_status_decode() {
+    let mut group = order_row();
+    let row = group["orders"][0].as_object_mut().expect("fixture row");
+    row.remove("place_time");
+    row.insert(
+        "place_time_at".to_owned(),
+        json!("2025-11-11T05:44:35.385Z"),
+    );
+    row.insert("status".to_owned(), json!("CANCELLED"));
+    row.insert("total_quantity".to_owned(), json!("1"));
+    row.insert("entrust_type".to_owned(), json!("QTY"));
+    let result = serde_json::from_value::<webull_client::trading_orders::ListedOrder>(
+        group["orders"][0].clone(),
+    )
+    .expect("documented US order record");
+    assert_eq!(result.details.status.known_value(), Some("CANCELLED"));
+}
+
+#[test]
+fn jp_history_execution_identity_requires_nonempty_redacted_provider_text() {
+    let mut group = order_row();
+    group["orders"][0]["trade_id"] = json!("execution-sensitive-id");
+    let order = serde_json::from_value::<webull_client::trading_orders::ListedOrder>(
+        group["orders"][0].clone(),
+    )
+    .expect("valid provider execution identity");
+    assert_eq!(
+        order.details.trade_id.as_ref().map(TradeId::as_str),
+        Some("execution-sensitive-id")
+    );
+    assert!(!format!("{order:?}").contains("execution-sensitive-id"));
+    group["orders"][0]["trade_id"] = json!("");
+    assert!(
+        serde_json::from_value::<webull_client::trading_orders::ListedOrder>(
+            group["orders"][0].clone()
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn listing_rejects_malformed_supported_discriminators_and_execution_ids() {
+    for (region, field, invalid) in [
+        (Region::Hk, "market", "unknown-market"),
+        (Region::Jp, "trade_id", ""),
+    ] {
+        let server = MockServer::start_async().await;
+        let client = client_with_region(&server, Some(region));
+        authenticate(&server, &client).await;
+        let mut group = order_row();
+        let row = group["orders"][0].as_object_mut().expect("fixture row");
+        row.remove("place_time");
+        row.insert(
+            "place_time_at".to_owned(),
+            json!("2025-11-11T05:44:35.385Z"),
+        );
+        row.insert("account_tax_type".to_owned(), json!("GENERAL"));
+        row.insert("market".to_owned(), json!("US"));
+        row.insert(field.to_owned(), json!(invalid));
+        let response = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/orders/historical-orders/list");
+                then.json_body(json!({"data":[group.clone()]}));
+            })
+            .await;
+        let request = OrderHistoryRequest::builder(account())
+            .build()
+            .expect("fixture history");
+        let error = client
+            .order_history(&request)
+            .await
+            .expect_err("invalid supported evidence");
+        assert!(matches!(
+            error,
+            Error::HttpDecode { source, .. } if matches!(*source,
+                Error::Decode { failure: webull_client::DecodeFailure::InvalidField(actual), .. }
+                if actual == field
+            )
+        ));
+        response.assert_async().await;
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered mixed-page fixture verifies group, nested identities, scope discriminators and cursor for both listing routes"
+)]
+async fn mixed_regional_order_pages_retain_equity_prefix_suffix_and_cursor() {
+    let server = MockServer::start_async().await;
+    let client = client_with_region(&server, Some(Region::Hk));
+    authenticate(&server, &client).await;
+    let mut first = order_row();
+    let row = first["orders"][0].as_object_mut().expect("fixture equity");
+    row.remove("place_time");
+    row.insert(
+        "place_time_at".to_owned(),
+        json!("2025-11-11T05:44:35.385Z"),
+    );
+    row.insert("market".to_owned(), json!("US"));
+    let mut last = first.clone();
+    last["client_order_id"] = json!("stock-suffix");
+    last["orders"][0]["client_order_id"] = json!("stock-suffix");
+    last["orders"][0]["order_id"] = json!("venue-stock-suffix");
+    let body = json!({
+        "data": [
+            first,
+            {"client_order_id":"oco-parent","combo_order_id":"combo-venue","combo_type":"OCO","orders":[
+                {"client_order_id":"oco-leg-a","order_id":"oco-venue-a","instrument_type":"EQUITY","order_type":"LIMIT","market":"US"},
+                {"client_order_id":"oco-leg-b","order_id":"oco-venue-b","instrument_type":"EQUITY","order_type":"STOP_LOSS","market":"US"}
+            ]},
+            {"client_order_id":"option-client","combo_type":"NORMAL","orders":[
+                {"client_order_id":"option-client","order_id":"option-venue","instrument_type":"OPTION","order_type":"LIMIT","category":"US_OPTION"}
+            ]},
+            {"client_order_id":"local-client","combo_type":"NORMAL","orders":[
+                {"client_order_id":"local-client","order_id":"local-venue","instrument_type":"EQUITY","order_type":"LIMIT","market":"HK","category":"HK_STOCK"}
+            ]},
+            last
+        ],
+        "pagination_key":"next-page+/="
+    });
+    let history = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/orders/historical-orders/list");
+            then.json_body(body.clone());
+        })
+        .await;
+    let open = server
+        .mock_async(|when, then| {
+            when.method(GET).path("/trading/orders/open-orders/list");
+            then.json_body(body.clone());
+        })
+        .await;
+    let history_request = OrderHistoryRequest::builder(account())
+        .build()
+        .expect("history request");
+    let historical = client
+        .order_history(&history_request)
+        .await
+        .expect("mixed history page");
+    let open_result = client
+        .open_orders(&OpenOrdersRequest::new(account()))
+        .await
+        .expect("mixed open page");
+    for page in [&historical, &open_result] {
+        assert_eq!(page.data.len(), 5);
+        assert_eq!(
+            page.pagination_key
+                .as_ref()
+                .map(webull_client::trading_orders::OrderPaginationKey::as_str),
+            Some("next-page+/=")
+        );
+        assert_eq!(
+            equity_entry(&page.data[0]).order.details.client_order_id,
+            id()
+        );
+        assert_eq!(
+            equity_entry(&page.data[4])
+                .order
+                .details
+                .client_order_id
+                .as_str(),
+            "stock-suffix"
+        );
+        let oco = outside_entry(&page.data[1]);
+        assert_eq!(oco.reason, OutsideScopeReason::Combination);
+        assert_eq!(oco.combo_type, ListedComboType::Oco);
+        assert_eq!(
+            oco.client_order_id.as_ref().expect("group id").as_str(),
+            "oco-parent"
+        );
+        assert_eq!(
+            oco.combo_order_id
+                .as_ref()
+                .expect("venue combo id")
+                .as_str(),
+            "combo-venue"
+        );
+        assert_eq!(oco.orders.len(), 2);
+        assert_eq!(
+            oco.orders[0]
+                .client_order_id
+                .as_ref()
+                .expect("leg id")
+                .as_str(),
+            "oco-leg-a"
+        );
+        assert_eq!(
+            oco.orders[1]
+                .order_id
+                .as_ref()
+                .expect("venue leg id")
+                .as_str(),
+            "oco-venue-b"
+        );
+        let option = outside_entry(&page.data[2]);
+        assert_eq!(option.reason, OutsideScopeReason::InstrumentType);
+        assert_eq!(
+            option.orders[0]
+                .instrument_type
+                .as_ref()
+                .expect("type")
+                .expose_sensitive_text(),
+            "OPTION"
+        );
+        assert_eq!(
+            option.orders[0]
+                .order_id
+                .as_ref()
+                .expect("venue id")
+                .as_str(),
+            "option-venue"
+        );
+        let local = outside_entry(&page.data[3]);
+        assert_eq!(local.reason, OutsideScopeReason::Market);
+        assert_eq!(
+            local.orders[0]
+                .market
+                .as_ref()
+                .expect("market")
+                .expose_sensitive_text(),
+            "HK"
+        );
+        assert_eq!(
+            local.orders[0]
+                .category
+                .as_ref()
+                .expect("category")
+                .expose_sensitive_text(),
+            "HK_STOCK"
+        );
+        assert!(!format!("{page:?}").contains("oco-venue-a"));
+    }
+    history.assert_async().await;
+    open.assert_async().await;
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "regional contract matrix exercises all seven routes, including response field provenance"
+)]
+async fn all_regions_share_equity_routes_with_documented_read_and_request_shapes() {
+    for region in [
+        Region::Au,
+        Region::Us,
+        Region::Hk,
+        Region::Jp,
+        Region::Sg,
+        Region::Th,
+        Region::My,
+        Region::Uk,
+        Region::Br,
+        Region::Mx,
+        Region::Za,
+        Region::Eu,
+    ] {
+        let server = MockServer::start_async().await;
+        let client = client_with_region(&server, Some(region));
+        authenticate(&server, &client).await;
+        let mut body = request_body();
+        let mut order = new_order().order().clone();
+        if region == Region::Jp {
+            order = order.with_japan_settings(
+                JapanEquitySettings::new(AccountTaxType::Specific)
+                    .with_trade_currency(JapanTradeCurrency::Usd),
+            );
+            body["new_orders"][0]["account_tax_type"] = json!("SPECIFIC");
+            body["new_orders"][0]["trade_currency"] = json!("USD");
+        }
+        let request = NewOrderRequest::new(account(), order);
+        let preview = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/trading/orders/preview")
+                    .json_body(body.clone());
+                let mut response = json!({"estimated_cost":"100","estimated_transaction_fee":"1"});
+                if region == Region::Hk {
+                    response["estimated_transaction_fee_detail"] =
+                        json!({"commission":{"actual_commission":"0.25"}});
+                }
+                then.json_body(response);
+            })
+            .await;
+        let place = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/trading/orders/place")
+                    .json_body(body.clone());
+                then.json_body(
+                    json!({"client_order_id":"fixture-order-01","order_id":"venue-order-1"}),
+                );
+            })
+            .await;
+        let replace = server.mock_async(|when, then| {
+            when.method(POST).path("/trading/orders/replace").json_body(json!({
+                "account_id":"fixture-account","modify_orders":[{"client_order_id":"fixture-order-01","quantity":"2"}]}));
+            then.json_body(json!({"client_order_id":"fixture-order-01","order_id":"venue-order-1"}));
+        }).await;
+        let cancel = server
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path("/trading/orders/cancel")
+                    .json_body(json!({
+                "account_id":"fixture-account","client_order_id":"fixture-order-01"}));
+                then.json_body(
+                    json!({"client_order_id":"fixture-order-01","order_id":"venue-order-1"}),
+                );
+            })
+            .await;
+        let mut row = order_row();
+        if matches!(region, Region::Us | Region::Hk | Region::Jp) {
+            let fields = row["orders"][0].as_object_mut().expect("fixture fields");
+            fields.remove("place_time");
+            fields.insert(
+                "place_time_at".to_owned(),
+                json!("2025-11-11T05:44:35.385Z"),
+            );
+            fields.insert(
+                "filled_time_at".to_owned(),
+                json!("2025-11-11T05:45:35.385Z"),
+            );
+        }
+        if region == Region::Us {
+            row.as_object_mut()
+                .expect("fixture group")
+                .remove("client_order_id");
+            row["orders"][0]["entrust_type"] = json!("QTY");
+            row["orders"][0]["total_quantity"] = json!("1");
+        }
+        if region == Region::Jp {
+            row["orders"][0]["account_tax_type"] = json!("SPECIFIC");
+        }
+        if matches!(region, Region::Us | Region::Br | Region::Mx) {
+            row["orders"][0]["status"] = json!("CANCELLED");
+        }
+        let history = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/orders/historical-orders/list")
+                    .query_param("account_id", "fixture-account");
+                then.json_body(json!({"data":[row.clone()]}));
+            })
+            .await;
+        let open = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/orders/open-orders/list")
+                    .query_param("account_id", "fixture-account");
+                then.json_body(json!({"data":[row.clone()]}));
+            })
+            .await;
+        let mut detail_body = row.clone();
+        detail_body["orders"][0]["entrust_type"] = json!("QTY");
+        detail_body["orders"][0]["total_quantity"] = json!("1");
+        let detail = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/trading/orders/get")
+                    .query_param("account_id", "fixture-account")
+                    .query_param("client_order_id", "fixture-order-01");
+                then.json_body(detail_body.clone());
+            })
+            .await;
+        let estimate = client
+            .preview_order(&request)
+            .await
+            .expect("regional preview");
+        assert_eq!(
+            estimate.estimated_transaction_fee_detail.is_some(),
+            region == Region::Hk
+        );
+        assert_eq!(
+            client
+                .place_order(&request, OrderAdmission::Ordinary)
+                .await
+                .expect("regional place")
+                .client_order_id,
+            id()
+        );
+        let replacement = ReplaceOrderRequest::builder(account(), id())
+            .quantity(quantity("2"))
+            .build()
+            .expect("fixture replacement");
+        client
+            .replace_order(&replacement, OrderAdmission::Ordinary)
+            .await
+            .expect("regional replace");
+        client
+            .cancel_order(&CancelOrderRequest::new(account(), id()))
+            .await
+            .expect("regional cancel");
+        let history_request = OrderHistoryRequest::builder(account())
+            .build()
+            .expect("fixture history");
+        let historical = client
+            .order_history(&history_request)
+            .await
+            .expect("regional history");
+        let open_result = client
+            .open_orders(&OpenOrdersRequest::new(account()))
+            .await
+            .expect("regional open orders");
+        for row in [
+            equity_entry(&historical.data[0]),
+            equity_entry(&open_result.data[0]),
+        ] {
+            assert_eq!(row.client_order_id.is_some(), region != Region::Us);
+            assert_eq!(row.order.details.client_order_id, id());
+            assert_eq!(
+                row.order.details.place_time_at.is_some(),
+                matches!(region, Region::Us | Region::Hk | Region::Jp)
+            );
+            assert_eq!(
+                row.order.details.place_time.is_some(),
+                !matches!(region, Region::Us | Region::Hk | Region::Jp)
+            );
+            if matches!(region, Region::Us | Region::Br | Region::Mx) {
+                assert_eq!(row.order.details.status, OrderStatus::Cancelled);
+            }
+            if region == Region::Jp {
+                assert_eq!(
+                    row.order.details.account_tax_type,
+                    Some(AccountTaxType::Specific)
+                );
+            }
+        }
+        let read = client
+            .order_detail(&account(), &id())
+            .await
+            .expect("regional detail");
+        assert_eq!(read.order.total_quantity, decimal("1"));
+        for mock in [preview, place, replace, cancel, history, open, detail] {
+            mock.assert_async().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn unsupported_regional_order_settings_are_unsent() {
+    for (region, side, session) in [
+        (Region::Th, OrderSide::Short, OrderTradingSession::Core),
+        (Region::Uk, OrderSide::Short, OrderTradingSession::Core),
+        (Region::Eu, OrderSide::Short, OrderTradingSession::Core),
+        (Region::Uk, OrderSide::Buy, OrderTradingSession::All),
+        (Region::Br, OrderSide::Buy, OrderTradingSession::All),
+        (Region::Mx, OrderSide::Buy, OrderTradingSession::Night),
+        (Region::My, OrderSide::Buy, OrderTradingSession::AllDay),
+        (Region::Eu, OrderSide::Buy, OrderTradingSession::Night),
+        (Region::Jp, OrderSide::Buy, OrderTradingSession::Core),
+    ] {
+        let server = MockServer::start_async().await;
+        let client = client_with_region(&server, Some(region));
+        authenticate(&server, &client).await;
+        let request = NewOrderRequest::new(
+            account(),
+            NewOrder::new(
+                id(),
+                symbol(),
+                side,
+                OrderKind::Market,
+                OrderSize::Quantity(quantity("1")),
+                session,
+                TimeInForce::Day,
+            ),
+        );
+        let preview = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/trading/orders/preview");
+                then.status(500);
+            })
+            .await;
+        let place = server
+            .mock_async(|when, then| {
+                when.method(POST).path("/trading/orders/place");
+                then.status(500);
+            })
+            .await;
+        assert!(matches!(client.preview_order(&request).await,
+            Err(Error::Validation(ValidationError::UnsupportedRegionalCapability { region: actual, .. })) if actual == region));
+        let error = client
+            .place_order(&request, OrderAdmission::Ordinary)
+            .await
+            .expect_err("unsupported regional place");
+        assert_eq!(error.disposition(), OrderDisposition::Unsent);
+        assert!(
+            matches!(error.source_error(), Error::Validation(ValidationError::UnsupportedRegionalCapability { region: actual, .. }) if *actual == region)
+        );
+        preview.assert_calls_async(0).await;
+        place.assert_calls_async(0).await;
+    }
+}
+
 #[tokio::test]
 async fn history_open_and_detail_decode_distinct_required_fields() {
     let server = MockServer::start_async().await;
@@ -203,10 +729,10 @@ async fn history_open_and_detail_decode_distinct_required_fields() {
         .await
         .unwrap_or_else(|error| panic!("history: {error}"));
     assert_eq!(
-        page.data[0].order.details.status,
+        equity_entry(&page.data[0]).order.details.status,
         OrderStatus::PartialFilled
     );
-    assert_eq!(page.data[0].order.total_quantity, None);
+    assert_eq!(equity_entry(&page.data[0]).order.total_quantity, None);
     assert_eq!(
         page.pagination_key
             .as_ref()

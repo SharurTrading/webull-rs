@@ -3,15 +3,18 @@ SPDX-FileCopyrightText: 2026 Kevin Monaghan
 SPDX-License-Identifier: MIT-0
 -->
 
-# AU trade event subscriptions
+# Regional US equity trade event subscriptions
 
 The `trade_events` module implements both order-status channels in the AU
-[Subscribe Trade Events reference](https://developer.webull.com.au/apis/docs/reference/custom/subscribe-trade-events/).
-Both transports deliver the same provider-native order event model.
+[Subscribe Trade Events reference](https://developer.webull.com.au/apis/docs/reference/custom/subscribe-trade-events/)
+and the corresponding references for the other 11 regional deployments.
+Both transports deliver the same provider-native US stock/ETF order event model,
+with regional field differences preserved.
 
 ## Protocol contract
 
-- The AU production host is `events-api.webull.com.au` and the test host
+- The regional production or test host is selected by
+  `TradeEventEndpoint::for_region`. The AU production host is `events-api.webull.com.au` and the test host
   is `au-events-api.uat.webullbroker.com`, using secure HTTP/2 with TLS ALPN
   `h2`. Plain HTTP/2 is limited to exact synthetic loopback fixtures.
 - The SSE `POST /subscribe/sse` request sends compact JSON with `subscribeType`
@@ -27,6 +30,11 @@ Both transports deliver the same provider-native order event model.
   envelope is not part of the signed body. SSE adds the documented request ID,
   `Content-Type: application/json`, and `Accept: text/event-stream`; gRPC sends
   `application/grpc` and `TE: trailers`. The app secret is never transmitted.
+  The default signature is HMAC-SHA256. Hong Kong legacy compatibility is
+  available through an explicit `SignatureAlgorithm::HmacSha1Legacy` setting;
+  the event composers apply the selected algorithm to their event-specific
+  pathless signing form. The Hong Kong SSE reference delegates signing to the
+  HTTP authentication contract, whose legacy reference describes SHA1/MD5.
 - One application key may have one active subscription across both channels.
   The process lease uses a one-way key fingerprint, holds until locally closed
   and its accepted prefix and terminal result have drained, and honors provider
@@ -34,11 +42,11 @@ Both transports deliver the same provider-native order event model.
   the caller cancels while it is pending.
 
 The SDK's default subscription mask also includes other event categories. This
-AU client requests only the documented in-scope order events (`1`) and accepts
+client requests only the documented in-scope order events (`1`) and accepts
 business event type `1024`. Unexpected event types explicitly terminate the
 local stream. It supports the listed partial/final fills and place, modify,
-and cancel outcome scenes, including the event reference's `CANCELLED` spelling
-as distinct from the REST `CANCELED` spelling. Unknown future status and scene
+and cancel outcome scenes, including `CANCELLED` and the explicit regional
+`WORKING` status reported by the Mexico event examples. Unknown future status and scene
 text is retained redacted without assigning it a business outcome. Account
 attribution is checked against the caller's selected accounts.
 
@@ -47,6 +55,14 @@ for zero fill fields. Scientific notation is decoded by exact mantissa parsing
 and checked exponent conversion, with no intermediate floating point or
 rounding. A present invalid or unrepresentable value fails decoding. Provider
 fill timestamps use ISO 8601 offsets; the envelope time is Unix milliseconds.
+
+The JP, SG, TH and EU order-event examples omit `order_id` and report
+`client_order_id` and event `request_id` rather than a separate order identity.
+Their non-fill examples also omit `filled_price`, as do the US and BR
+non-fill examples. Both fields are retained as optional evidence, but the
+selected regional dialect validates documented absence. The AU dialect still
+requires both fields, and all dialects require a reported price for a filled
+scene. Missing values are never synthesized from request IDs or as zero.
 
 SSE processing accepts the documented JSON envelope and nested JSON object
 payload, with standard LF, CRLF, and bare CR framing and fragmented transport
@@ -112,7 +128,8 @@ external crypto, HTTP/2 and JSON implementations remain dependency-owned.
 
 ## Verification
 
-Synthetic local HTTP/2 fixtures independently pin exact SDK-derived signature
+Synthetic local HTTP/2 fixtures exercise both channels for every regional
+dialect, and independently pin exact SDK-derived signature
 vectors and request paths/bodies for both channels, nested JSON and protobuf
 framing, ordered generation delivery, control and gRPC trailer failures,
 cross-channel application-key leasing, header-time retry cooldown and
@@ -130,6 +147,17 @@ authorized demo verification is tracked in
 ## Sources
 
 - [AU Subscribe Trade Events](https://developer.webull.com.au/apis/docs/reference/custom/subscribe-trade-events/)
+- [US Subscribe Trade Events](https://developer.webull.com/apis/docs/reference/custom/subscribe-trade-events.md)
+- [HK Subscribe Trade Events](https://developer.webull.hk/apis/docs/reference/custom/subscribe-trade-events.md)
+- [JP Subscribe Trade Events](https://developer.webull.co.jp/apis/docs/reference/custom/subscribe-trade-events.md)
+- [SG Subscribe Trade Events](https://developer.webull.com.sg/apis/docs/reference/custom/subscribe-trade-events.md)
+- [TH Subscribe Trade Events](https://developer.webull.co.th/apis/docs/reference/custom/subscribe-trade-events.md)
+- [MY Subscribe Trade Events](https://developer.webull.com.my/apis/docs/reference/custom/subscribe-trade-events.md)
+- [UK Subscribe Trade Events](https://developer.webull-uk.com/apis/docs/reference/custom/subscribe-trade-events.md)
+- [BR Subscribe Trade Events](https://developer.webull.com.br/apis/docs/reference/custom/subscribe-trade-events.md)
+- [MX Subscribe Trade Events](https://developer.webull.com.mx/apis/docs/reference/custom/subscribe-trade-events.md)
+- [ZA Subscribe Trade Events](https://developer.webull.co.za/apis/docs/reference/custom/subscribe-trade-events.md)
+- [EU Subscribe Trade Events](https://developer.webull.eu/apis/docs/reference/custom/subscribe-trade-events.md)
 - [Official SDK event gRPC signature composer](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/trade/events/signature_composer.py)
 - [Official SDK SSE signature composer](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/core/sse/signature_composer.py)
 - [Official SDK event protobuf service](https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/trade/events/events.proto)

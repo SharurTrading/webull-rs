@@ -14,11 +14,13 @@ use tokio::time::Instant;
 use super::{
     endpoint::TradeEventEndpoint,
     error::TradeEventError,
-    model::{TradeEvent, TradeEventChannel, TradeEventDiagnostics, TradeEventRecord},
+    model::{
+        TradeEvent, TradeEventChannel, TradeEventDiagnostics, TradeEventRecord, TradeEventScene,
+    },
     protocol::{Decoded, Parser},
     transport::{Chunk, Transport},
 };
-use crate::{Client, trading_account::AccountId};
+use crate::{Client, Region, trading_account::AccountId};
 
 struct Pool {
     // A one-way fingerprint avoids retaining app-key text in the process registry.
@@ -108,7 +110,7 @@ fn generation() -> Result<String, TradeEventError> {
     Ok(id)
 }
 
-/// One caller-owned AU execution-event subscription generation. Both event
+/// One caller-owned regional execution-event subscription generation. Both event
 /// transports share a process-wide lease for the same app key.
 ///
 /// No background task is spawned. Repeatedly polling `next_event` drives the
@@ -123,6 +125,7 @@ fn generation() -> Result<String, TradeEventError> {
 /// the local transport; any unread accepted records are explicitly discarded
 /// by that caller action.
 pub struct TradeEventStream {
+    region: Region,
     channel: TradeEventChannel,
     generation: String,
     transport: Option<Transport>,
@@ -137,7 +140,7 @@ pub struct TradeEventStream {
 }
 
 impl Client {
-    /// Opens the documented AU order event service using the selected gRPC or
+    /// Opens the documented regional order event service using the selected gRPC or
     /// SSE channel. Authenticate first. HTTP response success opens the local
     /// generation; the server's positive subscription event must be observed
     /// before a subscription is considered confirmed.
@@ -179,6 +182,7 @@ impl Client {
         })
         .await?;
         Ok(TradeEventStream {
+            region: self.endpoints().region().unwrap_or(Region::Au),
             channel,
             generation,
             transport: Some(transport),
@@ -226,10 +230,32 @@ impl TradeEventStream {
     }
 
     fn accept(&mut self, decoded: Decoded) -> Result<(), TradeEventError> {
-        if let TradeEvent::Order(order) = &decoded.event
-            && !self.accounts.contains(&order.account_id)
-        {
-            return Err(TradeEventError::AccountMismatch);
+        if let TradeEvent::Order(order) = &decoded.event {
+            if !self.accounts.contains(&order.account_id) {
+                return Err(TradeEventError::AccountMismatch);
+            }
+            let order_id_optional = matches!(
+                self.region,
+                Region::Eu | Region::Jp | Region::Sg | Region::Th
+            );
+            if !order_id_optional && order.order_id.is_none() {
+                return Err(TradeEventError::Malformed {
+                    field: "order_id",
+                    metadata: Some(Box::new(decoded.metadata)),
+                });
+            }
+            let price_optional =
+                order_id_optional || matches!(self.region, Region::Us | Region::Br);
+            let fill = matches!(
+                order.scene_type,
+                TradeEventScene::Filled | TradeEventScene::FinalFilled
+            );
+            if order.filled_price.is_none() && (!price_optional || fill) {
+                return Err(TradeEventError::Malformed {
+                    field: "filled_price",
+                    metadata: Some(Box::new(decoded.metadata)),
+                });
+            }
         }
         let sequence = self
             .accepted

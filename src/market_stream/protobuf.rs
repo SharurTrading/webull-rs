@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! Decodes the AU reference's length-delimited protobuf fields without
+//! Decodes the common regional references' length-delimited protobuf fields without
 //! converting financial strings through binary floating point.
 
 use std::{collections::BTreeMap, fmt};

@@ -6,21 +6,25 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::{
-    Client, DecodeFailure, Error, RateLimitKind,
+    Client, DecodeFailure, Error, RateLimitKind, Region, ValidationError,
     client::{AdmissionClass, MutationRoute},
     core::wire,
     market_data::StockSymbol,
-    trading_account::AccountId,
+    trading_account::{AccountId, AccountTaxType},
 };
 
 use super::{
-    CancelOrderRequest, ClientOrderId, DetailedOrder, EntrustType, ListedOrder, NewOrder,
-    NewOrderRequest, OpenOrdersRequest, OrderAcknowledgment, OrderAcknowledgmentEvidence,
-    OrderAdmission, OrderCashAmount, OrderComboType, OrderDetails, OrderGroup, OrderHistoryRequest,
-    OrderMutation, OrderMutationError, OrderPage, OrderPaginationKey, OrderPrice, OrderQuantity,
-    OrderSide, OrderTradingSession, OrderType, PreviewEstimate, ReplaceOrderRequest, TimeInForce,
+    CancelOrderRequest, ClientOrderId, ComboOrderId, DetailedOrder, EntrustType,
+    JapanTradeCurrency, ListedComboType, ListedOrder, NewOrder, NewOrderRequest, OpenOrdersRequest,
+    OrderAcknowledgment, OrderAcknowledgmentEvidence, OrderAdmission, OrderCashAmount,
+    OrderComboType, OrderDetails, OrderEvidenceCode, OrderGroup, OrderHistoryRequest,
+    OrderMutation, OrderMutationError, OrderPage, OrderPageEntry, OrderPaginationKey, OrderPrice,
+    OrderQuantity, OrderSide, OrderTradingSession, OrderType, OutsideScopeOrder,
+    OutsideScopeOrderGroup, OutsideScopeReason, PreviewEstimate, ReplaceOrderRequest, TimeInForce,
+    TradeId,
     mutation::{decode_ack, observe_ack},
 };
 
@@ -59,6 +63,10 @@ struct NewOrderWire<'a> {
     limit_price: Option<OrderPrice>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stop_price: Option<OrderPrice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_tax_type: Option<AccountTaxType>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trade_currency: Option<JapanTradeCurrency>,
 }
 
 impl<'a> From<&'a NewOrder> for NewOrderWire<'a> {
@@ -78,6 +86,8 @@ impl<'a> From<&'a NewOrder> for NewOrderWire<'a> {
             total_cash_amount: order.size.total_cash_amount(),
             limit_price: order.kind.limit_price(),
             stop_price: order.kind.stop_price(),
+            account_tax_type: order.japan.map(|settings| settings.account_tax_type),
+            trade_currency: order.japan.and_then(|settings| settings.trade_currency),
         }
     }
 }
@@ -109,17 +119,170 @@ struct ReplaceOrderWire<'a> {
 
 #[derive(Deserialize)]
 struct GroupWire<T> {
-    client_order_id: ClientOrderId,
+    client_order_id: Option<ClientOrderId>,
+    combo_order_id: Option<ComboOrderId>,
     combo_type: OrderComboType,
     orders: Vec<wire::Object<T>>,
+}
+
+fn code_is(value: Option<&OrderEvidenceCode>, codes: &[&str]) -> bool {
+    value.is_some_and(|value| codes.contains(&value.expose_sensitive_text()))
+}
+
+fn outside_scope_reason(order: &OutsideScopeOrder) -> Option<OutsideScopeReason> {
+    // Only positively identified, documented outside-scope products/features
+    // bypass strict equity decoding. Unknown or malformed discriminators do not.
+    if code_is(
+        order.instrument_type.as_ref(),
+        &["OPTION", "FUTURES", "CRYPTO", "EVENT"],
+    ) {
+        return Some(OutsideScopeReason::InstrumentType);
+    }
+    if code_is(order.market.as_ref(), &["HK", "CN", "JP"]) {
+        return Some(OutsideScopeReason::Market);
+    }
+    if code_is(
+        order.category.as_ref(),
+        &["HK_STOCK", "CN_STOCK", "JP_STOCK", "US_OPTION"],
+    ) {
+        return Some(OutsideScopeReason::Category);
+    }
+    if code_is(
+        order.order_type.as_ref(),
+        &[
+            "TRAILING_STOP_LOSS",
+            "MARKET_ON_OPEN",
+            "MARKET_ON_CLOSE",
+            "LIMIT_ON_OPEN",
+            "ENHANCED_LIMIT",
+            "AT_AUCTION",
+            "AT_AUCTION_LIMIT",
+            "TRAILING_STOP_LOSS_LIMIT",
+            "TOUCH_MKT",
+            "TOUCH_LMT",
+            "ODD_LOT_LIMIT",
+        ],
+    ) {
+        return Some(OutsideScopeReason::OrderType);
+    }
+    if code_is(order.algo_type.as_ref(), &["TWAP", "VWAP", "POV"]) {
+        return Some(OutsideScopeReason::Algorithm);
+    }
+    if code_is(
+        order.option_strategy.as_ref(),
+        &[
+            "COVERED_STOCK",
+            "STRADDLE",
+            "STRANGLE",
+            "VERTICAL",
+            "CALENDAR",
+            "BUTTERFLY",
+            "CONDOR",
+            "COLLAR_WITH_STOCK",
+            "IRON_BUTTERFLY",
+            "IRON_CONDOR",
+            "DIAGONAL",
+            "RATIO",
+        ],
+    ) {
+        return Some(OutsideScopeReason::OptionStrategy);
+    }
+    None
+}
+
+fn validate_equity_discriminators(
+    operation: &'static str,
+    details: &OrderDetails,
+) -> Result<(), Error> {
+    for (field, evidence, allowed) in [
+        ("market", details.market.as_ref(), &["US"][..]),
+        (
+            "category",
+            details.category.as_ref(),
+            &["US_STOCK", "US_ETF"][..],
+        ),
+        (
+            "option_strategy",
+            details.option_strategy.as_ref(),
+            &["SINGLE"][..],
+        ),
+        ("algo_type", details.algo_type.as_ref(), &[][..]),
+    ] {
+        if evidence.is_some() && !code_is(evidence, allowed) {
+            return Err(decode_failure(
+                operation,
+                DecodeFailure::InvalidField(field),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn decode_failure(operation: &'static str, failure: DecodeFailure) -> Error {
     Error::Decode { operation, failure }
 }
 
+fn unsupported(region: Region, capability: &'static str) -> Error {
+    Error::Validation(ValidationError::UnsupportedRegionalCapability { region, capability })
+}
+
+fn validate_new_order(region: Region, order: &NewOrder) -> Result<(), Error> {
+    if matches!(region, Region::Th | Region::Uk | Region::Eu) && order.side == OrderSide::Short {
+        return Err(unsupported(region, "short US equity orders"));
+    }
+    if !matches!(order.time_in_force, TimeInForce::Day | TimeInForce::Gtc) {
+        return Err(unsupported(
+            region,
+            "US equity order duration outside DAY or GTC",
+        ));
+    }
+    let session = order.support_trading_session;
+    // These product overviews explicitly mark extended hours unavailable,
+    // despite their generated order route enums listing broader sessions.
+    if matches!(region, Region::Br | Region::Mx | Region::My | Region::Uk)
+        && session != OrderTradingSession::Core
+    {
+        return Err(unsupported(region, "non-core US equity orders"));
+    }
+    if region == Region::Eu
+        && matches!(
+            session,
+            OrderTradingSession::Night | OrderTradingSession::AllDay
+        )
+    {
+        return Err(unsupported(region, "overnight US equity orders"));
+    }
+    if matches!(
+        session,
+        OrderTradingSession::LegacyYes | OrderTradingSession::LegacyNo
+    ) {
+        return Err(unsupported(region, "legacy US equity order session"));
+    }
+    match (region, order.japan) {
+        (Region::Jp, None) => Err(unsupported(
+            region,
+            "Japan US equity orders without explicit account_tax_type",
+        )),
+        (Region::Jp, Some(settings))
+            if settings.trade_currency.is_some() && order.side != OrderSide::Buy =>
+        {
+            Err(unsupported(
+                region,
+                "Japan trade_currency outside cash-account purchases",
+            ))
+        }
+        (Region::Jp, Some(_)) | (_, None) => Ok(()),
+        (_, Some(_)) => Err(unsupported(
+            region,
+            "Japan-specific US equity order settings",
+        )),
+    }
+}
+
 fn checked_group<T>(
     operation: &'static str,
+    region: Region,
+    listing: bool,
     wire: GroupWire<T>,
     order_details: impl FnOnce(&T) -> &OrderDetails,
 ) -> Result<OrderGroup<T>, Error> {
@@ -128,11 +291,69 @@ fn checked_group<T>(
         .try_into()
         .map_err(|_| decode_failure(operation, DecodeFailure::InvalidField("orders")))?;
     let details = order_details(&order);
-    if details.client_order_id != wire.client_order_id {
+    validate_equity_discriminators(operation, details)?;
+    if region != Region::Us && wire.client_order_id.is_none() {
+        return Err(decode_failure(
+            operation,
+            DecodeFailure::MissingField("client_order_id"),
+        ));
+    }
+    if wire
+        .client_order_id
+        .as_ref()
+        .is_some_and(|id| id != &details.client_order_id)
+    {
         return Err(decode_failure(
             operation,
             DecodeFailure::InvalidField("client_order_id"),
         ));
+    }
+    if matches!(region, Region::Us | Region::Hk | Region::Jp) {
+        if details.place_time_at.is_none() {
+            return Err(decode_failure(
+                operation,
+                DecodeFailure::MissingField("place_time_at"),
+            ));
+        }
+    } else if details.place_time.is_none() {
+        return Err(decode_failure(
+            operation,
+            DecodeFailure::MissingField("place_time"),
+        ));
+    }
+    if details
+        .place_time
+        .zip(details.place_time_at)
+        .is_some_and(|(before, after)| before != after)
+    {
+        return Err(decode_failure(
+            operation,
+            DecodeFailure::InvalidField("place_time_at"),
+        ));
+    }
+    if details
+        .filled_time
+        .zip(details.filled_time_at)
+        .is_some_and(|(before, after)| before != after)
+    {
+        return Err(decode_failure(
+            operation,
+            DecodeFailure::InvalidField("filled_time_at"),
+        ));
+    }
+    if region == Region::Jp {
+        if details.account_tax_type.is_none() {
+            return Err(decode_failure(
+                operation,
+                DecodeFailure::MissingField("account_tax_type"),
+            ));
+        }
+        if listing && details.support_trading_session.is_none() {
+            return Err(decode_failure(
+                operation,
+                DecodeFailure::MissingField("support_trading_session"),
+            ));
+        }
     }
     if matches!(
         details.order_type,
@@ -156,22 +377,122 @@ fn checked_group<T>(
     }
     Ok(OrderGroup {
         client_order_id: wire.client_order_id,
+        combo_order_id: wire.combo_order_id,
         combo_type: wire.combo_type,
         order,
     })
 }
 
 #[derive(Deserialize)]
-struct PageWire {
-    data: Vec<wire::Object<GroupWire<ListedOrder>>>,
+struct ListingGroupWire<'a> {
+    client_order_id: Option<ClientOrderId>,
+    combo_order_id: Option<ComboOrderId>,
+    combo_type: ListedComboType,
+    #[serde(borrow)]
+    orders: Vec<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct PageWire<'a> {
+    #[serde(borrow)]
+    data: Vec<wire::Object<ListingGroupWire<'a>>>,
     pagination_key: Option<OrderPaginationKey>,
 }
-fn decode_page(operation: &'static str, body: &[u8]) -> Result<OrderPage, Error> {
-    let wire::Object(wire): wire::Object<PageWire> = wire::decode(operation, body)?;
+
+#[derive(Deserialize)]
+struct TradeIdWire<'a> {
+    #[serde(borrow)]
+    trade_id: Option<&'a RawValue>,
+}
+
+fn validate_trade_id(operation: &'static str, row: &[u8]) -> Result<(), Error> {
+    let identity: TradeIdWire<'_> = wire::decode_object(operation, row)?;
+    if let Some(trade_id) = identity.trade_id {
+        serde_json::from_str::<TradeId>(trade_id.get())
+            .map_err(|_| decode_failure(operation, DecodeFailure::InvalidField("trade_id")))?;
+    }
+    Ok(())
+}
+
+fn decode_listing_group(
+    operation: &'static str,
+    region: Region,
+    group: ListingGroupWire<'_>,
+) -> Result<OrderPageEntry, Error> {
+    if group.combo_type == ListedComboType::Normal && group.orders.len() != 1 {
+        return Err(decode_failure(
+            operation,
+            DecodeFailure::InvalidField("orders"),
+        ));
+    }
+    let orders: Vec<OutsideScopeOrder> = group
+        .orders
+        .iter()
+        .map(|row| wire::decode_object(operation, row.get().as_bytes()))
+        .collect::<Result<_, _>>()?;
+    let reason = if group.combo_type == ListedComboType::Normal {
+        orders.first().and_then(outside_scope_reason)
+    } else {
+        Some(OutsideScopeReason::Combination)
+    };
+    if let Some(reason) = reason {
+        return Ok(OrderPageEntry::OutsideScope(OutsideScopeOrderGroup {
+            reason,
+            combo_type: group.combo_type,
+            client_order_id: group.client_order_id,
+            combo_order_id: group.combo_order_id,
+            orders,
+        }));
+    }
+
+    // Borrow raw rows only from the zeroizing transport response; never store
+    // or expose them. An in-scope row must still satisfy every strict field.
+    let orders = group
+        .orders
+        .into_iter()
+        .map(|row| {
+            let body = row.get().as_bytes();
+            if region == Region::Jp {
+                validate_trade_id(operation, body)?;
+            }
+            wire::decode::<wire::Object<ListedOrder>>(operation, body)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let checked = checked_group(
+        operation,
+        region,
+        true,
+        GroupWire {
+            client_order_id: group.client_order_id,
+            combo_order_id: group.combo_order_id,
+            combo_type: OrderComboType::Normal,
+            orders,
+        },
+        |order| &order.details,
+    )?;
+    if region == Region::Us {
+        if checked.order.entrust_type.is_none() {
+            return Err(decode_failure(
+                operation,
+                DecodeFailure::MissingField("entrust_type"),
+            ));
+        }
+        if checked.order.total_quantity.is_none() {
+            return Err(decode_failure(
+                operation,
+                DecodeFailure::MissingField("total_quantity"),
+            ));
+        }
+    }
+    Ok(OrderPageEntry::Equity(Box::new(checked)))
+}
+
+fn decode_page(operation: &'static str, body: &[u8], region: Region) -> Result<OrderPage, Error> {
+    let wire::Object(wire): wire::Object<PageWire<'_>> = wire::decode(operation, body)?;
     let data = wire
         .data
         .into_iter()
-        .map(|wire::Object(group)| checked_group(operation, group, |order| &order.details))
+        .map(|wire::Object(group)| decode_listing_group(operation, region, group))
         .collect::<Result<Vec<_>, _>>()?;
     Ok(OrderPage {
         data,
@@ -195,6 +516,10 @@ impl Client {
     ///
     /// Returns a typed pre-send, transport, venue, or decode failure.
     pub async fn preview_order(&self, request: &NewOrderRequest) -> Result<PreviewEstimate, Error> {
+        validate_new_order(
+            self.endpoints().region().unwrap_or(Region::Au),
+            &request.order,
+        )?;
         let body = wire::encode(PREVIEW, &NewOrderBody::from(request))?;
         self.trading_post(
             PREVIEW,
@@ -225,6 +550,19 @@ impl Client {
         request: &NewOrderRequest,
         admission: OrderAdmission,
     ) -> Result<OrderAcknowledgment, OrderMutationError> {
+        validate_new_order(
+            self.endpoints().region().unwrap_or(Region::Au),
+            &request.order,
+        )
+        .map_err(|source| {
+            OrderMutationError::new(
+                OrderMutation::Place,
+                &request.account_id,
+                &request.order.client_order_id,
+                OrderAcknowledgmentEvidence::default(),
+                source,
+            )
+        })?;
         self.mutate_order(
             OrderMutation::Place,
             &request.account_id,
@@ -351,6 +689,7 @@ impl Client {
     /// Returns a typed authentication, rate-admission, transport, venue, or
     /// decode failure. Inconsistent normal-order identity evidence is invalid.
     pub async fn order_history(&self, request: &OrderHistoryRequest) -> Result<OrderPage, Error> {
+        let region = self.endpoints().region().unwrap_or(Region::Au);
         let mut query = account_query(&request.account_id);
         if let Some(start) = &request.start_time {
             parameter(&mut query, "start_time", start);
@@ -367,7 +706,7 @@ impl Client {
             VERSION,
             RateLimitKind::OrderQuery,
             &query,
-            decode_page,
+            |operation, body| decode_page(operation, body, region),
         )
         .await
     }
@@ -380,6 +719,7 @@ impl Client {
     /// Returns a typed authentication, rate-admission, transport, venue, or
     /// decode failure. Inconsistent normal-order identity evidence is invalid.
     pub async fn open_orders(&self, request: &OpenOrdersRequest) -> Result<OrderPage, Error> {
+        let region = self.endpoints().region().unwrap_or(Region::Au);
         let mut query = account_query(&request.account_id);
         if let Some(key) = &request.pagination_key {
             parameter(&mut query, "pagination_key", key.as_str());
@@ -390,7 +730,7 @@ impl Client {
             VERSION,
             RateLimitKind::OrderQuery,
             &query,
-            decode_page,
+            |operation, body| decode_page(operation, body, region),
         )
         .await
     }
@@ -408,6 +748,7 @@ impl Client {
         account: &AccountId,
         client_order_id: &ClientOrderId,
     ) -> Result<OrderGroup<DetailedOrder>, Error> {
+        let region = self.endpoints().region().unwrap_or(Region::Au);
         let mut query = account_query(account);
         parameter(&mut query, "client_order_id", client_order_id.as_str());
         self.trading_get(
@@ -419,13 +760,14 @@ impl Client {
             |operation, body| {
                 let wire::Object(wire): wire::Object<GroupWire<DetailedOrder>> =
                     wire::decode(operation, body)?;
-                if &wire.client_order_id != client_order_id {
+                let group = checked_group(operation, region, false, wire, |order| &order.details)?;
+                if &group.order.details.client_order_id != client_order_id {
                     return Err(decode_failure(
                         operation,
                         DecodeFailure::InvalidField("client_order_id"),
                     ));
                 }
-                checked_group(operation, wire, |order| &order.details)
+                Ok(group)
             },
         )
         .await

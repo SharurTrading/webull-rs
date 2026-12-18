@@ -10,7 +10,8 @@ use httpmock::prelude::*;
 use std::{future::poll_fn, time::Duration};
 use tokio::net::{TcpListener, TcpStream};
 use webull_client::{
-    Client, Clock, Credentials, Decimal, Endpoints, Environment, Timestamp,
+    Client, Clock, Credentials, Decimal, Endpoints, Environment, Region, SignatureAlgorithm,
+    Timestamp,
     trade_events::{
         EventOrderStatus, TradeEvent, TradeEventChannel, TradeEventEndpoint, TradeEventError,
         TradeEventScene, TradeEventTerminalKind,
@@ -26,16 +27,44 @@ impl Clock for FixedClock {
     }
 }
 async fn client(server: &MockServer, key: &str) -> Client {
-    let client = Client::builder(
+    client_with_region(server, key, None).await
+}
+async fn client_with_region(server: &MockServer, key: &str, region: Option<Region>) -> Client {
+    client_with_algorithm(server, key, region, None).await
+}
+
+async fn client_with_algorithm(
+    server: &MockServer,
+    key: &str,
+    region: Option<Region>,
+    algorithm: Option<SignatureAlgorithm>,
+) -> Client {
+    let builder = Client::builder(
         Credentials::new(key, "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials: {error}")),
-        Endpoints::custom(&server.base_url())
+        region
+            .map_or_else(
+                || Endpoints::custom(&server.base_url()),
+                |region| {
+                    Endpoints::custom_for_region(
+                        region,
+                        Environment::Production,
+                        &server.base_url(),
+                    )
+                },
+            )
             .unwrap_or_else(|error| panic!("fixture endpoint: {error}")),
     )
     .clock(FixedClock)
-    .nonce_source(|| Ok("fixed-nonce".to_owned()))
-    .build()
-    .unwrap_or_else(|error| panic!("fixture client: {error}"));
+    .nonce_source(|| Ok("fixed-nonce".to_owned()));
+    let builder = if let Some(algorithm) = algorithm {
+        builder.signature_algorithm(algorithm)
+    } else {
+        builder
+    };
+    let client = builder
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client: {error}"));
     let config = server
         .mock_async(|when, then| {
             when.method(GET).path("/openapi/config");
@@ -65,6 +94,73 @@ async fn listener() -> (TcpListener, TradeEventEndpoint) {
     ))
     .unwrap_or_else(|error| panic!("fixture event origin: {error}"));
     (listener, endpoint)
+}
+
+#[tokio::test]
+async fn hk_legacy_algorithm_signs_both_event_channels_as_explicitly_configured() {
+    for (channel, signature, content_type) in [
+        (
+            TradeEventChannel::Sse,
+            "gFvb3I9o8mPqaLKITZvWAeNLB5k=",
+            "text/event-stream",
+        ),
+        (
+            TradeEventChannel::Grpc,
+            "0UBKeI9JJB2qWwGKPMkuIWT+a9Q=",
+            "application/grpc",
+        ),
+    ] {
+        let http = MockServer::start_async().await;
+        let client = client_with_algorithm(
+            &http,
+            "synthetic-legacy-event-key",
+            Some(Region::Hk),
+            Some(SignatureAlgorithm::HmacSha1Legacy),
+        )
+        .await;
+        let (listener, endpoint) = listener().await;
+        let fixture = async {
+            let (mut conn, request, body, mut response) = receive_request(&listener).await;
+            assert_eq!(request.headers["x-signature-algorithm"], "HMAC-SHA1");
+            // Independent golden values use fixed synthetic credentials and the
+            // SDK's pathless MD5/HMAC-SHA1 event canonicalization.
+            assert_eq!(request.headers["x-signature"], signature);
+            let frame = match channel {
+                TradeEventChannel::Sse => {
+                    assert_eq!(body, br#"{"subscribeType":1,"timestamp":1700000000000,"accounts":["account-1"]}"#);
+                    sse_frame("subscribeSuccess", "30000", false)
+                }
+                TradeEventChannel::Grpc => {
+                    assert_eq!(
+                        &body[5..],
+                        b"\x08\x01\x10\x80\xd0\x95\xff\xbc\x31\x2a\x09account-1"
+                    );
+                    grpc_message(0, "30000", false)
+                }
+                _ => panic!("fixture channel"),
+            };
+            let mut stream = approve_response(&mut response, content_type);
+            send(&mut stream, frame, false);
+            let _ = poll_fn(|context| conn.poll_closed(context)).await;
+        };
+        let session = async {
+            let mut stream = client
+                .subscribe_trade_events_at(channel, &[account()], &endpoint)
+                .await
+                .expect("legacy HK subscription");
+            let event = stream
+                .next_event()
+                .await
+                .expect("legacy acknowledgement")
+                .expect("ack record");
+            assert!(matches!(
+                event.event,
+                TradeEvent::SubscriptionAccepted { .. }
+            ));
+            stream.shutdown().await;
+        };
+        tokio::join!(fixture, session);
+    }
 }
 
 type Server = h2::server::Connection<TcpStream, Bytes>;
@@ -103,6 +199,121 @@ async fn receive_request(
 }
 fn order_payload(scene: &str, status: &str, account: &str) -> String {
     serde_json::json!({"account_id":account,"request_id":"request-123","order_id":"order-123","client_order_id":"client-order-123","instrument_id":"913256135","order_status":status,"symbol":"AAPL","short_name":"Apple Inc","qty":"3.0000000000","filled_price":"0E-10","filled_qty":"0E-10","side":"BUY","scene_type":scene,"category":"US_STOCK","order_type":"LIMIT","actual_commission":"0.01","receivable_commission":"0.01","fees":[{"type":"FINRA_CAT_REGULATORY_FEE","actual_value":"0.01","receivable_value":"0.01"}]}).to_string()
+}
+
+#[test]
+fn documented_jp_event_without_order_id_or_nonfill_price_decodes() {
+    let payload = serde_json::json!({
+        "request_id":"request-123", "account_id":"account-1",
+        "client_order_id":"client-order-123","instrument_id":"913256135",
+        "order_status":"FAILED","symbol":"AAPL","qty":"10.00",
+        "filled_qty":"0","side":"BUY","scene_type":"PLACE_FAILED",
+        "category":"US_STOCK","order_type":"LIMIT"
+    });
+    let order = serde_json::from_value::<webull_client::trade_events::TradeEventOrder>(payload)
+        .expect("documented JP failed order event");
+    assert_eq!(order.scene_type, TradeEventScene::PlaceFailed);
+    assert!(order.order_id.is_none());
+    assert!(order.filled_price.is_none());
+}
+
+#[tokio::test]
+async fn all_regions_decode_documented_equity_event_evidence() {
+    for region in [
+        Region::Au,
+        Region::Us,
+        Region::Hk,
+        Region::Jp,
+        Region::Sg,
+        Region::Th,
+        Region::My,
+        Region::Uk,
+        Region::Br,
+        Region::Mx,
+        Region::Za,
+        Region::Eu,
+    ] {
+        for channel in [TradeEventChannel::Sse, TradeEventChannel::Grpc] {
+            let http = MockServer::start_async().await;
+            let client =
+                client_with_region(&http, "synthetic-regional-event-key", Some(region)).await;
+            let (listener, endpoint) = listener().await;
+            let id_optional = matches!(region, Region::Eu | Region::Jp | Region::Sg | Region::Th);
+            let price_optional = id_optional || matches!(region, Region::Us | Region::Br);
+            let fixture = async {
+                let (mut conn, _, _, mut response) = receive_request(&listener).await;
+                let mut payload: serde_json::Value =
+                    serde_json::from_str(&order_payload("PLACE_FAILED", "FAILED", "account-1"))
+                        .expect("fixture payload");
+                let fields = payload.as_object_mut().expect("fixture fields");
+                if id_optional {
+                    fields.remove("order_id");
+                }
+                if price_optional {
+                    fields.remove("filled_price");
+                }
+                if region == Region::Mx {
+                    payload["scene_type"] = serde_json::json!("MODIFY_SUCCESS");
+                    payload["order_status"] = serde_json::json!("WORKING");
+                }
+                let (content, mut frames) = match channel {
+                    TradeEventChannel::Sse => (
+                        "text/event-stream",
+                        sse_frame("subscribeSuccess", "30000", false),
+                    ),
+                    TradeEventChannel::Grpc => {
+                        ("application/grpc", grpc_message(0, "30000", false))
+                    }
+                    _ => panic!("fixture channel"),
+                };
+                frames.extend(match channel {
+                    TradeEventChannel::Sse => sse_frame("event", &payload.to_string(), true),
+                    TradeEventChannel::Grpc => grpc_message(1024, &payload.to_string(), true),
+                    _ => panic!("fixture channel"),
+                });
+                let mut stream = approve_response(&mut response, content);
+                send(&mut stream, frames, false);
+                let _ = poll_fn(|context| conn.poll_closed(context)).await;
+            };
+            let session = async {
+                let mut stream = client
+                    .subscribe_trade_events_at(channel, &[account()], &endpoint)
+                    .await
+                    .expect("regional event subscription");
+                assert!(matches!(
+                    stream
+                        .next_event()
+                        .await
+                        .expect("regional ack")
+                        .expect("ack record")
+                        .event,
+                    TradeEvent::SubscriptionAccepted { .. }
+                ));
+                let record = stream
+                    .next_event()
+                    .await
+                    .expect("regional event")
+                    .expect("event record");
+                let TradeEvent::Order(order) = record.event else {
+                    panic!("expected order event");
+                };
+                assert_eq!(order.order_id.is_none(), id_optional);
+                assert_eq!(order.filled_price.is_none(), price_optional);
+                if region == Region::Mx {
+                    assert_eq!(order.order_status, EventOrderStatus::Working);
+                }
+                stream.shutdown().await;
+                assert!(
+                    stream
+                        .next_event()
+                        .await
+                        .expect("closed regional stream")
+                        .is_none()
+                );
+            };
+            tokio::join!(fixture, session);
+        }
+    }
 }
 fn sse_frame(kind: &str, payload: &str, business: bool) -> Vec<u8> {
     let mut envelope = serde_json::json!({"subscribeType":1,"contentType":if business{"application/json"}else{"text/plain"},"payload":payload,"requestId":"stream-request-1","timestamp":1_764_157_235_524_i64});
@@ -273,8 +484,8 @@ async fn sse_orders_preserve_fragmentation_prefix_terminal_and_cross_channel_lea
         };
         assert_eq!(order.order_status, EventOrderStatus::Cancelled);
         assert_eq!(order.scene_type, TradeEventScene::CancelSuccess);
-        assert_eq!(order.filled_price, Decimal::ZERO);
-        assert_eq!(order.filled_price.scale(), 10);
+        assert_eq!(order.filled_price, Some(Decimal::ZERO));
+        assert_eq!(order.filled_price.map(|price| price.scale()), Some(10));
         assert_eq!(order.client_order_id.as_str(), "client-order-123");
         assert!(matches!(
             stream.next_event().await,

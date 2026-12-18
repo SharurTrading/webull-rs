@@ -20,8 +20,8 @@ SPDX-License-Identifier: MIT-0
 
 **Scope note:** The tables in this guide are admission budgets, not product
 authorization. A rate budget does not imply that a market, order type, endpoint,
-permission, or event channel is supported or implemented. The operator's product
-scope is Webull Australia (AU); see
+permission, or event channel is supported or implemented. The AU catalogue sets
+the product ceiling for all regional deployments; see
 [docs/product-scope.md](product-scope.md) for the actual implementation status.
 
 ## Categories the client applies
@@ -148,6 +148,10 @@ changed.
   and creates an independent policy over the shared HTTPS origin's admission
   history or a private loopback pool. Custom endpoint configuration has no
   region or environment metadata and uses the documented fallback policy.
+- `Endpoints::custom_for_region(...)` explicitly declares a region and
+  environment. The builder selects the corresponding regional default budgets
+  and shares the normal physical-origin history. Exact loopback fixtures keep
+  private pools by default.
 - `ClientBuilder::rate_limits(config)` replaces the selected regional defaults
   with an explicit budget and reserve policy while sharing the
   origin's admission history and cooldown. Build the replacement
@@ -167,7 +171,7 @@ changed.
   reserve policy while preserving the shared origin's admissions and cooldown.
 - `RateLimitConfig::default()` is the US production defaults (`60/60s` market
   data, `600/60s` order mutation, `2/2s` order query, `10/10s` auth) used for
-  custom/unknown endpoints. It is a policy fallback, not a claim about any
+  unqualified custom/unknown endpoints. It is a policy fallback, not a claim about any
   particular venue. Unpublished built-in values use the US defaults for their
   environment; see [US fallback policy](#us-fallback-policy).
 

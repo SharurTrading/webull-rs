@@ -12,7 +12,7 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 use webull_client::{
-    Client, Credentials, Decimal, Endpoints, Environment,
+    Client, Credentials, Decimal, Endpoints, Environment, Region,
     market_data::{StockCategory, StockSymbol},
     market_stream::{
         MarketStream, MarketStreamEndpoint, MarketStreamError, MarketStreamEvent, MarketSubscribe,
@@ -21,11 +21,19 @@ use webull_client::{
 };
 
 async fn client(server: &MockServer) -> Client {
+    client_at(
+        server,
+        Endpoints::custom(&server.base_url())
+            .unwrap_or_else(|error| panic!("fixture endpoint: {error}")),
+    )
+    .await
+}
+
+async fn client_at(server: &MockServer, endpoints: Endpoints) -> Client {
     let client = Client::builder(
         Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials: {error}")),
-        Endpoints::custom(&server.base_url())
-            .unwrap_or_else(|error| panic!("fixture endpoint: {error}")),
+        endpoints,
     )
     .build()
     .unwrap_or_else(|error| panic!("fixture client: {error}"));
@@ -42,6 +50,66 @@ async fn client(server: &MockServer) -> Client {
         .unwrap_or_else(|error| panic!("fixture authentication: {error}"));
     config.assert_async().await;
     client
+}
+
+#[tokio::test]
+async fn eu_streaming_requires_us_stock_category_before_dispatch() {
+    let http = MockServer::start_async().await;
+    let client = client_at(
+        &http,
+        Endpoints::custom_for_region(Region::Eu, Environment::Production, &http.base_url())
+            .expect("fixture EU endpoint"),
+    )
+    .await;
+    let (listener, endpoint) = listener().await;
+    let (stream, mut socket) = tokio::join!(
+        client.connect_market_stream_at(&endpoint),
+        server_upgrade(&listener, 0)
+    );
+    let mut stream = stream.expect("fixture stream");
+    let select = |category| {
+        MarketSubscription::new(
+            category,
+            vec![StockSymbol::new("AAPL").expect("fixture symbol")],
+            vec![StreamDataType::Tick],
+        )
+        .expect("fixture selection")
+    };
+    let unwanted = http
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path_prefix("/market-data/streaming/")
+                .body_includes("US_ETF");
+            then.status(500);
+        })
+        .await;
+    let etf = select(StockCategory::UsEtf);
+    assert!(
+        matches!(stream.subscribe(&MarketSubscribe::new(etf.clone(), false)).await, Err(MarketStreamError::Client(source)) if matches!(*source, webull_client::Error::Validation(webull_client::ValidationError::UnsupportedRegionalCapability { region: Region::Eu, .. })))
+    );
+    assert!(
+        matches!(stream.unsubscribe(&etf).await, Err(MarketStreamError::Client(source)) if matches!(*source, webull_client::Error::Validation(webull_client::ValidationError::UnsupportedRegionalCapability { region: Region::Eu, .. })))
+    );
+    assert_eq!(unwanted.calls_async().await, 0);
+    let id = stream.session_id().to_owned();
+    let subscribe = http.mock_async(|when, then| {
+        when.method(POST).path("/market-data/streaming/subscribe").header("x-version", "v3")
+            .json_body(serde_json::json!({"session_id": id, "symbols":["AAPL"], "category":"US_STOCK", "sub_types":["TICK"], "grab":"false"}));
+        then.status(200);
+    }).await;
+    stream
+        .subscribe(&MarketSubscribe::new(select(StockCategory::UsStock), false))
+        .await
+        .expect("documented EU stock stream");
+    subscribe.assert_async().await;
+    let closing = async { stream.shutdown().await };
+    let server = async {
+        assert_eq!(read_client(&mut socket).await, (2, vec![0xe0, 0]));
+        assert_eq!(read_client(&mut socket).await, (8, vec![3, 232]));
+        write_server(&mut socket, 0x88, &[3, 232]).await;
+    };
+    let (result, ()) = tokio::join!(closing, server);
+    result.expect("fixture shutdown");
 }
 
 async fn listener() -> (TcpListener, MarketStreamEndpoint) {

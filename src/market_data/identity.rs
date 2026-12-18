@@ -54,9 +54,22 @@ pub enum MarketDataRequestError {
     /// A quote depth is outside the supported US stock depth range.
     #[error("quote depth must be between 1 and 50")]
     Depth,
+    /// A historical-bar time bound would lose sub-millisecond precision.
+    #[error("historical bar timestamps must have exact millisecond precision")]
+    TimePrecision,
+    /// The start of the historical-bar time range is after its end.
+    #[error("historical bar start time is after end time")]
+    TimeRange,
+    /// The paired minute-bar time bounds exceed the published 180-day maximum.
+    #[error("historical minute bar range exceeds 180 days")]
+    MinuteBarRange,
+    /// The paired daily-bar time bounds exceed the published five-year maximum.
+    #[error("historical daily bar range exceeds five calendar years")]
+    DailyBarRange,
 }
 
-/// AU-listed asset categories for US stocks and ETFs.
+/// Asset categories for the common US stock and ETF products. Individual
+/// regional references may restrict an operation to US stocks.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[non_exhaustive]
 pub enum StockCategory {

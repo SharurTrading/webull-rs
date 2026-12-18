@@ -1,18 +1,18 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! Webull HMAC-SHA256 request signing.
+//! Webull request signing, including the documented Hong Kong legacy dialect.
 
 use std::collections::BTreeMap;
 
 use aws_lc_rs::{digest, hmac};
 use base64::Engine as _;
+use md5::{Digest as _, Md5};
 use zeroize::Zeroizing;
 
 use crate::auth::Credentials;
 use crate::core::Error;
 
-pub(crate) const SIGNATURE_ALGORITHM: &str = "HMAC-SHA256";
 pub(crate) const SIGNATURE_VERSION: &str = "1.0";
 pub(crate) const HEADER_APP_KEY: &str = "x-app-key";
 pub(crate) const HEADER_TIMESTAMP: &str = "x-timestamp";
@@ -20,6 +20,37 @@ pub(crate) const HEADER_SIGNATURE_ALGORITHM: &str = "x-signature-algorithm";
 pub(crate) const HEADER_SIGNATURE_VERSION: &str = "x-signature-version";
 pub(crate) const HEADER_NONCE: &str = "x-signature-nonce";
 pub(crate) const HEADER_HOST: &str = "host";
+
+/// The Webull request signature and corresponding body digest algorithm.
+/// The current official SDK selects HMAC-SHA256 for all regions. Hong Kong's
+/// signature reference additionally documents a legacy algorithm that can
+/// be selected explicitly for that deployment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum SignatureAlgorithm {
+    /// HMAC-SHA256 with a SHA256 body digest; the default.
+    #[default]
+    HmacSha256,
+    /// HMAC-SHA1 with an MD5 body digest, solely for explicitly configured
+    /// Hong Kong legacy compatibility. No automatic fallback uses it.
+    HmacSha1Legacy,
+}
+
+impl SignatureAlgorithm {
+    pub(crate) const fn header(self) -> &'static str {
+        match self {
+            Self::HmacSha256 => "HMAC-SHA256",
+            Self::HmacSha1Legacy => "HMAC-SHA1",
+        }
+    }
+
+    fn hmac_algorithm(self) -> hmac::Algorithm {
+        match self {
+            Self::HmacSha256 => hmac::HMAC_SHA256,
+            Self::HmacSha1Legacy => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
+        }
+    }
+}
 
 /// Deterministic signing inputs shared with headers outside the signature.
 ///
@@ -29,6 +60,7 @@ pub(crate) const HEADER_HOST: &str = "host";
 /// query used for transmission. Query names that collide with signing header
 /// names are rejected.
 pub(crate) struct SigningInputs<'a> {
+    pub(crate) algorithm: SignatureAlgorithm,
     pub(crate) host: &'a str,
     pub(crate) path: &'a str,
     pub(crate) query: &'a [(&'a str, Vec<&'a str>)],
@@ -61,7 +93,9 @@ pub(crate) fn canonical_query(query: &BTreeMap<String, Vec<String>>) -> Vec<(&st
 /// body hash. The AU page currently shows an MD5 body hash and a different
 /// result in its worked example while its own algorithm text specifies SHA256;
 /// this function and its test pin the SHA256 algorithm text against the US
-/// page's SHA256 worked example.
+/// page's SHA256 worked example. The explicitly selected
+/// [Hong Kong legacy dialect](https://developer.webull.hk/apis/docs/authentication/signature.md)
+/// instead uses HMAC-SHA1 and the uppercase MD5 of the exact body bytes.
 pub(crate) fn sign(
     credentials: &Credentials,
     inputs: &SigningInputs<'_>,
@@ -90,7 +124,7 @@ pub(crate) fn sign(
         for (name, value) in [
             (HEADER_APP_KEY, credentials.app_key()),
             (HEADER_TIMESTAMP, inputs.timestamp),
-            (HEADER_SIGNATURE_ALGORITHM, SIGNATURE_ALGORITHM),
+            (HEADER_SIGNATURE_ALGORITHM, inputs.algorithm.header()),
             (HEADER_SIGNATURE_VERSION, SIGNATURE_VERSION),
             (HEADER_NONCE, inputs.nonce),
             (HEADER_HOST, inputs.host),
@@ -135,19 +169,17 @@ pub(crate) fn sign(
         }
     }
     if let Some(body) = inputs.body.filter(|body| !body.is_empty()) {
-        let hash = digest::digest(&digest::SHA256, body);
         string_to_sign.push('&');
-        for byte in hash.as_ref() {
-            push_hex_uppercase(&mut string_to_sign, *byte);
-        }
+        append_body_hash(&mut string_to_sign, body, inputs.algorithm, true);
     }
 
-    finish_signature(credentials, &string_to_sign)
+    finish_signature(credentials, &string_to_sign, inputs.algorithm)
 }
 
 /// Signs the event-subscription body using the provider's SDK event protocol.
 /// The pathless event composer joins the sorted five signing headers with `=`
-/// and appends the lowercase SHA256 digest of the serialized request bytes.
+/// and appends the lowercase digest of the serialized request bytes for the
+/// selected signature algorithm.
 /// See the official SDK's `trade/events/signature_composer.py` and
 /// `core/sse/signature_composer.py` at commit ff267fa6e30bda1ca10f89bb3014356d1d33f942.
 pub(crate) fn sign_event_body(
@@ -155,15 +187,15 @@ pub(crate) fn sign_event_body(
     body: &[u8],
     timestamp: &str,
     nonce: &str,
+    algorithm: SignatureAlgorithm,
 ) -> Result<Zeroizing<String>, Error> {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     if body.is_empty() {
         return Err(Error::Signing);
     }
     let parameters = BTreeMap::from([
         (HEADER_APP_KEY, credentials.app_key()),
         (HEADER_TIMESTAMP, timestamp),
-        (HEADER_SIGNATURE_ALGORITHM, SIGNATURE_ALGORITHM),
+        (HEADER_SIGNATURE_ALGORITHM, algorithm.header()),
         (HEADER_SIGNATURE_VERSION, SIGNATURE_VERSION),
         (HEADER_NONCE, nonce),
     ]);
@@ -182,23 +214,46 @@ pub(crate) fn sign_event_body(
         canonical.push_str(value);
     }
     canonical.push('&');
-    let hash = digest::digest(&digest::SHA256, body);
-    for byte in hash.as_ref() {
-        canonical.push(char::from(HEX[usize::from(byte >> 4)]));
-        canonical.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    append_body_hash(&mut canonical, body, algorithm, false);
+    finish_signature(credentials, &canonical, algorithm)
+}
+
+fn append_body_hash(
+    output: &mut String,
+    body: &[u8],
+    algorithm: SignatureAlgorithm,
+    uppercase: bool,
+) {
+    let hex = if uppercase {
+        b"0123456789ABCDEF"
+    } else {
+        b"0123456789abcdef"
+    };
+    let mut append = |hash: &[u8]| {
+        for byte in hash {
+            output.push(char::from(hex[usize::from(byte >> 4)]));
+            output.push(char::from(hex[usize::from(byte & 0x0f)]));
+        }
+    };
+    match algorithm {
+        SignatureAlgorithm::HmacSha256 => append(digest::digest(&digest::SHA256, body).as_ref()),
+        SignatureAlgorithm::HmacSha1Legacy => {
+            let hash = Zeroizing::new(Md5::digest(body).0);
+            append(hash.as_slice());
+        }
     }
-    finish_signature(credentials, &canonical)
 }
 
 fn finish_signature(
     credentials: &Credentials,
     canonical: &str,
+    algorithm: SignatureAlgorithm,
 ) -> Result<Zeroizing<String>, Error> {
     let encoded = percent_encode_unreserved(canonical);
     let mut signing_key = Zeroizing::new(String::with_capacity(credentials.app_secret().len() + 1));
     signing_key.push_str(credentials.app_secret());
     signing_key.push('&');
-    let key = hmac::Key::new(hmac::HMAC_SHA256, signing_key.as_bytes());
+    let key = hmac::Key::new(algorithm.hmac_algorithm(), signing_key.as_bytes());
     let mut output = Zeroizing::new([0_u8; 32]);
     let tag = hmac::sign_to_buffer(&key, encoded.as_bytes(), output.as_mut_slice())
         .map_err(|_| Error::Signing)?;
@@ -239,14 +294,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn documented_hong_kong_legacy_signature_matches_independent_vectors() {
+        let credentials = Credentials::new("synthetic-hk-key", "synthetic-hk-secret")
+            .unwrap_or_else(|error| panic!("fixture credentials: {error}"));
+        let body = br#"{"value":"1.25"}"#;
+        let algorithm = SignatureAlgorithm::HmacSha1Legacy;
+        let query = [("symbol", vec!["AAPL"])];
+        let inputs = SigningInputs {
+            algorithm,
+            host: "api.webull.hk",
+            path: "/trading/orders/preview",
+            query: &query,
+            body: Some(body),
+            timestamp: "2026-01-01T00:00:00Z",
+            nonce: "fixture-nonce-hk",
+        };
+        let rest = sign(&credentials, &inputs)
+            .unwrap_or_else(|error| panic!("fixture REST signature: {error}"));
+        assert_eq!(rest.as_str(), "kenjjfFzE0KRMXBf3Kllr9VBqKI=");
+        let event = sign_event_body(
+            &credentials,
+            body,
+            inputs.timestamp,
+            inputs.nonce,
+            algorithm,
+        )
+        .unwrap_or_else(|error| panic!("fixture event signature: {error}"));
+        assert_eq!(event.as_str(), "JMlpP902Tz0xjlF99LmoFLEixRA=");
+    }
+
+    #[test]
     fn event_body_signature_matches_the_pinned_pathless_composer() {
         let credentials = Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("fixture credentials: {error}"));
         let body =
             br#"{"subscribeType":1,"timestamp":1700000000000,"accounts":["synthetic-account"]}"#;
-        let signature =
-            sign_event_body(&credentials, body, "2023-11-14T22:13:20Z", "fixture-nonce")
-                .unwrap_or_else(|error| panic!("fixture signature: {error}"));
+        let signature = sign_event_body(
+            &credentials,
+            body,
+            "2023-11-14T22:13:20Z",
+            "fixture-nonce",
+            SignatureAlgorithm::HmacSha256,
+        )
+        .unwrap_or_else(|error| panic!("fixture signature: {error}"));
         // Independently computed with the SDK's sorted header join, lowercase
         // digest, percent encoding and HMAC-SHA256 rules.
         assert_eq!(
@@ -278,6 +368,7 @@ mod tests {
         let signature = sign(
             &credentials,
             &SigningInputs {
+                algorithm: SignatureAlgorithm::HmacSha256,
                 host: "api.webull.com",
                 path: "/trade/place_order",
                 query: &query,
@@ -300,6 +391,7 @@ mod tests {
         let first = sign(
             &credentials,
             &SigningInputs {
+                algorithm: SignatureAlgorithm::HmacSha256,
                 host: "api.webull.com.au",
                 path: "/openapi/config",
                 query: &[],
@@ -312,6 +404,7 @@ mod tests {
         let second = sign(
             &credentials,
             &SigningInputs {
+                algorithm: SignatureAlgorithm::HmacSha256,
                 host: "api.webull.com.au",
                 path: "/openapi/config",
                 query: &[],
@@ -332,6 +425,7 @@ mod tests {
         sign(
             credentials,
             &SigningInputs {
+                algorithm: SignatureAlgorithm::HmacSha256,
                 host: "api.webull.com",
                 path: "/openapi/config",
                 query: &query,
@@ -389,6 +483,7 @@ mod tests {
             sign(
                 &credentials,
                 &SigningInputs {
+                    algorithm: SignatureAlgorithm::HmacSha256,
                     host: "api.webull.com",
                     path: "/openapi/config",
                     query,
@@ -440,6 +535,7 @@ mod tests {
             let result = sign(
                 &credentials,
                 &SigningInputs {
+                    algorithm: SignatureAlgorithm::HmacSha256,
                     host: "api.webull.com",
                     path: "/openapi/config",
                     query: &query,

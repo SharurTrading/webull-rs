@@ -4,7 +4,10 @@
 //! Authentication authority is installed only from an unambiguous response.
 
 use httpmock::prelude::*;
-use webull_client::{Client, Credentials, DecodeFailure, Endpoints, Error};
+use webull_client::{
+    Client, ConfigurationError, Credentials, DecodeFailure, Endpoints, Environment, Error, Region,
+    SignatureAlgorithm,
+};
 
 fn fixture_client(server: &MockServer) -> Client {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
@@ -14,6 +17,61 @@ fn fixture_client(server: &MockServer) -> Client {
     Client::builder(credentials, endpoints)
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"))
+}
+
+#[tokio::test]
+async fn hong_kong_legacy_signing_is_explicit_and_matches_the_request_header() {
+    let server = MockServer::start_async().await;
+    let sha256 = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/openapi/config")
+                .header("x-signature-algorithm", "HMAC-SHA256")
+                .header_exists("x-signature");
+            then.status(200).body(r#"{"token_check_enabled":false}"#);
+        })
+        .await;
+    let sha1 = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/openapi/config")
+                .header("x-signature-algorithm", "HMAC-SHA1")
+                .header_exists("x-signature");
+            then.status(200).body(r#"{"token_check_enabled":false}"#);
+        })
+        .await;
+    let endpoints = Endpoints::custom_for_region(Region::Hk, Environment::Test, &server.base_url())
+        .expect("HK fixture endpoint");
+    for algorithm in [
+        SignatureAlgorithm::HmacSha256,
+        SignatureAlgorithm::HmacSha1Legacy,
+    ] {
+        let credentials =
+            Credentials::new("synthetic-hk", "synthetic-secret").expect("fixture credentials");
+        let builder = Client::builder(credentials, endpoints.clone());
+        let builder = if algorithm == SignatureAlgorithm::HmacSha1Legacy {
+            builder.signature_algorithm(algorithm)
+        } else {
+            builder
+        };
+        let client = builder.build().expect("HK fixture client");
+        client.authenticate().await.expect("fixture auth");
+    }
+    sha256.assert_async().await;
+    sha1.assert_async().await;
+    let endpoints = Endpoints::custom_for_region(Region::Au, Environment::Test, &server.base_url())
+        .expect("AU fixture endpoint");
+    let credentials =
+        Credentials::new("synthetic-au", "synthetic-secret").expect("fixture credentials");
+    assert!(matches!(
+        Client::builder(credentials, endpoints)
+            .signature_algorithm(SignatureAlgorithm::HmacSha1Legacy)
+            .build(),
+        Err(Error::Configuration(
+            ConfigurationError::UnsupportedSignatureAlgorithm
+        ))
+    ));
+    assert_eq!(sha1.calls_async().await, 1);
 }
 
 #[tokio::test]

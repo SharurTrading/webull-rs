@@ -10,7 +10,7 @@ use secrecy::{ExposeSecret, SecretString};
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{Credentials, is_valid_token_value},
+    auth::{Credentials, SignatureAlgorithm, is_valid_token_value},
     client::{
         api::{Client, TokenState},
         transport::{build_http_client, generate_nonce},
@@ -37,13 +37,13 @@ const DEFAULT_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Independently built clients targeting the same normalized REST origin
 /// share process-wide admission history and provider cooldowns. The built-in
 /// production and test environments have distinct origins.
-/// Built-in endpoints get [`RateLimitConfig::for_region`] for their
+/// Endpoints declaring a region get [`RateLimitConfig::for_region`] for their
 /// region/environment; regional aliases of a common origin retain their own
 /// budget and exit reserve policy over the shared history.
 /// Where the provider does not publish a value, the US default for that
 /// environment is used: HK, JP, and ZA production authentication uses the US
 /// production authentication limit, and every test environment other than US
-/// and EU uses the US test defaults. Custom or unknown endpoints get
+/// and EU uses the US test defaults. Unqualified custom or unknown endpoints get
 /// [`RateLimitConfig::default`], which is the US production default. A custom
 /// HTTPS deployment shares its origin's history with other clients, while
 /// loopback fixture endpoints have private pools. Setting [`ClientBuilder::rate_limits`] or
@@ -63,6 +63,7 @@ const DEFAULT_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub struct ClientBuilder {
     credentials: Credentials,
     endpoints: Endpoints,
+    signature_algorithm: SignatureAlgorithm,
     request_timeout: Duration,
     admission_timeout: Option<Duration>,
     response_limit: usize,
@@ -87,6 +88,7 @@ impl ClientBuilder {
         Self {
             credentials,
             endpoints,
+            signature_algorithm: SignatureAlgorithm::default(),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             admission_timeout: None,
             response_limit: DEFAULT_RESPONSE_LIMIT,
@@ -101,6 +103,16 @@ impl ClientBuilder {
             rate_limiter: None,
             max_exit_reserve: None,
         }
+    }
+
+    /// Selects the documented request signature dialect. The official SDK's
+    /// HMAC-SHA256 dialect is the default in every region. The legacy
+    /// HMAC-SHA1/MD5 option is accepted only for an explicitly declared Hong
+    /// Kong deployment; [`Self::build`] rejects it for other deployments.
+    /// The client never changes algorithms in response to a request failure.
+    pub fn signature_algorithm(mut self, algorithm: SignatureAlgorithm) -> Self {
+        self.signature_algorithm = algorithm;
+        self
     }
 
     /// Sets the per-request HTTP timeout, covering connection preparation and
@@ -289,6 +301,13 @@ impl ClientBuilder {
     /// the builder-created limiter's configured maximum exit reserve is below
     /// its configured exit reserve, or when TLS/HTTP client setup fails.
     pub fn build(self) -> Result<Client, Error> {
+        if self.signature_algorithm == SignatureAlgorithm::HmacSha1Legacy
+            && self.endpoints.region() != Some(crate::Region::Hk)
+        {
+            return Err(Error::Configuration(
+                ConfigurationError::UnsupportedSignatureAlgorithm,
+            ));
+        }
         if self.request_timeout.is_zero() {
             return Err(Error::Configuration(
                 ConfigurationError::InvalidRequestTimeout,
@@ -354,6 +373,7 @@ impl ClientBuilder {
         Ok(Client {
             credentials: Arc::new(self.credentials),
             endpoints: self.endpoints,
+            signature_algorithm: self.signature_algorithm,
             http,
             admission_timeout,
             response_limit: self.response_limit,

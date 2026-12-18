@@ -21,6 +21,12 @@ pub enum OrderRequestError {
     /// A provider order identity was empty or contained nondisplay characters.
     #[error("invalid provider order identity")]
     OrderId,
+    /// A provider combination identity was empty or contained nondisplay characters.
+    #[error("invalid provider combination order identity")]
+    ComboOrderId,
+    /// A provider execution identity was empty or contained nondisplay characters.
+    #[error("invalid provider trade identity")]
+    TradeId,
     /// A continuation key was empty or contained nondisplay characters.
     #[error("invalid order pagination key")]
     PaginationKey,
@@ -112,6 +118,18 @@ order_identity!(
     OrderId,
     valid_opaque,
     OrderId
+);
+order_identity!(
+    /// Provider identity of an order combination, distinct from its individual order identities.
+    ComboOrderId,
+    valid_opaque,
+    ComboOrderId
+);
+order_identity!(
+    /// Provider execution identity returned by Japanese order history.
+    TradeId,
+    valid_opaque,
+    TradeId
 );
 order_identity!(
     /// Unmodified, opaque continuation key from a prior order query page.

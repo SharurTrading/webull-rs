@@ -14,7 +14,7 @@
 //! provider does not publish a value, the US default for that environment is
 //! used: HK, JP, and ZA production authentication uses the US production
 //! authentication limit, and every test environment other than US and EU uses
-//! the US test defaults. Custom or unknown endpoints use
+//! the US test defaults. Unqualified custom or unknown endpoints use
 //! [`RateLimitConfig::default`], the US production default.
 //! Clients targeting the same REST origin share process-wide attempt history
 //! and cooldown evidence. Built-in test and production services have separate
@@ -31,8 +31,9 @@
 //! [`AddressResolver`]. The dependency-memory and runtime boundary is
 //! documented in `SECURITY.md`.
 //!
-//! Webull authenticates each request with an HMAC-SHA256 signature and, when
-//! token checking is enabled for the application, an additional access token
+//! Webull authenticates each request with a signature (default HMAC-SHA256;
+//! explicit Hong Kong legacy compatibility via [`SignatureAlgorithm`]) and,
+//! when token checking is enabled for the application, an additional access token
 //! obtained through the Webull app 2FA flow. [`Client::authenticate`] runs the
 //! documented startup flow: it reads `/openapi/config`, creates or reuses a
 //! token, and waits for a pending token to become `NORMAL`.
@@ -63,6 +64,8 @@ pub mod trading_orders;
 
 /// Caller-supplied app key and app secret credentials.
 pub use auth::Credentials;
+/// Documented Webull signature dialect used by signed requests.
+pub use auth::SignatureAlgorithm;
 /// Provider token types and authentication outcome.
 pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus, UnknownTokenStatus};
 /// Client builder, authenticated operations, and token lifecycle helpers.

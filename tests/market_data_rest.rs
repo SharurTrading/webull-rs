@@ -6,11 +6,11 @@
 use httpmock::prelude::*;
 use std::str::FromStr;
 use webull_client::{
-    Client, Credentials, Decimal, Endpoints, Error, Timestamp,
+    Client, Credentials, Decimal, Endpoints, Environment, Error, Region, Timestamp,
     market_data::{
-        BarTimespan, FootprintRequest, FootprintTimespan, HistoricalBarsQuery,
-        HistoricalBarsRequest, QuoteRequest, SnapshotRequest, StockCategory, StockSymbol,
-        TickRequest, TradingSession, TradingSessions,
+        BarAdjustment, BarTimespan, FootprintRequest, FootprintTimespan, HistoricalBarSessions,
+        HistoricalBarsQuery, HistoricalBarsRequest, MarketDataRequestError, QuoteRequest,
+        SnapshotRequest, StockCategory, StockSymbol, TickRequest, TradingSession, TradingSessions,
     },
 };
 
@@ -32,6 +32,31 @@ fn client(server: &MockServer) -> Client {
     .build()
     .unwrap_or_else(|error| panic!("fixture client: {error}"))
 }
+
+fn regional_client(server: &MockServer, region: Region) -> Client {
+    Client::builder(
+        Credentials::new("synthetic-key", "synthetic-secret").expect("fixture credentials"),
+        Endpoints::custom_for_region(region, Environment::Production, &server.base_url())
+            .expect("fixture endpoints"),
+    )
+    .build()
+    .expect("fixture client")
+}
+
+const REGIONS: [Region; 12] = [
+    Region::Us,
+    Region::Hk,
+    Region::Jp,
+    Region::Sg,
+    Region::Th,
+    Region::Au,
+    Region::My,
+    Region::Uk,
+    Region::Br,
+    Region::Mx,
+    Region::Za,
+    Region::Eu,
+];
 
 async fn authenticate(server: &MockServer, client: &Client) {
     let config = server
@@ -89,8 +114,397 @@ async fn tick_route_signs_validated_filters_and_decodes_exact_text() {
     assert_eq!(tick.volume, decimal("3.5"));
     assert_eq!(tick.time.as_millisecond(), 1_640_688_000_000);
     assert_eq!(tick.side.as_str(), "N");
-    assert_eq!(tick.trading_session, TradingSession::Rth);
+    assert_eq!(tick.trading_session, Some(TradingSession::Rth));
     endpoint.assert_async().await;
+}
+
+#[tokio::test]
+async fn regional_tick_and_bar_session_omissions_match_each_reference() {
+    for region in REGIONS {
+        let server = MockServer::start_async().await;
+        let client = regional_client(&server, region);
+        authenticate(&server, &client).await;
+        let ticks = server.mock_async(|when, then| {
+            when.method(GET).path("/market-data/stocks/ticks/list").query_param("symbol", "AAPL");
+            then.status(200).json_body(serde_json::json!({"symbol":"AAPL","instrument_id":"1","result":[
+                {"price":"100.1234567890123456789012345","volume":"0.5","time":"1640688000000","side":"N"}
+            ]}));
+        }).await;
+        let request = TickRequest::new(
+            symbol("AAPL"),
+            StockCategory::UsStock,
+            sessions(&[TradingSession::Rth]),
+        );
+        let result = client.stock_ticks(&request).await;
+        if matches!(region, Region::Au | Region::Us | Region::Za) {
+            assert!(
+                matches!(result, Err(Error::HttpDecode { status: 200, .. })),
+                "{region}"
+            );
+        } else {
+            assert_eq!(
+                result
+                    .expect("regional tick sessions omission accepted")
+                    .result[0]
+                    .trading_session,
+                None,
+                "{region}"
+            );
+        }
+        ticks.assert_async().await;
+        let bars = server.mock_async(|when, then| {
+            when.method(POST).path("/market-data/stocks/bars/list")
+                .json_body(serde_json::json!({"symbols":["AAPL"], "category":"US_STOCK", "timespan":"D"}));
+            then.status(200).json_body(serde_json::json!({"result":[{"symbol":"AAPL","instrument_id":"1","result":[
+                {"time":"1640688000000","open":"1","close":"2","high":"2","low":"1","volume":"0.25"}
+            ]}]}));
+        }).await;
+        let query = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D)
+            .build()
+            .expect("fixture query");
+        let result = client.stock_historical_bars(&symbol("AAPL"), &query).await;
+        if matches!(region, Region::Au | Region::Za) {
+            assert!(
+                matches!(result, Err(Error::HttpDecode { status: 200, .. })),
+                "{region}"
+            );
+        } else {
+            assert_eq!(
+                result
+                    .expect("regional bar sessions omission accepted")
+                    .result[0]
+                    .result[0]
+                    .trading_sessions,
+                HistoricalBarSessions::Omitted,
+                "{region}"
+            );
+        }
+        bars.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn region_specific_quote_order_presence_is_enforced() {
+    for region in REGIONS {
+        let server = MockServer::start_async().await;
+        let client = regional_client(&server, region);
+        authenticate(&server, &client).await;
+        let quotes = server.mock_async(|when, then| {
+            when.method(GET).path("/market-data/stocks/depths/list").query_param("symbol", "AAPL");
+            then.status(200).json_body(serde_json::json!({"symbol":"AAPL","instrument_id":"1","quote_time":"1640688000000",
+                "asks":[{"price":"101.01","size":"1"}],"bids":[]}));
+        }).await;
+        let request =
+            QuoteRequest::new(symbol("AAPL"), StockCategory::UsStock, 1).expect("fixture depth");
+        let result = client.stock_quotes(&request).await;
+        if matches!(region, Region::Us | Region::Hk) {
+            assert!(
+                matches!(result, Err(Error::HttpDecode { status: 200, .. })),
+                "{region}"
+            );
+        } else {
+            assert!(result.is_ok(), "{region}: {result:?}");
+        }
+        quotes.assert_async().await;
+        if matches!(region, Region::Us | Region::Hk) {
+            let order = server.mock_async(|when, then| {
+                when.method(GET).path("/market-data/stocks/depths/list").query_param("symbol", "GOOG");
+                then.status(200).json_body(serde_json::json!({"symbol":"GOOG","instrument_id":"2","quote_time":"1640688000000",
+                    "asks":[{"price":"101.01","size":"1","order":[]}],"bids":[{"price":"99.01","size":"1","order":[]}]}));
+            }).await;
+            let request = QuoteRequest::new(symbol("GOOG"), StockCategory::UsStock, 1)
+                .expect("fixture depth");
+            let result = client.stock_quotes(&request).await;
+            assert!(
+                matches!(result, Ok(quotes) if quotes.asks[0].order == Some(vec![]) && quotes.bids[0].order == Some(vec![])),
+                "{region}"
+            );
+            order.assert_async().await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn documented_regional_session_omissions_do_not_accept_malformed_present_values() {
+    let server = MockServer::start_async().await;
+    let client = regional_client(&server, Region::Jp);
+    authenticate(&server, &client).await;
+    let ticks = server.mock_async(|when, then| {
+        when.method(GET).path("/market-data/stocks/ticks/list");
+        then.status(200).json_body(serde_json::json!({"symbol":"AAPL","instrument_id":"1","result":[
+            {"price":"100","volume":"0.5","time":"1640688000000","side":"N","trading_session":null}
+        ]}));
+    }).await;
+    let request = TickRequest::new(
+        symbol("AAPL"),
+        StockCategory::UsStock,
+        sessions(&[TradingSession::Rth]),
+    );
+    assert!(matches!(
+        client.stock_ticks(&request).await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+    ticks.assert_async().await;
+    let bars = server.mock_async(|when, then| {
+        when.method(POST).path("/market-data/stocks/bars/list");
+        then.status(200).json_body(serde_json::json!({"result":[{"symbol":"AAPL","instrument_id":"1","result":[
+            {"time":"1640688000000","open":"1","close":"2","high":"2","low":"1","volume":"0.25","trading_session":null}
+        ]}]}));
+    }).await;
+    let query = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D)
+        .build()
+        .expect("fixture bars");
+    assert!(matches!(
+        client.stock_historical_bars(&symbol("AAPL"), &query).await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+    bars.assert_async().await;
+}
+
+#[tokio::test]
+async fn eu_routes_refuse_etf_category_before_dispatch() {
+    let server = MockServer::start_async().await;
+    let client = regional_client(&server, Region::Eu);
+    authenticate(&server, &client).await;
+    let unwanted = server
+        .mock_async(|when, then| {
+            when.path_prefix("/market-data/stocks/");
+            then.status(500);
+        })
+        .await;
+    let tick = TickRequest::new(
+        symbol("SPY"),
+        StockCategory::UsEtf,
+        sessions(&[TradingSession::Rth]),
+    );
+    let snapshot =
+        SnapshotRequest::new(vec![symbol("SPY")], StockCategory::UsEtf).expect("fixture snapshot");
+    let quote = QuoteRequest::new(symbol("SPY"), StockCategory::UsEtf, 1).expect("fixture quote");
+    let bars = HistoricalBarsQuery::builder(StockCategory::UsEtf, BarTimespan::D)
+        .build()
+        .expect("fixture bars");
+    assert!(matches!(
+        client.stock_ticks(&tick).await,
+        Err(Error::Validation(_))
+    ));
+    assert!(matches!(
+        client.stock_snapshots(&snapshot).await,
+        Err(Error::Validation(_))
+    ));
+    assert!(matches!(
+        client.stock_quotes(&quote).await,
+        Err(Error::Validation(_))
+    ));
+    assert!(matches!(
+        client.stock_historical_bars(&symbol("SPY"), &bars).await,
+        Err(Error::Validation(_))
+    ));
+    assert_eq!(unwanted.calls_async().await, 0);
+}
+
+#[tokio::test]
+async fn us_and_hk_snapshot_additional_scalars_preserve_exact_string_values() {
+    for region in [Region::Us, Region::Hk] {
+        let server = MockServer::start_async().await;
+        let client = regional_client(&server, region);
+        authenticate(&server, &client).await;
+        let fields = server.mock_async(|when, then| {
+            when.method(GET).path("/market-data/stocks/snapshots/list").query_param("symbols", "AAPL,GOOG");
+            then.status(200).json_body(serde_json::json!([
+                {"symbol":"AAPL","turnover":"0.0000000000000000000000000001","eps":"7.465","eps_ttm":"-0.15","lot_size":"1","bps":"4.991"},
+                {"symbol":"GOOG"}
+            ]));
+        }).await;
+        let request =
+            SnapshotRequest::new(vec![symbol("AAPL"), symbol("GOOG")], StockCategory::UsStock)
+                .expect("fixture snapshot");
+        let response = client
+            .stock_snapshots(&request)
+            .await
+            .expect("regional snapshot");
+        assert_eq!(
+            response[0].turnover,
+            Some(decimal("0.0000000000000000000000000001"))
+        );
+        assert_eq!(response[0].eps, Some(decimal("7.465")));
+        assert_eq!(response[0].eps_ttm, Some(decimal("-0.15")));
+        assert_eq!(response[0].lot_size, Some(decimal("1")));
+        assert_eq!(response[0].bps, Some(decimal("4.991")));
+        assert_eq!(response[1].turnover, None);
+        fields.assert_async().await;
+        let malformed = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/market-data/stocks/snapshots/list")
+                    .query_param("symbols", "AAPL");
+                then.status(200)
+                    .json_body(serde_json::json!([{"symbol":"AAPL","eps":7.465}]));
+            })
+            .await;
+        let request = SnapshotRequest::new(vec![symbol("AAPL")], StockCategory::UsStock)
+            .expect("fixture snapshot");
+        assert!(matches!(
+            client.stock_snapshots(&request).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+        malformed.assert_async().await;
+    }
+}
+
+#[tokio::test]
+async fn regional_bar_time_bounds_and_adjustment_use_documented_json_shapes() {
+    let start = Timestamp::from_millisecond(1_711_262_998_500).expect("fixture start");
+    let end = Timestamp::from_millisecond(1_711_349_398_500).expect("fixture end");
+    for region in REGIONS {
+        let server = MockServer::start_async().await;
+        let client = regional_client(&server, region);
+        authenticate(&server, &client).await;
+        let bounds = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::M5)
+            .start_time(start)
+            .end_time(end)
+            .real_time_required(false)
+            .build()
+            .expect("fixture query");
+        let adjustment = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::M5)
+            .start_time(start)
+            .end_time(end)
+            .adjust_type(BarAdjustment::Forward)
+            .build()
+            .expect("fixture query");
+        let time_bounds = server.mock_async(|when, then| {
+            when.method(POST).path("/market-data/stocks/bars/list").header("x-version", "v3").header_exists("x-signature")
+                .json_body(serde_json::json!({"symbols":["AAPL"],"category":"US_STOCK","timespan":"M5","start_time":1_711_262_998_500_i64,"end_time":1_711_349_398_500_i64,"real_time_required":false}));
+            then.status(200).json_body(serde_json::json!({"result":[]}));
+        }).await;
+        let adjusted = server.mock_async(|when, then| {
+            when.method(POST).path("/market-data/stocks/bars/list")
+                .json_body(serde_json::json!({"symbols":["AAPL"],"category":"US_STOCK","timespan":"M5","start_time":1_711_262_998_500_i64,"end_time":1_711_349_398_500_i64,"adjust_type":"PRE_ADJ"}));
+            then.status(200).json_body(serde_json::json!({"result":[]}));
+        }).await;
+        let symbol = symbol("AAPL");
+        if matches!(region, Region::Us | Region::Hk | Region::Jp) {
+            client
+                .stock_historical_bars(&symbol, &bounds)
+                .await
+                .expect("documented time bounds");
+            time_bounds.assert_async().await;
+        } else {
+            assert!(
+                matches!(
+                    client.stock_historical_bars(&symbol, &bounds).await,
+                    Err(Error::Validation(_))
+                ),
+                "{region}"
+            );
+            assert_eq!(time_bounds.calls_async().await, 0);
+        }
+        if matches!(region, Region::Us | Region::Hk) {
+            client
+                .stock_historical_bars(&symbol, &adjustment)
+                .await
+                .expect("documented adjustment");
+            adjusted.assert_async().await;
+        } else {
+            assert!(
+                matches!(
+                    client.stock_historical_bars(&symbol, &adjustment).await,
+                    Err(Error::Validation(_))
+                ),
+                "{region}"
+            );
+            assert_eq!(adjusted.calls_async().await, 0);
+        }
+    }
+    assert!(matches!(
+        HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D)
+            .start_time(end)
+            .end_time(start)
+            .build(),
+        Err(MarketDataRequestError::TimeRange)
+    ));
+    assert!(matches!(
+        HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D)
+            .start_time(Timestamp::from_nanosecond(1).expect("fixture submillisecond"))
+            .build(),
+        Err(MarketDataRequestError::TimePrecision)
+    ));
+}
+
+#[tokio::test]
+async fn regional_timespan_enums_refuse_other_regions_values_before_dispatch() {
+    for region in [Region::Au, Region::Jp, Region::Us] {
+        let server = MockServer::start_async().await;
+        let client = regional_client(&server, region);
+        authenticate(&server, &client).await;
+        let seconds = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/market-data/stocks/footprints/list")
+                    .query_param("timespan", "S5");
+                then.status(200).json_body(serde_json::json!([]));
+            })
+            .await;
+        let minute = server
+            .mock_async(|when, then| {
+                when.method(GET)
+                    .path("/market-data/stocks/footprints/list")
+                    .query_param("timespan", "M15");
+                then.status(200).json_body(serde_json::json!([]));
+            })
+            .await;
+        let seconds_request =
+            FootprintRequest::builder(vec![symbol("AAPL")], FootprintTimespan::S5)
+                .build()
+                .expect("fixture request");
+        let minute_request =
+            FootprintRequest::builder(vec![symbol("AAPL")], FootprintTimespan::M15)
+                .build()
+                .expect("fixture request");
+        if region == Region::Jp {
+            assert!(matches!(
+                client.stock_footprints(&seconds_request).await,
+                Err(Error::Validation(_))
+            ));
+            assert_eq!(seconds.calls_async().await, 0);
+            client
+                .stock_footprints(&minute_request)
+                .await
+                .expect("JP documented footprint timespan");
+            minute.assert_async().await;
+        } else {
+            assert!(matches!(
+                client.stock_footprints(&minute_request).await,
+                Err(Error::Validation(_))
+            ));
+            assert_eq!(minute.calls_async().await, 0);
+            client
+                .stock_footprints(&seconds_request)
+                .await
+                .expect("documented footprint timespan");
+            seconds.assert_async().await;
+        }
+        let second_bars = server.mock_async(|when, then| {
+            when.method(POST).path("/market-data/stocks/bars/list")
+                .json_body(serde_json::json!({"symbols":["AAPL"],"category":"US_STOCK","timespan":"S5"}));
+            then.status(200).json_body(serde_json::json!({"result":[]}));
+        }).await;
+        let query = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::S5)
+            .build()
+            .expect("fixture query");
+        if region == Region::Us {
+            assert!(matches!(
+                client.stock_historical_bars(&symbol("AAPL"), &query).await,
+                Err(Error::Validation(_))
+            ));
+            assert_eq!(second_bars.calls_async().await, 0);
+        } else {
+            client
+                .stock_historical_bars(&symbol("AAPL"), &query)
+                .await
+                .expect("documented bar timespan");
+            second_bars.assert_async().await;
+        }
+    }
 }
 
 #[tokio::test]
@@ -239,7 +653,7 @@ async fn batch_and_single_bars_use_current_batch_contract() {
     assert_eq!(
         bars.result[0].result[0]
             .trading_sessions
-            .as_ref()
+            .selection()
             .map(TradingSessions::as_slice),
         Some(&[TradingSession::Pre, TradingSession::Rth][..])
     );
@@ -299,6 +713,164 @@ fn constructors_reject_invalid_identity_and_documented_bounds() {
             .build()
             .is_err()
     );
+}
+
+#[test]
+fn historical_bar_adjustments_and_individual_bounds_preserve_literal_wire_values() {
+    let timestamp = Timestamp::from_millisecond(1_711_262_998_500).expect("fixture timestamp");
+    for (adjustment, wire) in [
+        (BarAdjustment::NoAdjustment, "NO_ADJ"),
+        (BarAdjustment::Forward, "PRE_ADJ"),
+        (BarAdjustment::Backward, "AFTER_ADJ"),
+    ] {
+        let start_only = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D)
+            .start_time(timestamp)
+            .adjust_type(adjustment)
+            .build()
+            .expect("fixture query");
+        assert_eq!(
+            serde_json::to_value(start_only).expect("fixture encoding"),
+            serde_json::json!({"category":"US_STOCK","timespan":"D","start_time":1_711_262_998_500_i64,"adjust_type":wire})
+        );
+        let end_only = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D)
+            .end_time(timestamp)
+            .build()
+            .expect("fixture query");
+        assert_eq!(
+            serde_json::to_value(end_only).expect("fixture encoding"),
+            serde_json::json!({"category":"US_STOCK","timespan":"D","end_time":1_711_262_998_500_i64})
+        );
+    }
+}
+
+#[test]
+fn historical_minute_bar_paired_bounds_enforce_exact_180_day_limit() {
+    let start = Timestamp::from_millisecond(1_704_067_200_123).expect("fixture start");
+    let minute_limit =
+        Timestamp::from_millisecond(start.as_millisecond() + 180 * 24 * 60 * 60 * 1000)
+            .expect("fixture 180-day boundary");
+    let minute_overrun =
+        Timestamp::from_millisecond(minute_limit.as_millisecond() + 1).expect("fixture overrun");
+    let one_day_overrun =
+        Timestamp::from_millisecond(minute_limit.as_millisecond() + 24 * 60 * 60 * 1000)
+            .expect("fixture 181-day overrun");
+    for timespan in [
+        BarTimespan::M1,
+        BarTimespan::M5,
+        BarTimespan::M15,
+        BarTimespan::M30,
+        BarTimespan::M60,
+        BarTimespan::M120,
+        BarTimespan::M240,
+    ] {
+        let builder =
+            || HistoricalBarsQuery::builder(StockCategory::UsStock, timespan).start_time(start);
+        assert!(
+            builder().end_time(minute_limit).build().is_ok(),
+            "{timespan:?}"
+        );
+        assert!(
+            matches!(
+                builder().end_time(minute_overrun).build(),
+                Err(MarketDataRequestError::MinuteBarRange)
+            ),
+            "{timespan:?}"
+        );
+        assert!(
+            matches!(
+                builder().end_time(one_day_overrun).build(),
+                Err(MarketDataRequestError::MinuteBarRange)
+            ),
+            "{timespan:?}"
+        );
+        assert!(builder().build().is_ok(), "one-sided {timespan:?}");
+        assert!(
+            HistoricalBarsQuery::builder(StockCategory::UsStock, timespan)
+                .end_time(one_day_overrun)
+                .build()
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn historical_daily_bar_paired_bounds_enforce_calendar_anniversary_and_leap_clamping() {
+    let leap_start: Timestamp = "2020-02-29T12:30:00.123Z"
+        .parse()
+        .expect("fixture leap-day start");
+    let daily_limit: Timestamp = "2025-02-28T12:30:00.123Z"
+        .parse()
+        .expect("fixture clamped anniversary");
+    let daily_overrun =
+        Timestamp::from_millisecond(daily_limit.as_millisecond() + 1).expect("fixture overrun");
+    let six_year_range: Timestamp = "2026-02-28T12:30:00.123Z"
+        .parse()
+        .expect("fixture 6-year overrun");
+    let daily = || HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::D);
+    assert!(
+        daily()
+            .start_time(leap_start)
+            .end_time(daily_limit)
+            .build()
+            .is_ok()
+    );
+    assert!(matches!(
+        daily()
+            .start_time(leap_start)
+            .end_time(daily_overrun)
+            .build(),
+        Err(MarketDataRequestError::DailyBarRange)
+    ));
+    assert!(matches!(
+        daily()
+            .start_time(leap_start)
+            .end_time(six_year_range)
+            .build(),
+        Err(MarketDataRequestError::DailyBarRange)
+    ));
+    assert!(daily().start_time(leap_start).build().is_ok());
+    assert!(daily().end_time(six_year_range).build().is_ok());
+
+    let ordinary_start: Timestamp = "2024-01-01T00:00:00.123Z".parse().expect("fixture start");
+    let ordinary_limit: Timestamp = "2029-01-01T00:00:00.123Z"
+        .parse()
+        .expect("fixture anniversary");
+    assert!(
+        daily()
+            .start_time(ordinary_start)
+            .end_time(ordinary_limit)
+            .build()
+            .is_ok()
+    );
+    let near_max_start: Timestamp = "9998-01-01T00:00:00Z"
+        .parse()
+        .expect("fixture near maximum");
+    let near_max_end: Timestamp = "9999-06-01T00:00:00Z"
+        .parse()
+        .expect("fixture near maximum");
+    assert!(
+        daily()
+            .start_time(near_max_start)
+            .end_time(near_max_end)
+            .build()
+            .is_ok()
+    );
+    for timespan in [
+        BarTimespan::S5,
+        BarTimespan::S15,
+        BarTimespan::W,
+        BarTimespan::M,
+        BarTimespan::Y,
+    ] {
+        assert!(
+            HistoricalBarsQuery::builder(StockCategory::UsStock, timespan)
+                .start_time(leap_start)
+                .end_time(six_year_range)
+                .build()
+                .is_ok(),
+            "no published paired bound for {timespan:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -472,7 +1044,10 @@ async fn observed_au_quote_integer_time_and_empty_daily_session_are_preserved() 
         .stock_historical_bars(&symbol("AAPL"), &query)
         .await
         .unwrap_or_else(|error| panic!("observed daily bar session: {error}"));
-    assert!(response.result[0].result[0].trading_sessions.is_none());
+    assert_eq!(
+        response.result[0].result[0].trading_sessions,
+        HistoricalBarSessions::Empty
+    );
     quotes.assert_async().await;
     bars.assert_async().await;
 }

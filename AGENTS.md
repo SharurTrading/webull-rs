@@ -16,13 +16,14 @@ models, risk, accounting, persistence, and presentation. Keep shared infrastruct
 independent of product-specific wire models. Never claim coverage from scaffold CI
 alone.
 
-The operator's product scope is Webull Australia (AU) only; see
-[docs/product-scope.md](docs/product-scope.md). Product bindings and claims are
-limited to the AU-listed markets, order types, endpoint groups, permissions, and
-event channels. Endpoint and rate-limit infrastructure remains region-generic
-(`Region`, `Environment`, `Endpoints`, `RateLimitConfig::for_region`) and is not
-AU-locked; that plumbing does not make unlisted products or other regions part
-of the product scope. Product scope declarations do not claim implementation.
+The client supports every documented Webull region. The operator uses the
+Webull Australia (AU) product catalogue as the product-scope ceiling; see
+[docs/product-scope.md](docs/product-scope.md). Each region implements the
+intersection of that product list and its own documented capabilities, including
+regional endpoints, wire representations, permissions and limits. Regional
+differences within an in-scope product family are part of its native contract.
+Additional product families, markets and order types require AU availability
+before implementation. Product scope declarations do not claim implementation.
 
 API-specific rules are added as the client is built from current provider
 documentation. Synthetic fixtures and local loopback servers prove the documented wire
@@ -34,17 +35,22 @@ operation is required.
 - **WB-BOUNDARY-01:** Depend only on general Rust ecosystem libraries. Never import
   a consuming platform's code, types, rules, credentials, fixtures, or runtime. Keep
   provider semantics in this crate and business policy in its consumer.
-- **WB-SCOPE-01:** The operator's product scope is Webull Australia (AU), defined in
-  [docs/product-scope.md](docs/product-scope.md). Product bindings and claims are
-  limited to the AU-listed markets, order types, endpoint groups, permissions, and
-  event channels; do not infer AU support from US/global/other-regional pages,
-  generic SDK capability, or unrelated changelog entries. Options, futures, crypto,
+- **WB-SCOPE-01:** Support all documented Webull regional deployments with the
+  product ceiling defined by the AU catalogue in [docs/product-scope.md](docs/product-scope.md).
+  A product binding is available in a region only where both AU and that region's
+  provider documentation establish support. Use each region's own documented paths,
+  fields, types, operational constraints and limits for that binding. Do not infer
+  AU support from US/global/other-regional pages, generic SDK capability, or
+  unrelated changelog entries. Options, futures, crypto,
   event contracts, A-share/HK/other markets, and unlisted order types/features
   remain out of scope until official AU product pages and/or the AU changelog list
   them and the scope document is updated. Endpoint and rate-limit infrastructure
   remains region-generic (`Region`, `Environment`, `Endpoints`,
-  `RateLimitConfig::for_region`); this rule restricts product bindings, not that
-  plumbing. Product scope declarations do not claim implementation (WB-FOLLOWUP-01).
+  `RateLimitConfig::for_region`, secure market-stream and trade-event endpoints).
+  Refuse a documented unsupported regional capability before sending; retain
+  provider permissions and response-only evidence, including accounts outside
+  trading scope. Keep regional live and synthetic verification claims distinct.
+  Product scope declarations do not claim implementation (WB-FOLLOWUP-01).
 - **WB-DECIMAL-01:** Public financial fields use `rust_decimal::Decimal`,
   re-exported as `webull_client::Decimal`. Decode precise decimal wire values from
   their exact text without an intermediate float, using an exact parser such as
@@ -105,9 +111,13 @@ operation is required.
   and transfers within the venue remain in scope. Removing client APIs does not
   enforce account permissions: the consuming platform's withdrawal shield also
   requires credentials without withdrawal permission.
-- **WB-AUTH-01:** Sign every request with the documented HMAC-SHA256 algorithm over
-  the exact transmitted path, sorted query and signing headers, and the exact compact
-  body bytes. Required headers, `x-version`, timestamp format, and nonce uniqueness
+- **WB-AUTH-01:** Sign every request with the documented algorithm over the exact
+  transmitted path (or documented pathless event form), sorted query and signing
+  headers, and exact compact body bytes. HMAC-SHA256 is the default per the
+  current SDK. The documented Hong Kong legacy HMAC-SHA1/MD5 dialect is permitted
+  only when explicitly configured for HK; never automatically downgrade or retry
+  with a different signature algorithm. Required headers, `x-version`, timestamp
+  format, and nonce uniqueness
   follow the official documentation; the app secret is never transmitted. Time and
   nonces are injected so signatures are deterministic in tests. Token creation and
   verification use the documented config/create/check flow; invalid, expired, or

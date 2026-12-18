@@ -13,7 +13,7 @@ use crate::{
     market_data::{StockCategory, StockSymbol},
 };
 
-/// AU-recognized MQTT stock data streams.
+/// MQTT stock data streams documented in the regional references.
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Ord, PartialOrd, Serialize)]
 #[non_exhaustive]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -118,6 +118,10 @@ impl MarketSubscribe {
             depth: None,
             overnight: None,
         }
+    }
+
+    pub(super) const fn category(&self) -> StockCategory {
+        self.selection.category
     }
 
     /// Explicitly sets requested order-book depth.

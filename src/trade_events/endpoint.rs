@@ -23,15 +23,62 @@ impl fmt::Debug for TradeEventEndpoint {
 }
 
 impl TradeEventEndpoint {
-    /// Selects the documented AU event host for production or test.
+    /// Selects the documented AU event host for production or test. For other
+    /// deployments use [`Self::for_region`].
     ///
     /// # Errors
     /// Returns an endpoint validation failure if the documented URL is invalid.
     pub fn new(environment: Environment) -> Result<Self, TradeEventError> {
-        Self::custom(match environment {
-            Environment::Production => "https://events-api.webull.com.au/",
-            Environment::Test => "https://au-events-api.uat.webullbroker.com/",
-        })
+        Self::for_region(Region::Au, environment)
+    }
+
+    /// Selects the documented regional order-event origin for the chosen
+    /// deployment. The same origin serves the gRPC and SSE channels.
+    ///
+    /// # Errors
+    /// Returns a typed endpoint validation failure if the documented URL is
+    /// invalid.
+    pub fn for_region(region: Region, environment: Environment) -> Result<Self, TradeEventError> {
+        let (production, test) = match region {
+            Region::Us | Region::Br => ("events-api.webull.com", "events-api.sandbox.webull.com"),
+            Region::Hk => ("events-api.webull.hk", "events-api.sandbox.webull.hk"),
+            Region::Jp => (
+                "events-api.webull.co.jp",
+                "jp-openapi-events.uat.webullbroker.com",
+            ),
+            Region::Sg => (
+                "events-api.webull.com.sg",
+                "sg-events-api.uat.webullbroker.com",
+            ),
+            Region::Th => (
+                "events-api.webull.co.th",
+                "th-events-api.uat.webullbroker.com",
+            ),
+            Region::Au | Region::Za => (
+                "events-api.webull.com.au",
+                "au-events-api.uat.webullbroker.com",
+            ),
+            Region::My => (
+                "events-api.webull.com.my",
+                "my-events-api.uat.webullbroker.com",
+            ),
+            Region::Uk => (
+                "events-api.webull-uk.com",
+                "uk-events-api.uat.webullbroker.com",
+            ),
+            // The MX SDK environment table explicitly lists this UAT event
+            // host. The MX event reference provides only a production host.
+            Region::Mx => (
+                "events-api.webull.com",
+                "us-openapi-quotes-api.uat.webullbroker.com",
+            ),
+            Region::Eu => ("events-api.webull.eu", "eu-events-api.uat.webullbroker.com"),
+        };
+        let host = match environment {
+            Environment::Production => production,
+            Environment::Test => test,
+        };
+        Self::custom(&format!("https://{host}/"))
     }
 
     /// Configures a trusted secure event origin or an exact loopback fixture.
@@ -70,9 +117,88 @@ impl TradeEventEndpoint {
     }
 
     pub(super) fn for_rest(endpoints: &Endpoints) -> Result<Self, TradeEventError> {
+        if !endpoints.uses_builtin_services() {
+            return Err(TradeEventError::InvalidEndpoint);
+        }
         match (endpoints.region(), endpoints.environment()) {
-            (Some(Region::Au), Some(environment)) => Self::new(environment),
+            (Some(region), Some(environment)) => Self::for_region(region, environment),
             _ => Err(TradeEventError::InvalidEndpoint),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn event_endpoints_match_all_documented_deployments() {
+        use Environment::{Production, Test};
+        use Region::{Au, Br, Eu, Hk, Jp, Mx, My, Sg, Th, Uk, Us, Za};
+
+        let cases = [
+            (Us, "events-api.webull.com", "events-api.sandbox.webull.com"),
+            (Hk, "events-api.webull.hk", "events-api.sandbox.webull.hk"),
+            (
+                Jp,
+                "events-api.webull.co.jp",
+                "jp-openapi-events.uat.webullbroker.com",
+            ),
+            (
+                Sg,
+                "events-api.webull.com.sg",
+                "sg-events-api.uat.webullbroker.com",
+            ),
+            (
+                Th,
+                "events-api.webull.co.th",
+                "th-events-api.uat.webullbroker.com",
+            ),
+            (
+                Au,
+                "events-api.webull.com.au",
+                "au-events-api.uat.webullbroker.com",
+            ),
+            (
+                My,
+                "events-api.webull.com.my",
+                "my-events-api.uat.webullbroker.com",
+            ),
+            (
+                Uk,
+                "events-api.webull-uk.com",
+                "uk-events-api.uat.webullbroker.com",
+            ),
+            (Br, "events-api.webull.com", "events-api.sandbox.webull.com"),
+            (
+                Mx,
+                "events-api.webull.com",
+                "us-openapi-quotes-api.uat.webullbroker.com",
+            ),
+            (
+                Za,
+                "events-api.webull.com.au",
+                "au-events-api.uat.webullbroker.com",
+            ),
+            (
+                Eu,
+                "events-api.webull.eu",
+                "eu-events-api.uat.webullbroker.com",
+            ),
+        ];
+        for (region, production, test) in cases {
+            for (environment, host) in [(Production, production), (Test, test)] {
+                let endpoint = TradeEventEndpoint::for_region(region, environment)
+                    .unwrap_or_else(|error| panic!("documented event endpoint: {error}"));
+                assert_eq!(endpoint.as_str(), format!("https://{host}/"));
+                let rest = Endpoints::new(region, environment)
+                    .unwrap_or_else(|error| panic!("documented REST endpoint: {error}"));
+                assert_eq!(TradeEventEndpoint::for_rest(&rest).ok(), Some(endpoint));
+                let fixture =
+                    Endpoints::custom_for_region(region, environment, "http://localhost/")
+                        .unwrap_or_else(|error| panic!("regional fixture: {error}"));
+                assert!(TradeEventEndpoint::for_rest(&fixture).is_err());
+            }
         }
     }
 }

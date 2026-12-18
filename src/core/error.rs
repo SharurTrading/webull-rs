@@ -84,6 +84,10 @@ pub enum ConfigurationError {
     /// required shape of 32 ASCII hexadecimal characters.
     #[error("existing access token is invalid")]
     InvalidExistingToken,
+    /// Legacy HMAC-SHA1 signing was requested without an explicit Hong Kong
+    /// deployment. Other deployments use HMAC-SHA256.
+    #[error("legacy signature mode requires an explicit Hong Kong deployment")]
+    UnsupportedSignatureAlgorithm,
     /// The TLS trust configuration could not be built.
     #[error("TLS configuration failed")]
     TlsSetup,
@@ -141,6 +145,15 @@ pub enum ValidationError {
     /// value.
     #[error("request header value is not valid")]
     RequestHeader,
+    /// The selected regional deployment does not document the requested
+    /// product capability. No request was sent.
+    #[error("{region} does not support {capability}")]
+    UnsupportedRegionalCapability {
+        /// Selected Webull region.
+        region: crate::Region,
+        /// Safe static capability name, never a caller-supplied identifier.
+        capability: &'static str,
+    },
 }
 
 /// Client errors never retain request headers, token values, or raw response

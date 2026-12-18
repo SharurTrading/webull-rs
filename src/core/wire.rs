@@ -154,6 +154,67 @@ pub(crate) fn optional_decimal<'de, D: Deserializer<'de>>(
     Option::<ExactDecimal>::deserialize(deserializer).map(|value| value.map(|parsed| parsed.0))
 }
 
+/// Exact text parser for provider fields that permit scientific notation.
+/// Combine a checked decimal mantissa with its base-ten exponent without
+/// passing through a floating-point or rounding parser.
+pub(crate) fn parse_scientific_decimal(value: &str) -> Option<Decimal> {
+    let Some((base, exponent)) = value.split_once(['E', 'e']) else {
+        return Decimal::from_str_exact(value).ok();
+    };
+    let base = Decimal::from_str_exact(base).ok()?;
+    let exponent: i32 = exponent.parse().ok()?;
+    let scale = i32::try_from(base.scale()).ok()?.checked_sub(exponent)?;
+    let mut mantissa = base.mantissa();
+    if scale < 0 {
+        if mantissa != 0 {
+            mantissa = mantissa.checked_mul(10_i128.checked_pow(scale.unsigned_abs())?)?;
+        }
+        Decimal::try_from_i128_with_scale(mantissa, 0).ok()
+    } else {
+        let mut scale = u32::try_from(scale).ok()?;
+        // Remove only redundant trailing zeros when the declared scale exceeds
+        // Decimal's range; never discard significant digits.
+        while scale > Decimal::MAX_SCALE && mantissa != 0 {
+            if mantissa % 10 != 0 {
+                return None;
+            }
+            mantissa /= 10;
+            scale -= 1;
+        }
+        if mantissa == 0 && scale > Decimal::MAX_SCALE {
+            scale = Decimal::MAX_SCALE;
+        }
+        Decimal::try_from_i128_with_scale(mantissa, scale).ok()
+    }
+}
+
+pub(crate) fn scientific_decimal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Decimal, D::Error> {
+    struct ScientificText;
+    impl Visitor<'_> for ScientificText {
+        type Value = Decimal;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("exact decimal text, optionally including an exponent")
+        }
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Decimal, E> {
+            parse_scientific_decimal(value).ok_or_else(|| E::custom("invalid exact decimal"))
+        }
+    }
+    deserializer.deserialize_str(ScientificText)
+}
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct ScientificDecimal(#[serde(deserialize_with = "scientific_decimal")] Decimal);
+
+pub(crate) fn optional_scientific_decimal<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Decimal>, D::Error> {
+    Option::<ScientificDecimal>::deserialize(deserializer)
+        .map(|value| value.map(|decoded| decoded.0))
+}
+
 pub(crate) fn decode<'de, T: Deserialize<'de>>(
     operation: &'static str,
     body: &'de [u8],
@@ -187,6 +248,21 @@ mod tests {
         ] {
             assert!(serde_json::from_str::<ExactDecimal>(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn documented_scientific_decimal_text_is_exact() {
+        let ScientificDecimal(value) =
+            serde_json::from_str::<ScientificDecimal>(r#""3.0558743194E8""#)
+                .expect("documented withdrawable balance");
+        assert_eq!(
+            value,
+            Decimal::from_str_exact("305587431.94").expect("exact text")
+        );
+        for invalid in ["1e-29", "1e99", "1.123456789012345678901234567891e1"] {
+            assert!(parse_scientific_decimal(invalid).is_none());
+        }
+        assert!(serde_json::from_str::<ScientificDecimal>("3.0558743194E8").is_err());
     }
 
     #[test]

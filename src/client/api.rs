@@ -12,7 +12,9 @@ use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
 
 use crate::{
-    auth::{self, AccessToken, ApiConfig, Authentication, Credentials, TokenStatus},
+    auth::{
+        self, AccessToken, ApiConfig, Authentication, Credentials, SignatureAlgorithm, TokenStatus,
+    },
     client::{
         builder::ClientBuilder,
         transport::{
@@ -271,6 +273,7 @@ impl Drop for AuthenticationAttempt<'_> {
 pub struct Client {
     pub(super) credentials: Arc<Credentials>,
     pub(super) endpoints: Endpoints,
+    pub(super) signature_algorithm: SignatureAlgorithm,
     pub(super) http: HttpClient,
     pub(super) resolver: Option<Arc<dyn AddressResolver>>,
     pub(super) admission_timeout: Duration,
@@ -798,6 +801,7 @@ impl Client {
         let context = TransportContext {
             credentials: self.credentials.as_ref(),
             endpoints: &self.endpoints,
+            signature_algorithm: self.signature_algorithm,
             http: &self.http,
             resolver: self.resolver(),
             response_limit: self.response_limit,
@@ -884,14 +888,20 @@ impl Client {
         if nonce.is_empty() || nonce.bytes().any(|byte| !(0x21..=0x7e).contains(&byte)) {
             return Err(Error::Validation(crate::ValidationError::Nonce));
         }
-        let signature = auth::sign_event_body(&self.credentials, body, &timestamp, &nonce)?;
+        let signature = auth::sign_event_body(
+            &self.credentials,
+            body,
+            &timestamp,
+            &nonce,
+            self.signature_algorithm,
+        )?;
         let mut headers = http::HeaderMap::new();
         for (name, value, sensitive) in [
             (auth::HEADER_APP_KEY, self.credentials.app_key(), true),
             (auth::HEADER_TIMESTAMP, timestamp.as_str(), false),
             (
                 auth::HEADER_SIGNATURE_ALGORITHM,
-                auth::SIGNATURE_ALGORITHM,
+                self.signature_algorithm.header(),
                 false,
             ),
             (
@@ -1193,6 +1203,18 @@ mod tests {
         assert_eq!(
             client.rate_limiter.config(),
             RateLimitConfig::for_region(Region::Us, Environment::Production)
+        );
+    }
+
+    #[test]
+    fn builder_uses_declared_regional_limits_for_explicit_fixture_endpoints() {
+        let endpoints =
+            Endpoints::custom_for_region(Region::Eu, Environment::Test, "http://127.0.0.1:8080/")
+                .unwrap_or_else(|error| panic!("regional fixture must build: {error}"));
+        let client = client_with_endpoints(endpoints);
+        assert_eq!(
+            client.rate_limiter.config(),
+            RateLimitConfig::for_region(Region::Eu, Environment::Test)
         );
     }
 

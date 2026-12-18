@@ -1,19 +1,19 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! Signed AU trading instrument and account HTTP operations.
+//! Signed regional trading instrument and account HTTP operations.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Client, DecodeFailure, Error, RateLimitKind,
+    Client, DecodeFailure, Error, RateLimitKind, Region,
     core::wire,
     market_data::{StockCategory, StockSymbol},
 };
 
 use super::{
     Account, AccountBalance, AccountBalanceDetails, AccountId, AccountPosition, AccountPositions,
-    StockInstrumentPage, StockInstrumentRequest,
+    PositionInstrumentType, StockInstrumentPage, StockInstrumentRequest,
 };
 
 const VERSION: &str = "v3";
@@ -40,6 +40,115 @@ fn invalid(operation: &'static str, field: &'static str) -> Error {
         operation,
         failure: DecodeFailure::InvalidField(field),
     }
+}
+
+fn required(
+    operation: &'static str,
+    fields: impl IntoIterator<Item = (&'static str, bool)>,
+) -> Result<(), Error> {
+    for (field, present) in fields {
+        if !present {
+            return Err(Error::Decode {
+                operation,
+                failure: DecodeFailure::MissingField(field),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_balance(
+    operation: &'static str,
+    region: Region,
+    balance: &AccountBalanceDetails,
+) -> Result<(), Error> {
+    if matches!(region, Region::Us | Region::Hk) {
+        required(
+            operation,
+            [(
+                "total_net_liquidation_value",
+                balance.total_net_liquidation_value.is_some(),
+            )],
+        )?;
+    }
+    if region == Region::Us {
+        required(
+            operation,
+            [(
+                "total_day_profit_loss",
+                balance.total_day_profit_loss.is_some(),
+            )],
+        )?;
+    }
+    for assets in &balance.account_currency_assets {
+        if region != Region::Us {
+            required(operation, [("buying_power", assets.buying_power.is_some())])?;
+        }
+        if matches!(region, Region::Hk | Region::My) {
+            required(
+                operation,
+                [
+                    ("settled_cash", assets.settled_cash.is_some()),
+                    ("unsettled_cash", assets.unsettled_cash.is_some()),
+                    (
+                        "available_withdrawal",
+                        assets.available_withdrawal.is_some(),
+                    ),
+                    ("interests_unpaid", assets.interests_unpaid.is_some()),
+                ],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_positions(
+    operation: &'static str,
+    region: Region,
+    positions: &[AccountPosition],
+) -> Result<(), Error> {
+    for position in positions {
+        if region == Region::Jp {
+            required(
+                operation,
+                [
+                    ("available_quantity", position.available_quantity.is_some()),
+                    ("market_value", position.market_value.is_some()),
+                    ("exchange_code", position.exchange_code.is_some()),
+                    ("instrument_id", position.instrument_id.is_some()),
+                    ("base_currency", position.base_currency.is_some()),
+                    ("fx_rate", position.fx_rate.is_some()),
+                    (
+                        "base_currency_market_value",
+                        position.base_currency_market_value.is_some(),
+                    ),
+                ],
+            )?;
+        } else {
+            required(operation, [("position_id", position.position_id.is_some())])?;
+        }
+        if matches!(region, Region::Au | Region::Za)
+            && position.instrument_type != PositionInstrumentType::Equity
+        {
+            return Err(invalid(operation, "instrument_type"));
+        }
+        // The US and HK option-position schemas require strategy evidence.
+        if matches!(region, Region::Us | Region::Hk)
+            && position.instrument_type == PositionInstrumentType::Option
+        {
+            required(
+                operation,
+                [("option_strategy", position.option_strategy.is_some())],
+            )?;
+        }
+    }
+    verify_unique(
+        operation,
+        "position_id",
+        positions
+            .iter()
+            .filter_map(|position| position.position_id.as_ref()),
+    )
 }
 
 fn verify_unique<'a, T: Ord + 'a>(
@@ -97,7 +206,7 @@ fn decode_instruments(
 }
 
 impl Client {
-    /// Queries a page of US stock instrument profiles through the AU trading API.
+    /// Queries a page of US stock instrument profiles through the regional trading API.
     ///
     /// The request selects the documented `US_STOCK` profile category. ETFs
     /// and other listed profile sub-categories are metadata filters; their
@@ -192,6 +301,7 @@ impl Client {
     /// Returns typed authentication, admission, transport, venue, or decode
     /// errors, including unrepresentable or absent required financial fields.
     pub async fn account_balance(&self, account_id: &AccountId) -> Result<AccountBalance, Error> {
+        let region = self.endpoints().region().unwrap_or(Region::Au);
         self.trading_get(
             BALANCE,
             "/trading/assets/balances/get",
@@ -200,6 +310,7 @@ impl Client {
             &account_query(account_id),
             |operation, body| {
                 let balance: AccountBalanceDetails = wire::decode_object(operation, body)?;
+                validate_balance(operation, region, &balance)?;
                 Ok(AccountBalance {
                     account_id: account_id.clone(),
                     balance,
@@ -225,6 +336,7 @@ impl Client {
         &self,
         account_id: &AccountId,
     ) -> Result<AccountPositions, Error> {
+        let region = self.endpoints().region().unwrap_or(Region::Au);
         self.trading_get(
             POSITIONS,
             "/trading/assets/positions/list",
@@ -233,11 +345,7 @@ impl Client {
             &account_query(account_id),
             |operation, body| {
                 let positions: Vec<AccountPosition> = wire::decode_objects(operation, body)?;
-                verify_unique(
-                    operation,
-                    "position_id",
-                    positions.iter().map(|position| &position.position_id),
-                )?;
+                validate_positions(operation, region, &positions)?;
                 Ok(AccountPositions {
                     account_id: account_id.clone(),
                     positions,

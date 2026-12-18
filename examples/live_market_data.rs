@@ -60,7 +60,7 @@ fn setup_and_run() -> Result<bool, ProbeError> {
             .map_err(|_| io::Error::other("supply WEBULL_SECRET or WEBULL_APP_SECRET"))?,
     );
     let endpoints = Endpoints::new(Region::Au, Environment::Production)?;
-    let stream_endpoint = MarketStreamEndpoint::new(Environment::Production)?;
+    let stream_endpoint = MarketStreamEndpoint::for_region(Region::Au, Environment::Production)?;
     let urls = if stream {
         vec![endpoints.api_base(), stream_endpoint.as_str()]
     } else {

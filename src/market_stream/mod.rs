@@ -1,7 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! AU live US stock and ETF data over MQTT 3.1.1 and secure WebSocket.
+//! Live US stock and ETF data over MQTT 3.1.1 and secure WebSocket in the
+//! reviewed regional deployments.
 //!
 //! See the [AU streaming specification](https://developer.webull.com.au/apis/docs/market-data-api/data-streaming-api/)
 //! and the [subscribe](https://developer.webull.com.au/apis/docs/reference/subscribe/)

@@ -18,10 +18,11 @@
 //! [ZA](https://developer.webull.co.za/apis/docs/sdk), and
 //! [EU](https://developer.webull.eu/apis/docs/sdk).
 //!
-//! Only the REST HTTP host from each table is in scope; streaming, events, and
-//! broker hosts are not part of this client. A client targets exactly one
-//! region and one environment, chosen when the [`Endpoints`] value is created
-//! and supplied to [`crate::Client::builder`].
+//! A client targets exactly one region and one environment, chosen when the
+//! [`Endpoints`] value is created and supplied to [`crate::Client::builder`].
+//! Stock market streaming and trade events use their separately documented
+//! service hosts for that same deployment. Broker API services are separate
+//! from these product bindings.
 
 use std::fmt;
 
@@ -160,16 +161,16 @@ impl fmt::Display for Environment {
 /// REST endpoint for one Webull region/environment deployment.
 ///
 /// A client targets exactly one deployment. Built-in deployments hold the
-/// parsed base [`Url`] and their [`Region`]/[`Environment`] metadata; custom
-/// endpoints created with [`Endpoints::custom`] hold the parsed custom [`Url`]
-/// and report no built-in metadata. Equality includes that built-in metadata,
-/// so a custom endpoint and a built-in endpoint with the same base URL are not
-/// equal.
+/// parsed base [`Url`] and their [`Region`]/[`Environment`] metadata. Explicit
+/// endpoints may declare the regional dialect with [`Endpoints::custom_for_region`].
+/// They do not implicitly select other service hosts. Equality distinguishes
+/// a built-in deployment from an explicit endpoint even at the same base URL.
 #[derive(Clone, Eq, PartialEq)]
 pub struct Endpoints {
     api_base: Url,
     region: Option<Region>,
     environment: Option<Environment>,
+    builtin: bool,
 }
 
 impl fmt::Debug for Endpoints {
@@ -179,6 +180,7 @@ impl fmt::Debug for Endpoints {
             .field("api_base", &self.api_base.as_str())
             .field("region", &self.region)
             .field("environment", &self.environment)
+            .field("builtin", &self.builtin)
             .finish()
     }
 }
@@ -205,6 +207,7 @@ impl Endpoints {
             api_base,
             region: Some(region),
             environment: Some(environment),
+            builtin: true,
         })
     }
 
@@ -227,18 +230,38 @@ impl Endpoints {
             api_base: url,
             region: None,
             environment: None,
+            builtin: false,
         })
     }
 
-    /// Returns the region of a built-in deployment, or `None` for a custom
-    /// endpoint.
+    /// Creates an explicit REST base with a documented region and environment
+    /// for regional wire semantics and default rate limits. Useful for trusted
+    /// deployment overrides and regional loopback protocol fixtures.
+    ///
+    /// Streaming and event connections still require explicit endpoints when
+    /// using this constructor. Loopback REST pools remain private.
+    ///
+    /// # Errors
+    ///
+    /// Applies the same URL validation as [`Self::custom`].
+    pub fn custom_for_region(
+        region: Region,
+        environment: Environment,
+        api_base: &str,
+    ) -> Result<Self, Error> {
+        let mut endpoints = Self::custom(api_base)?;
+        endpoints.region = Some(region);
+        endpoints.environment = Some(environment);
+        Ok(endpoints)
+    }
+
+    /// Returns the declared region, or `None` for an unqualified custom endpoint.
     #[must_use]
     pub fn region(&self) -> Option<Region> {
         self.region
     }
 
-    /// Returns the environment of a built-in deployment, or `None` for a
-    /// custom endpoint.
+    /// Returns the declared environment, or `None` for an unqualified custom endpoint.
     #[must_use]
     pub fn environment(&self) -> Option<Environment> {
         self.environment
@@ -248,6 +271,10 @@ impl Endpoints {
     #[must_use]
     pub fn api_base(&self) -> &str {
         self.api_base.as_str()
+    }
+
+    pub(crate) const fn uses_builtin_services(&self) -> bool {
+        self.builtin
     }
 
     pub(crate) fn rate_pool_origin(&self) -> Option<String> {
@@ -515,6 +542,32 @@ mod tests {
             Endpoints::new(Region::Au, Environment::Production)
                 .unwrap_or_else(|error| panic!("AU endpoint must build: {error}"))
         );
+    }
+
+    #[test]
+    fn regional_custom_endpoint_retains_dialect_without_builtin_routing() {
+        let endpoint = Endpoints::custom_for_region(
+            Region::Jp,
+            Environment::Test,
+            "http://127.0.0.1:8080/fixture",
+        )
+        .unwrap_or_else(|error| panic!("regional fixture must build: {error}"));
+        assert_eq!(endpoint.region(), Some(Region::Jp));
+        assert_eq!(endpoint.environment(), Some(Environment::Test));
+        assert_eq!(endpoint.api_base(), "http://127.0.0.1:8080/fixture/");
+        assert_eq!(endpoint.rate_pool_origin(), None);
+        assert!(!endpoint.uses_builtin_services());
+        let built_in = Endpoints::new(Region::Jp, Environment::Test)
+            .unwrap_or_else(|error| panic!("documented deployment must build: {error}"));
+        assert!(built_in.uses_builtin_services());
+        let explicit =
+            Endpoints::custom_for_region(Region::Jp, Environment::Test, built_in.api_base())
+                .unwrap_or_else(|error| panic!("explicit deployment must build: {error}"));
+        assert_ne!(explicit, built_in);
+        assert!(matches!(
+            Endpoints::custom_for_region(Region::Jp, Environment::Test, "http://example.test/"),
+            Err(Error::Configuration(ConfigurationError::InsecureEndpoint))
+        ));
     }
 
     #[test]
