@@ -966,7 +966,9 @@ async fn reserved_admission_refuses_ordinary_but_allows_explicit_exit_and_cancel
         Endpoints::custom(&server.base_url()).unwrap_or_else(|error| panic!("endpoint: {error}")),
     )
     .rate_limiter(limiter.clone())
-    .admission_timeout(Duration::from_millis(100))
+    // Admission refusal below uses paused time. Real fixture connections
+    // should not depend on a short wall-clock signing/connect deadline.
+    .admission_timeout(Duration::from_secs(5))
     .build()
     .unwrap_or_else(|error| panic!("client: {error}"));
     authenticate(&server, &client).await;

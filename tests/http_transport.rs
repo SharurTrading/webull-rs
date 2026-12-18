@@ -19,7 +19,10 @@ fn fixture_client(server: &MockServer, response_limit: usize) -> Client {
         .unwrap_or_else(|error| panic!("fixture endpoint must build: {error}"));
     Client::builder(credentials, endpoints)
         .response_limit(response_limit)
-        .admission_timeout(Duration::from_millis(10))
+        // These tests exercise HTTP response evidence, not wall-clock
+        // signing/connect performance. The permit deadline includes local
+        // preparation, so give actual socket traffic a generous bound.
+        .admission_timeout(Duration::from_secs(5))
         .token_poll_interval(Duration::from_millis(1))
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"))
@@ -74,11 +77,16 @@ async fn retry_after_applies_even_if_the_error_body_is_unreadable() {
     assert_eq!(error.request_id(), Some("synthetic-echoed-request-id"));
     assert!(!format!("{error:?}").contains("synthetic-echoed-request-id"));
 
+    // Provider cooldown prevents another HTTP send. Advance the admission
+    // deadline on controlled time rather than relying on a short real-time
+    // deadline for the original socket request.
+    tokio::time::pause();
     let next = client
         .clone()
         .config()
         .await
         .expect_err("admission must refuse");
+    tokio::time::resume();
     assert!(matches!(
         next,
         Error::RateLimitExceeded { retry_after, .. }
