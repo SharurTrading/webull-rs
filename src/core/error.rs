@@ -66,8 +66,9 @@ pub enum ConfigurationError {
     /// A configured rate limit had zero requests or a zero/unrepresentable window.
     #[error("rate limit must have a positive request count and window")]
     InvalidRateLimit,
-    /// The exit reserve exceeded the documented maximum of 50 requests.
-    #[error("exit reserve exceeds the maximum of 50 requests")]
+    /// The exit reserve exceeded the configured maximum exit reserve, or a
+    /// configured maximum was lowered below the current reserve.
+    #[error("exit reserve exceeds the configured maximum")]
     ExitReserveExceedsMaximum,
     /// The exit reserve would leave no ordinary order-mutation capacity.
     #[error("exit reserve must be smaller than the order-mutation request limit")]

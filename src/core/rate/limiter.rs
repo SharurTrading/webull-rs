@@ -31,7 +31,10 @@ const MAX_INITIAL_CAPACITY: usize = 1_024;
 /// waiter of the same class is queued, so a direct attempt cannot overtake
 /// queued work. Exit waiters are not blocked by ordinary waiters and may use
 /// reserve-protected capacity; ordinary waiters remain bounded by the ordinary
-/// capacity (`max_requests - exit_reserve`).
+/// capacity (`max_requests - exit_reserve`). The maximum reserve is configured
+/// on [`RateLimitConfig`] (default `DEFAULT_MAX_EXIT_RESERVE`, 50) and travels
+/// with the limiter; [`Self::set_exit_reserve`] enforces that configured
+/// maximum.
 ///
 /// # Permits, refunds, and deadlines
 ///
@@ -610,7 +613,8 @@ impl RateLimiter {
         }
     }
 
-    /// Returns the configured category budgets, including the live exit reserve.
+    /// Returns the configured category budgets, including the live exit reserve
+    /// and the configured maximum exit reserve.
     #[must_use]
     pub fn config(&self) -> RateLimitConfig {
         self.state.inner.lock().config
@@ -621,13 +625,18 @@ impl RateLimiter {
     /// Zero releases the reserve. Changes apply to every clone sharing this
     /// limiter, preserve accepted admissions and queue order, and wake queued
     /// waiters so they recheck capacity. The same validation rules as
-    /// [`RateLimitConfig::with_exit_reserve`] apply.
+    /// [`RateLimitConfig::with_exit_reserve`] apply: `reserve` must not exceed
+    /// the maximum exit reserve configured on this limiter's
+    /// [`RateLimitConfig`] (default `DEFAULT_MAX_EXIT_RESERVE`, 50; configurable
+    /// with [`RateLimitConfig::with_max_exit_reserve`]), and must be smaller
+    /// than the order-mutation request limit.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] when `reserve` exceeds the maximum
-    /// exit reserve or is not smaller than the order-mutation request limit.
-    /// Invalid changes leave the current reserve unchanged.
+    /// Returns [`Error::Configuration`] when `reserve` exceeds the configured
+    /// maximum exit reserve or is not smaller than the order-mutation request
+    /// limit. Invalid changes leave the current reserve and configured maximum
+    /// unchanged.
     pub fn set_exit_reserve(&self, reserve: usize) -> Result<(), Error> {
         let heads = {
             let mut inner = self.state.inner.lock();
@@ -999,7 +1008,7 @@ mod tests {
     use super::*;
     use crate::core::{
         error::ConfigurationError,
-        rate::{MAX_EXIT_RESERVE, RateLimit, RateLimitReason},
+        rate::{DEFAULT_MAX_EXIT_RESERVE, RateLimit, RateLimitReason},
     };
 
     const DOCUMENTED_KINDS: [RateLimitKind; 4] = [
@@ -1252,18 +1261,19 @@ mod tests {
     }
 
     #[test]
-    fn exit_reserve_defaults_to_zero_and_is_capped_at_fifty() {
+    fn exit_reserve_defaults_to_zero_and_default_max_is_fifty() {
         let config = RateLimitConfig::default();
         assert_eq!(config.exit_reserve(), 0);
+        assert_eq!(config.max_exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
         assert_eq!(
             config
-                .with_exit_reserve(MAX_EXIT_RESERVE)
+                .with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
                 .unwrap_or_else(|error| panic!("maximum reserve must be valid: {error}"))
                 .exit_reserve(),
-            MAX_EXIT_RESERVE
+            DEFAULT_MAX_EXIT_RESERVE
         );
         assert!(matches!(
-            config.with_exit_reserve(MAX_EXIT_RESERVE + 1),
+            config.with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE + 1),
             Err(Error::Configuration(
                 ConfigurationError::ExitReserveExceedsMaximum
             ))
@@ -1290,11 +1300,125 @@ mod tests {
     }
 
     #[test]
+    fn configured_max_exit_reserve_controls_reserve_validation() {
+        let config = RateLimitConfig::default();
+        let raised = config
+            .with_max_exit_reserve(75)
+            .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"));
+        assert_eq!(raised.max_exit_reserve(), 75);
+        assert_eq!(raised.exit_reserve(), 0);
+
+        let at_max = raised.with_exit_reserve(75).unwrap_or_else(|error| {
+            panic!("reserve at the configured maximum must be valid: {error}")
+        });
+        assert_eq!(at_max.exit_reserve(), 75);
+        assert_eq!(at_max.max_exit_reserve(), 75);
+        assert!(matches!(
+            raised.with_exit_reserve(76),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum
+            ))
+        ));
+
+        let unchanged = at_max
+            .with_max_exit_reserve(75)
+            .unwrap_or_else(|error| panic!("an equal maximum must be valid: {error}"));
+        assert_eq!(unchanged.exit_reserve(), 75);
+        assert_eq!(unchanged.max_exit_reserve(), 75);
+        assert!(matches!(
+            at_max.with_max_exit_reserve(74),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum
+            ))
+        ));
+        assert_eq!(at_max.exit_reserve(), 75);
+        assert_eq!(at_max.max_exit_reserve(), 75);
+
+        let limited_limit = RateLimit::new(60, Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let limited = raised
+            .with_order_mutation(limited_limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        assert!(matches!(
+            limited.with_exit_reserve(60),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExhaustsCapacity
+            ))
+        ));
+        assert_eq!(
+            limited
+                .with_exit_reserve(59)
+                .unwrap_or_else(|error| panic!("reserve below the limit must be valid: {error}"))
+                .exit_reserve(),
+            59
+        );
+
+        let zero_max = config
+            .with_max_exit_reserve(0)
+            .unwrap_or_else(|error| panic!("zero maximum must be valid at zero reserve: {error}"));
+        assert_eq!(zero_max.max_exit_reserve(), 0);
+        assert!(matches!(
+            zero_max.with_exit_reserve(1),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum
+            ))
+        ));
+    }
+
+    #[test]
+    fn runtime_set_exit_reserve_respects_the_configured_maximum() {
+        let limit = RateLimit::new(200, Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let config = RateLimitConfig::default()
+            .with_order_mutation(limit)
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
+            .with_max_exit_reserve(75)
+            .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"));
+        let limiter = RateLimiter::new(config);
+        assert_eq!(limiter.config().max_exit_reserve(), 75);
+        limiter.set_exit_reserve(75).unwrap_or_else(|error| {
+            panic!("reserve at the configured maximum must be accepted: {error}")
+        });
+        assert_eq!(limiter.config().exit_reserve(), 75);
+        assert_eq!(limiter.config().max_exit_reserve(), 75);
+        assert!(matches!(
+            limiter.set_exit_reserve(76),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum
+            ))
+        ));
+        assert_eq!(limiter.config().exit_reserve(), 75);
+        assert_eq!(limiter.config().max_exit_reserve(), 75);
+
+        let smaller_limit = RateLimit::new(60, Duration::from_secs(60))
+            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let capped_limiter = RateLimiter::new(
+            RateLimitConfig::default()
+                .with_max_exit_reserve(75)
+                .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"))
+                .with_order_mutation(smaller_limit)
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}")),
+        );
+        assert_eq!(capped_limiter.config().max_exit_reserve(), 75);
+        assert!(matches!(
+            capped_limiter.set_exit_reserve(60),
+            Err(Error::Configuration(
+                ConfigurationError::ExitReserveExhaustsCapacity
+            ))
+        ));
+        capped_limiter
+            .set_exit_reserve(59)
+            .unwrap_or_else(|error| panic!("reserve below the limit must be accepted: {error}"));
+        assert_eq!(capped_limiter.config().exit_reserve(), 59);
+        assert_eq!(capped_limiter.config().max_exit_reserve(), 75);
+    }
+
+    #[test]
     fn reducing_the_order_mutation_limit_below_the_reserve_is_rejected() {
         let reserved = RateLimitConfig::default()
-            .with_exit_reserve(MAX_EXIT_RESERVE)
+            .with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
             .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
-        let too_small = RateLimit::new(MAX_EXIT_RESERVE, Duration::from_secs(60))
+        let too_small = RateLimit::new(DEFAULT_MAX_EXIT_RESERVE, Duration::from_secs(60))
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
         assert!(matches!(
             reserved.with_order_mutation(too_small),
@@ -1302,22 +1426,23 @@ mod tests {
                 ConfigurationError::ExitReserveExhaustsCapacity
             ))
         ));
-        assert_eq!(reserved.exit_reserve(), MAX_EXIT_RESERVE);
+        assert_eq!(reserved.exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
         assert_eq!(reserved.order_mutation().max_requests(), 600);
 
-        let one_ordinary_slot = RateLimit::new(MAX_EXIT_RESERVE + 1, Duration::from_secs(60))
-            .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
+        let one_ordinary_slot =
+            RateLimit::new(DEFAULT_MAX_EXIT_RESERVE + 1, Duration::from_secs(60))
+                .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
         let adjusted = reserved
             .with_order_mutation(one_ordinary_slot)
             .unwrap_or_else(|error| panic!("reserve below the new limit must be valid: {error}"));
-        assert_eq!(adjusted.exit_reserve(), MAX_EXIT_RESERVE);
+        assert_eq!(adjusted.exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
         assert_eq!(adjusted.ordinary_order_mutation_capacity(), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn builder_sequence_cannot_drop_ordinary_capacity_to_zero() {
         let reserved = RateLimitConfig::default()
-            .with_exit_reserve(MAX_EXIT_RESERVE)
+            .with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
             .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
         let tiny = RateLimit::new(5, Duration::from_secs(10))
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"));
@@ -1556,14 +1681,14 @@ mod tests {
         let config = RateLimitConfig::default()
             .with_order_mutation(limit)
             .unwrap_or_else(|error| panic!("fixture limit must be valid: {error}"))
-            .with_exit_reserve(MAX_EXIT_RESERVE)
+            .with_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
             .unwrap_or_else(|error| panic!("maximum reserve must be valid: {error}"));
         let limiter = RateLimiter::new(config);
         for _ in 0..10 {
             assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
         }
         assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_err());
-        for _ in 0..MAX_EXIT_RESERVE {
+        for _ in 0..DEFAULT_MAX_EXIT_RESERVE {
             assert!(limiter.try_acquire_exit().is_ok());
         }
         assert!(limiter.try_acquire_exit().is_err());
@@ -1636,7 +1761,7 @@ mod tests {
         assert_eq!(limiter.config().exit_reserve(), 0);
 
         assert!(matches!(
-            limiter.set_exit_reserve(MAX_EXIT_RESERVE + 1),
+            limiter.set_exit_reserve(DEFAULT_MAX_EXIT_RESERVE + 1),
             Err(Error::Configuration(
                 ConfigurationError::ExitReserveExceedsMaximum
             ))

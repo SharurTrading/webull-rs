@@ -11,6 +11,7 @@ mod limit;
 mod limiter;
 
 pub use limit::{
-    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind, RateLimitReason,
+    DEFAULT_MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
+    RateLimitReason,
 };
 pub use limiter::{RateLimiter, RatePermit};

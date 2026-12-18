@@ -9,12 +9,12 @@ mod rate;
 mod time;
 mod venue_message;
 
-pub use endpoints::Endpoints;
+pub use endpoints::{Endpoints, Environment, Region};
 pub use error::{
     ConfigurationError, CredentialField, DecodeFailure, Error, TransportFailure, ValidationError,
 };
 pub use rate::{
-    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
+    DEFAULT_MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
     RateLimitReason, RateLimiter, RatePermit,
 };
 pub use time::{Clock, SystemClock};

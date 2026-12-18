@@ -10,11 +10,15 @@ use tokio::time::Instant;
 
 use crate::core::error::{ConfigurationError, Error};
 
-/// Hard maximum number of order-mutation requests that may be reserved for exits.
+/// Default maximum number of order-mutation requests that may be reserved for
+/// exits.
 ///
-/// A reserve must also be strictly smaller than the order-mutation request
-/// limit; see [`RateLimitConfig::with_exit_reserve`].
-pub const MAX_EXIT_RESERVE: usize = 50;
+/// [`RateLimitConfig::default`] uses this value for
+/// [`RateLimitConfig::max_exit_reserve`]; [`RateLimitConfig::with_max_exit_reserve`]
+/// can replace it per configuration. A reserve must also be strictly smaller
+/// than the order-mutation request limit; see
+/// [`RateLimitConfig::with_exit_reserve`].
+pub const DEFAULT_MAX_EXIT_RESERVE: usize = 50;
 
 /// One rolling-window request limit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -62,16 +66,21 @@ impl RateLimit {
 }
 
 /// Identifies one Webull request category with its own rate budget.
+///
+/// The per-variant figures are the Webull Agent Skills baseline used by
+/// [`RateLimitConfig::default`]. Provider per-endpoint, region, and environment
+/// limits differ; configure rate limits for the deployment rather than assuming
+/// the defaults apply everywhere.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum RateLimitKind {
-    /// Market-data requests: 300 requests per 60 seconds.
+    /// Market-data requests. Default baseline: 300 requests per 60 seconds.
     MarketData,
-    /// Order place, replace, and cancel requests: 600 requests per 60 seconds.
+    /// Order place, replace, and cancel requests. Default baseline: 600 requests per 60 seconds.
     OrderMutation,
-    /// Order-query requests: 2 requests per 2 seconds.
+    /// Order-query requests. Default baseline: 2 requests per 2 seconds.
     OrderQuery,
-    /// Authentication and token requests: 10 requests per 30 seconds.
+    /// Authentication and token requests. Default baseline: 10 requests per 30 seconds.
     Auth,
 }
 
@@ -89,18 +98,25 @@ impl fmt::Display for RateLimitKind {
 /// Rolling-window limits for each Webull request category.
 ///
 /// [`Default`] uses the category budgets from the
-/// [Webull AU Agent Skills rate limits](https://developer.webull.com.au/apis/docs/ai-friendly-resources/skills/):
-/// 300 market-data requests per 60 seconds, 600 order place/replace/cancel
-/// requests per 60 seconds, 2 order-query requests per 2 seconds, and 10
-/// authentication requests per 30 seconds. The exit reserve defaults to zero
-/// and applies to the order-mutation budget. Every constructor rejects a
-/// reserve that is not smaller than the order-mutation request limit, so
-/// ordinary order-mutation capacity is always positive.
+/// [Webull AU Agent Skills rate limits](https://developer.webull.com.au/apis/docs/ai-friendly-resources/skills/)
+/// as a baseline: 300 market-data requests per 60 seconds, 600 order
+/// place/replace/cancel requests per 60 seconds, 2 order-query requests per 2
+/// seconds, and 10 authentication requests per 30 seconds.
 ///
-/// The provider's [per-endpoint rate-limit reference](https://developer.webull.com/apis/docs/rate-limits/)
-/// is more granular and environment-specific; callers using custom endpoints
-/// should confirm that these shared category budgets stay within that
-/// deployment's documented limits.
+/// These defaults are a baseline, not the provider's only limits. The
+/// [US rate-limit reference](https://developer.webull.com/apis/docs/rate-limits/)
+/// lists per-endpoint limits that differ by region and environment; for
+/// example, its sandbox market-data budgets are 30 requests per 60 seconds
+/// rather than the 300-per-60-seconds production baseline. Callers must
+/// configure `rate_limits` for their venue, region, and environment rather
+/// than assuming the defaults apply everywhere.
+///
+/// The exit reserve defaults to zero and applies to the order-mutation budget.
+/// The maximum exit reserve defaults to `DEFAULT_MAX_EXIT_RESERVE` (50) and is
+/// configurable with [`Self::with_max_exit_reserve`]. Every constructor rejects
+/// a reserve that exceeds the configured maximum or is not smaller than the
+/// order-mutation request limit, so ordinary order-mutation capacity is always
+/// positive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct RateLimitConfig {
@@ -109,10 +125,14 @@ pub struct RateLimitConfig {
     order_query: RateLimit,
     auth: RateLimit,
     exit_reserve: usize,
+    max_exit_reserve: usize,
 }
 
 impl RateLimitConfig {
     /// Creates a configuration from all four category limits.
+    ///
+    /// The exit reserve defaults to zero and the maximum exit reserve defaults
+    /// to `DEFAULT_MAX_EXIT_RESERVE`.
     #[must_use]
     pub const fn new(
         market_data: RateLimit,
@@ -126,6 +146,7 @@ impl RateLimitConfig {
             order_query,
             auth,
             exit_reserve: 0,
+            max_exit_reserve: DEFAULT_MAX_EXIT_RESERVE,
         }
     }
 
@@ -139,12 +160,36 @@ impl RateLimitConfig {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when `reserve` exceeds
-    /// [`MAX_EXIT_RESERVE`], or when it is not smaller than the order-mutation
-    /// request limit.
+    /// [`Self::max_exit_reserve`] (default `DEFAULT_MAX_EXIT_RESERVE`, 50), or
+    /// when it is not smaller than the order-mutation request limit.
     pub fn with_exit_reserve(mut self, reserve: usize) -> Result<Self, Error> {
-        validate_exit_reserve(self.order_mutation, reserve)
+        validate_exit_reserve(self.order_mutation, self.max_exit_reserve, reserve)
             .map_err(ExitReserveViolation::into_error)?;
         self.exit_reserve = reserve;
+        Ok(self)
+    }
+
+    /// Replaces the maximum exit reserve accepted by [`Self::with_exit_reserve`]
+    /// and [`crate::RateLimiter::set_exit_reserve`].
+    ///
+    /// The default maximum is `DEFAULT_MAX_EXIT_RESERVE` (50). The current exit
+    /// reserve is not changed, and a value below the current reserve is
+    /// rejected rather than clamped. A configured maximum may be lower or
+    /// higher than the order-mutation request limit; the reserve itself is
+    /// always validated against both the configured maximum and the
+    /// order-mutation limit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] when the current exit reserve exceeds
+    /// `max_exit_reserve`.
+    pub fn with_max_exit_reserve(mut self, max_exit_reserve: usize) -> Result<Self, Error> {
+        if self.exit_reserve > max_exit_reserve {
+            return Err(Error::Configuration(
+                ConfigurationError::ExitReserveExceedsMaximum,
+            ));
+        }
+        self.max_exit_reserve = max_exit_reserve;
         Ok(self)
     }
 
@@ -152,6 +197,12 @@ impl RateLimitConfig {
     #[must_use]
     pub const fn exit_reserve(self) -> usize {
         self.exit_reserve
+    }
+
+    /// Returns the maximum exit reserve configured for this configuration.
+    #[must_use]
+    pub const fn max_exit_reserve(self) -> usize {
+        self.max_exit_reserve
     }
 
     /// Replaces the market-data budget.
@@ -166,10 +217,11 @@ impl RateLimitConfig {
     /// # Errors
     ///
     /// Returns [`Error::Configuration`] when the current exit reserve is not
-    /// smaller than `limit.max_requests()`. The reserve is never lowered or
-    /// reset to make the replacement fit.
+    /// smaller than `limit.max_requests()` or exceeds the configured maximum
+    /// exit reserve. The reserve is never lowered or reset to make the
+    /// replacement fit.
     pub const fn with_order_mutation(mut self, limit: RateLimit) -> Result<Self, Error> {
-        match validate_exit_reserve(limit, self.exit_reserve) {
+        match validate_exit_reserve(limit, self.max_exit_reserve, self.exit_reserve) {
             Ok(()) => {
                 self.order_mutation = limit;
                 Ok(self)
@@ -256,9 +308,10 @@ impl ExitReserveViolation {
 
 const fn validate_exit_reserve(
     limit: RateLimit,
+    max_exit_reserve: usize,
     reserve: usize,
 ) -> Result<(), ExitReserveViolation> {
-    if reserve > MAX_EXIT_RESERVE {
+    if reserve > max_exit_reserve {
         Err(ExitReserveViolation::ExceedsMaximum)
     } else if reserve >= limit.max_requests() {
         Err(ExitReserveViolation::ExhaustsCapacity)
@@ -275,6 +328,7 @@ impl Default for RateLimitConfig {
             order_query: RateLimit::trusted(2, Duration::from_secs(2)),
             auth: RateLimit::trusted(10, Duration::from_secs(30)),
             exit_reserve: 0,
+            max_exit_reserve: DEFAULT_MAX_EXIT_RESERVE,
         }
     }
 }

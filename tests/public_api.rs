@@ -14,9 +14,10 @@ use std::{
 use httpmock::prelude::*;
 use serde_json::json;
 use webull_client::{
-    Authentication, Client, Clock, ConfigurationError, Credentials, Decimal, DecodeFailure,
-    Endpoints, Error, Instant, MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitKind,
-    RateLimitReason, RateLimiter, RatePermit, Timestamp, TokenStatus, ValidationError,
+    Authentication, Client, Clock, ConfigurationError, Credentials, DEFAULT_MAX_EXIT_RESERVE,
+    Decimal, DecodeFailure, Endpoints, Environment, Error, Instant, RateLimit, RateLimitConfig,
+    RateLimitKind, RateLimitReason, RateLimiter, RatePermit, Region, Timestamp, TokenStatus,
+    ValidationError,
 };
 
 struct FixedClock(Timestamp);
@@ -68,10 +69,19 @@ fn fixture_client_builder(server: &MockServer) -> webull_client::ClientBuilder {
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     let endpoints = Endpoints::custom(&server.base_url())
         .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
-    Client::builder(credentials)
-        .endpoints(endpoints)
+    Client::builder(credentials, endpoints)
         .clock(fixture_clock())
         .nonce_source(|| Ok("fixed-nonce-123".to_owned()))
+}
+
+fn remote_endpoints() -> Endpoints {
+    Endpoints::custom("https://example.test/")
+        .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"))
+}
+
+fn synthetic_credentials() -> Credentials {
+    Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"))
 }
 
 fn auth_limiter(max_requests: usize, window: Duration) -> RateLimiter {
@@ -118,6 +128,38 @@ fn token_status_normal_predicate_checks_the_provider_status_only() {
     assert!(!TokenStatus::Invalid.is_normal());
     assert!(!TokenStatus::Expired.is_normal());
     assert!(!TokenStatus::Unknown("FUTURE_STATE".to_owned()).is_normal());
+}
+
+#[test]
+fn client_endpoints_expose_explicit_region_and_environment_metadata() {
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    let endpoints = Endpoints::new(Region::Eu, Environment::Test)
+        .unwrap_or_else(|error| panic!("documented endpoint must build: {error}"));
+    let client = Client::builder(credentials, endpoints)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    assert_eq!(client.endpoints().region(), Some(Region::Eu));
+    assert_eq!(client.endpoints().environment(), Some(Environment::Test));
+    assert_eq!(
+        client.endpoints().api_base(),
+        "https://eu-api.uat.webullbroker.com/"
+    );
+
+    let region = Region::from_id("AU").unwrap_or_else(|| panic!("AU id must parse"));
+    assert_eq!(region, Region::Au);
+    assert_eq!(region.as_str(), "au");
+    assert_eq!(Region::from_id("zz"), None);
+
+    let credentials = Credentials::new("synthetic-key", "synthetic-secret")
+        .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
+    let custom = Endpoints::custom("https://example.test/")
+        .unwrap_or_else(|error| panic!("fixture endpoint must be valid: {error}"));
+    let custom_client = Client::builder(credentials, custom)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    assert_eq!(custom_client.endpoints().region(), None);
+    assert_eq!(custom_client.endpoints().environment(), None);
 }
 
 #[tokio::test]
@@ -497,8 +539,7 @@ async fn authenticate_refreshes_an_expired_installed_token_without_sending_it() 
     let endpoints = Endpoints::custom(&server.base_url())
         .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
     let clock = MutableClock::new(fixture_clock().now());
-    let client = Client::builder(credentials)
-        .endpoints(endpoints)
+    let client = Client::builder(credentials, endpoints)
         .clock(clock.clone())
         .nonce_source(|| Ok("fixed-nonce-123".to_owned()))
         .build()
@@ -574,8 +615,7 @@ async fn signed_request_refuses_an_installed_token_after_expiry_without_sending(
     let endpoints = Endpoints::custom(&server.base_url())
         .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
     let clock = MutableClock::new(fixture_clock().now());
-    let client = Client::builder(credentials)
-        .endpoints(endpoints)
+    let client = Client::builder(credentials, endpoints)
         .clock(clock.clone())
         .nonce_source(|| Ok("fixed-nonce-123".to_owned()))
         .build()
@@ -647,8 +687,7 @@ async fn token_expiring_during_local_preparation_is_refused_before_send_and_refu
     let advance_flag = Arc::clone(&advance_clock_on_nonce);
     let clock_for_nonce = clock.clone();
     let limiter = auth_limiter(3, Duration::from_secs(30));
-    let client = Client::builder(credentials)
-        .endpoints(endpoints)
+    let client = Client::builder(credentials, endpoints)
         .clock(clock.clone())
         .nonce_source(move || {
             if advance_flag.swap(false, Ordering::SeqCst) {
@@ -794,8 +833,7 @@ async fn invalid_nonce_is_rejected_as_validation_before_any_request_is_sent() {
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     let endpoints = Endpoints::custom(&server.base_url())
         .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
-    let client = Client::builder(credentials)
-        .endpoints(endpoints)
+    let client = Client::builder(credentials, endpoints)
         .clock(fixture_clock())
         .nonce_source(|| Ok(String::new()))
         .build()
@@ -1267,21 +1305,269 @@ fn client_updates_and_validates_shared_exit_reserve() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     let limiter = RateLimiter::default();
-    let client = Client::builder(credentials)
+    let client = Client::builder(credentials, remote_endpoints())
         .rate_limiter(limiter.clone())
         .build()
         .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
 
     client
-        .set_exit_reserve(MAX_EXIT_RESERVE)
+        .set_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
         .unwrap_or_else(|error| panic!("maximum reserve must be accepted: {error}"));
-    assert_eq!(limiter.config().exit_reserve(), MAX_EXIT_RESERVE);
-    assert!(client.set_exit_reserve(MAX_EXIT_RESERVE + 1).is_err());
-    assert_eq!(limiter.config().exit_reserve(), MAX_EXIT_RESERVE);
+    assert_eq!(limiter.config().exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
+    assert!(
+        client
+            .set_exit_reserve(DEFAULT_MAX_EXIT_RESERVE + 1)
+            .is_err()
+    );
+    assert_eq!(limiter.config().exit_reserve(), DEFAULT_MAX_EXIT_RESERVE);
     client
         .set_exit_reserve(0)
         .unwrap_or_else(|error| panic!("releasing the reserve must succeed: {error}"));
     assert_eq!(limiter.config().exit_reserve(), 0);
+}
+
+#[test]
+fn builder_default_exit_reserve_max_is_fifty() {
+    assert_eq!(DEFAULT_MAX_EXIT_RESERVE, 50);
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client
+        .set_exit_reserve(DEFAULT_MAX_EXIT_RESERVE)
+        .unwrap_or_else(|error| panic!("default maximum reserve must be accepted: {error}"));
+    assert!(matches!(
+        client.set_exit_reserve(DEFAULT_MAX_EXIT_RESERVE + 1),
+        Err(Error::Configuration(
+            ConfigurationError::ExitReserveExceedsMaximum
+        ))
+    ));
+}
+
+#[test]
+fn builder_max_exit_reserve_limits_the_limiter_it_creates() {
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .max_exit_reserve(10)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client
+        .set_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("builder maximum reserve must be accepted: {error}"));
+    assert!(matches!(
+        client.set_exit_reserve(11),
+        Err(Error::Configuration(
+            ConfigurationError::ExitReserveExceedsMaximum
+        ))
+    ));
+
+    let over_max = RateLimitConfig::default()
+        .with_exit_reserve(11)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+    let error = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(over_max)
+        .max_exit_reserve(10)
+        .build()
+        .err()
+        .unwrap_or_else(|| panic!("a reserve above the builder maximum must fail the build"));
+    assert!(matches!(
+        error,
+        Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
+    ));
+
+    let at_max = RateLimitConfig::default()
+        .with_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(at_max)
+        .max_exit_reserve(10)
+        .build()
+        .unwrap_or_else(|error| panic!("reserve at the builder maximum must build: {error}"));
+    client
+        .set_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("reserve at the builder maximum must be accepted: {error}"));
+    assert!(client.set_exit_reserve(11).is_err());
+}
+
+#[test]
+fn builder_max_exit_reserve_applies_after_rate_limits_config() {
+    let custom = RateLimitConfig::default()
+        .with_max_exit_reserve(75)
+        .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"))
+        .with_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+
+    let config_then_max = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(custom)
+        .max_exit_reserve(10)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    config_then_max
+        .set_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("builder maximum must be accepted: {error}"));
+    assert!(config_then_max.set_exit_reserve(11).is_err());
+
+    let max_then_config = Client::builder(synthetic_credentials(), remote_endpoints())
+        .max_exit_reserve(10)
+        .rate_limits(custom)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    max_then_config
+        .set_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("builder maximum must be accepted: {error}"));
+    assert!(max_then_config.set_exit_reserve(11).is_err());
+
+    let high = RateLimitConfig::default()
+        .with_max_exit_reserve(75)
+        .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"))
+        .with_exit_reserve(75)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+    let high_client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(high)
+        .build()
+        .unwrap_or_else(|error| panic!("config maximum must survive the builder: {error}"));
+    high_client
+        .set_exit_reserve(75)
+        .unwrap_or_else(|error| panic!("config maximum reserve must be accepted: {error}"));
+    assert!(high_client.set_exit_reserve(76).is_err());
+
+    let error = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(high)
+        .max_exit_reserve(50)
+        .build()
+        .err()
+        .unwrap_or_else(|| {
+            panic!("builder maximum below the configured reserve must fail the build")
+        });
+    assert!(matches!(
+        error,
+        Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
+    ));
+    let error = Client::builder(synthetic_credentials(), remote_endpoints())
+        .max_exit_reserve(50)
+        .rate_limits(high)
+        .build()
+        .err()
+        .unwrap_or_else(|| {
+            panic!("a builder maximum set before rate_limits must still be applied")
+        });
+    assert!(matches!(
+        error,
+        Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
+    ));
+}
+
+#[test]
+fn shared_limiter_keeps_its_own_exit_reserve_maximum() {
+    let shared_config = RateLimitConfig::default()
+        .with_max_exit_reserve(75)
+        .unwrap_or_else(|error| panic!("custom maximum must be valid: {error}"));
+    let shared = RateLimiter::new(shared_config);
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limiter(shared.clone())
+        .max_exit_reserve(10)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client
+        .set_exit_reserve(75)
+        .unwrap_or_else(|error| panic!("shared limiter maximum must be accepted: {error}"));
+    assert_eq!(shared.config().exit_reserve(), 75);
+    assert_eq!(shared.config().max_exit_reserve(), 75);
+    assert!(client.set_exit_reserve(76).is_err());
+    assert_eq!(shared.config().exit_reserve(), 75);
+
+    let default_shared = RateLimiter::default();
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limiter(default_shared.clone())
+        .max_exit_reserve(75)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    assert!(
+        client.set_exit_reserve(75).is_err(),
+        "a shared limiter's own default maximum of 50 must not be raised by the builder"
+    );
+    assert_eq!(default_shared.config().exit_reserve(), 0);
+    assert_eq!(default_shared.config().max_exit_reserve(), 50);
+
+    let override_shared = RateLimiter::default();
+    let config = RateLimitConfig::default()
+        .with_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(config)
+        .rate_limiter(override_shared.clone())
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client
+        .set_exit_reserve(5)
+        .unwrap_or_else(|error| panic!("shared limiter reserve must be accepted: {error}"));
+    assert_eq!(
+        override_shared.config().exit_reserve(),
+        5,
+        "a rate_limiter set after rate_limits must take precedence"
+    );
+}
+
+#[test]
+fn rate_limits_replaces_a_shared_limiter() {
+    let shared = RateLimiter::default();
+    let config = RateLimitConfig::default()
+        .with_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+    let client = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limiter(shared.clone())
+        .rate_limits(config)
+        .build()
+        .unwrap_or_else(|error| panic!("fixture client must build: {error}"));
+    client
+        .set_exit_reserve(10)
+        .unwrap_or_else(|error| panic!("replacement limiter reserve must be accepted: {error}"));
+    client.set_exit_reserve(11).unwrap_or_else(|error| {
+        panic!("replacement limiter default maximum must allow 11: {error}")
+    });
+    assert_eq!(
+        shared.config().exit_reserve(),
+        0,
+        "the shared limiter must not be mutated after rate_limits replaces it"
+    );
+    assert_eq!(shared.config().max_exit_reserve(), 50);
+}
+
+#[test]
+fn zero_and_low_builder_max_exit_reserve_are_validated() {
+    let zero = Client::builder(synthetic_credentials(), remote_endpoints())
+        .max_exit_reserve(0)
+        .build()
+        .unwrap_or_else(|error| panic!("zero maximum with zero reserve must build: {error}"));
+    zero.set_exit_reserve(0)
+        .unwrap_or_else(|error| panic!("zero reserve at zero maximum must be accepted: {error}"));
+    assert!(matches!(
+        zero.set_exit_reserve(1),
+        Err(Error::Configuration(
+            ConfigurationError::ExitReserveExceedsMaximum
+        ))
+    ));
+
+    let reserved = RateLimitConfig::default()
+        .with_exit_reserve(1)
+        .unwrap_or_else(|error| panic!("fixture reserve must be valid: {error}"));
+    let error = Client::builder(synthetic_credentials(), remote_endpoints())
+        .rate_limits(reserved)
+        .max_exit_reserve(0)
+        .build()
+        .err()
+        .unwrap_or_else(|| panic!("reserve above a zero builder maximum must fail the build"));
+    assert!(matches!(
+        error,
+        Error::Configuration(ConfigurationError::ExitReserveExceedsMaximum)
+    ));
+
+    let one = Client::builder(synthetic_credentials(), remote_endpoints())
+        .max_exit_reserve(1)
+        .build()
+        .unwrap_or_else(|error| panic!("low maximum with zero reserve must build: {error}"));
+    one.set_exit_reserve(1).unwrap_or_else(|error| {
+        panic!("reserve at a one-request maximum must be accepted: {error}")
+    });
+    assert!(one.set_exit_reserve(2).is_err());
 }
 
 #[tokio::test]
@@ -1289,7 +1575,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .request_timeout(Duration::ZERO)
             .build()
             .is_err()
@@ -1298,7 +1584,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .response_limit(0)
             .build()
             .is_err()
@@ -1307,7 +1593,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .token_poll_interval(Duration::ZERO)
             .build()
             .is_err()
@@ -1316,7 +1602,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .token_wait_timeout(Duration::ZERO)
             .build()
             .is_err()
@@ -1325,7 +1611,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .existing_access_token(" padded ")
             .build()
             .is_err()
@@ -1335,7 +1621,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
         let credentials = Credentials::new("synthetic-key", "synthetic-secret")
             .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
         assert!(
-            Client::builder(credentials)
+            Client::builder(credentials, remote_endpoints())
                 .existing_access_token(token)
                 .build()
                 .is_err(),
@@ -1346,7 +1632,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(matches!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .admission_timeout(Duration::ZERO)
             .build(),
         Err(Error::Configuration(
@@ -1357,7 +1643,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(matches!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .admission_timeout(Duration::MAX)
             .build(),
         Err(Error::Configuration(
@@ -1368,7 +1654,7 @@ async fn builder_rejects_zero_limits_and_invalid_existing_tokens() {
     let credentials = Credentials::new("synthetic-key", "synthetic-secret")
         .unwrap_or_else(|error| panic!("synthetic credentials must build: {error}"));
     assert!(matches!(
-        Client::builder(credentials)
+        Client::builder(credentials, remote_endpoints())
             .request_timeout(Duration::MAX)
             .build(),
         Err(Error::Configuration(

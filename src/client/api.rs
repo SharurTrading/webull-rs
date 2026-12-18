@@ -79,6 +79,13 @@ impl TokenState {
 /// checks, signing, and header construction, is refunded if any local
 /// pre-send step fails, and is committed immediately before the outbound send.
 ///
+/// The maximum exit reserve is configured when the client is built. A
+/// builder-created limiter defaults to 50 and can be changed with
+/// [`ClientBuilder::max_exit_reserve`] or a `RateLimitConfig` supplied to
+/// [`ClientBuilder::rate_limits`]; a shared limiter installed with
+/// [`ClientBuilder::rate_limiter`] keeps its own configured maximum.
+/// [`Client::set_exit_reserve`] enforces that maximum at runtime.
+///
 /// An installed token's expiry is checked after admission and again
 /// immediately before the send. If it has expired, the request returns
 /// [`Error::TokenExpired`] with the uncommitted admission refunded and nothing
@@ -115,15 +122,19 @@ pub struct Client {
 }
 
 impl Client {
-    /// Starts a client builder for the supplied app credentials.
+    /// Starts a client builder for the supplied app credentials and one
+    /// endpoint deployment.
     ///
-    /// The client takes ownership of the credentials; they are shared with
-    /// client clones and zeroized when the last owner drops.
-    pub fn builder(credentials: Credentials) -> ClientBuilder {
-        ClientBuilder::new(credentials)
+    /// The endpoints are required and describe exactly one region/environment
+    /// (or one custom/loopback base); there is no default region. The client
+    /// takes ownership of the credentials and endpoints; credentials are shared
+    /// with client clones and zeroized when the last owner drops.
+    pub fn builder(credentials: Credentials, endpoints: Endpoints) -> ClientBuilder {
+        ClientBuilder::new(credentials, endpoints)
     }
 
-    /// Returns the configured endpoint base URL.
+    /// Returns the configured endpoint deployment, including its built-in
+    /// region/environment metadata or custom base URL.
     #[must_use]
     pub fn endpoints(&self) -> &Endpoints {
         &self.endpoints
@@ -167,11 +178,20 @@ impl Client {
     /// sharing the limiter observes the latest replacement, and waiting
     /// ordinary requests are rechecked immediately.
     ///
+    /// The maximum reserve is the one configured on this client's limiter: 50
+    /// by default, or the value from [`ClientBuilder::max_exit_reserve`] or a
+    /// `RateLimitConfig` supplied to [`ClientBuilder::rate_limits`]. A shared
+    /// limiter installed with [`ClientBuilder::rate_limiter`] keeps its own
+    /// configured maximum. Runtime changes are validated against that maximum
+    /// and the order-mutation request limit; they never change the maximum or
+    /// clamp the reserve.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Configuration`] when `reserve` exceeds the maximum of
-    /// 50 requests or is not smaller than the order-mutation request limit.
-    /// Invalid changes preserve the current reserve and all admission state.
+    /// Returns [`Error::Configuration`] when `reserve` exceeds the limiter's
+    /// configured maximum exit reserve (default 50) or is not smaller than the
+    /// order-mutation request limit. Invalid changes preserve the current
+    /// reserve and all admission state.
     pub fn set_exit_reserve(&self, reserve: usize) -> Result<(), Error> {
         self.rate_limiter.set_exit_reserve(reserve)
     }

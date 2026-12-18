@@ -2,79 +2,217 @@
 // SPDX-License-Identifier: MIT-0
 
 //! Webull API endpoint configuration.
+//!
+//! Built-in REST hosts come from the "API Environments" tables on each region's
+//! official SDK documentation page:
+//! [US](https://developer.webull.com/apis/docs/sdk),
+//! [HK](https://developer.webull.hk/apis/docs/sdk),
+//! [JP](https://developer.webull.co.jp/apis/docs/sdk),
+//! [SG](https://developer.webull.com.sg/apis/docs/sdk),
+//! [TH](https://developer.webull.co.th/apis/docs/sdk),
+//! [AU](https://developer.webull.com.au/apis/docs/sdk),
+//! [MY](https://developer.webull.com.my/apis/docs/sdk),
+//! [UK](https://developer.webull-uk.com/apis/docs/sdk),
+//! [BR](https://developer.webull.com.br/apis/docs/sdk),
+//! [MX](https://developer.webull.com.mx/apis/docs/sdk),
+//! [ZA](https://developer.webull.co.za/apis/docs/sdk), and
+//! [EU](https://developer.webull.eu/apis/docs/sdk).
+//!
+//! Only the REST HTTP host from each table is in scope; streaming, events, and
+//! broker hosts are not part of this client. A client targets exactly one
+//! region and one environment, chosen when the [`Endpoints`] value is created
+//! and supplied to [`crate::Client::builder`].
 
-use std::{fmt, sync::LazyLock};
+use std::fmt;
 
 use url::{Host, Url};
 
 use crate::core::error::{ConfigurationError, Error};
 
-const AU_PRODUCTION_API_BASE: &str = "https://api.webull.com.au/";
-const AU_TEST_API_BASE: &str = "https://au-api.uat.webullbroker.com/";
-
-static AU_PRODUCTION_URL: LazyLock<Result<Url, ConfigurationError>> =
-    LazyLock::new(|| validated_base(AU_PRODUCTION_API_BASE));
-static AU_TEST_URL: LazyLock<Result<Url, ConfigurationError>> =
-    LazyLock::new(|| validated_base(AU_TEST_API_BASE));
-
-/// REST endpoint for one Webull `OpenAPI` deployment.
+/// A Webull region whose `OpenAPI` deployment a client targets.
 ///
-/// The hosted hosts follow the
-/// [Webull AU environment endpoints](https://developer.webull.com.au/apis/docs/ai-friendly-resources/skills/).
-/// The base URL is validated and parsed once. Custom endpoints hold the parsed
-/// [`Url`]; the built-in endpoints parse their documented literals once on
-/// first use rather than re-parsing on every request.
-#[derive(Clone)]
-pub struct Endpoints {
-    api_base: EndpointBase,
+/// The region id matches the official lowercase identifier used by the Webull
+/// SDKs and returned by [`Region::as_str`]. Each region has one production and
+/// one test REST host; see [`Endpoints`] and the module documentation for the
+/// official tables.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum Region {
+    /// United States (`us`).
+    Us,
+    /// Hong Kong (`hk`).
+    Hk,
+    /// Japan (`jp`).
+    Jp,
+    /// Singapore (`sg`).
+    Sg,
+    /// Thailand (`th`).
+    Th,
+    /// Australia (`au`).
+    Au,
+    /// Malaysia (`my`).
+    My,
+    /// United Kingdom (`uk`).
+    Uk,
+    /// Brazil (`br`).
+    Br,
+    /// Mexico (`mx`).
+    Mx,
+    /// South Africa (`za`).
+    Za,
+    /// European Union (`eu`).
+    Eu,
 }
 
-#[derive(Clone)]
-enum EndpointBase {
-    AuProduction,
-    AuTest,
-    Custom(Url),
+impl Region {
+    /// Parses an official region id, ignoring ASCII case.
+    ///
+    /// Returns `None` for unknown ids or values containing anything other than
+    /// the id itself.
+    #[must_use]
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.to_ascii_lowercase().as_str() {
+            "us" => Some(Self::Us),
+            "hk" => Some(Self::Hk),
+            "jp" => Some(Self::Jp),
+            "sg" => Some(Self::Sg),
+            "th" => Some(Self::Th),
+            "au" => Some(Self::Au),
+            "my" => Some(Self::My),
+            "uk" => Some(Self::Uk),
+            "br" => Some(Self::Br),
+            "mx" => Some(Self::Mx),
+            "za" => Some(Self::Za),
+            "eu" => Some(Self::Eu),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical lowercase region id.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Us => "us",
+            Self::Hk => "hk",
+            Self::Jp => "jp",
+            Self::Sg => "sg",
+            Self::Th => "th",
+            Self::Au => "au",
+            Self::My => "my",
+            Self::Uk => "uk",
+            Self::Br => "br",
+            Self::Mx => "mx",
+            Self::Za => "za",
+            Self::Eu => "eu",
+        }
+    }
+
+    /// Returns the documented production and test REST hosts for this region.
+    const fn hosts(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Us => ("api.webull.com", "api.sandbox.webull.com"),
+            Self::Hk => ("api.webull.hk", "api.sandbox.webull.hk"),
+            Self::Jp => ("api.webull.co.jp", "jp-openapi-alb.uat.webullbroker.com"),
+            Self::Sg => ("api.webull.com.sg", "sg-api.uat.webullbroker.com"),
+            Self::Th => ("api.webull.co.th", "th-api.uat.webullbroker.com"),
+            Self::Au | Self::Za => ("api.webull.com.au", "au-api.uat.webullbroker.com"),
+            Self::My => ("api.webull.com.my", "my-api.uat.webullbroker.com"),
+            Self::Uk => ("api.webull-uk.com", "uk-api.uat.webullbroker.com"),
+            Self::Br | Self::Mx => ("api.webull.com", "us-openapi-alb.uat.webullbroker.com"),
+            Self::Eu => ("api.webull.eu", "eu-api.uat.webullbroker.com"),
+        }
+    }
+}
+
+impl fmt::Display for Region {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Deployment environment within a [`Region`].
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum Environment {
+    /// Production environment.
+    Production,
+    /// Test environment (called sandbox in some regional documentation).
+    Test,
+}
+
+impl Environment {
+    /// Returns the canonical environment label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Production => "production",
+            Self::Test => "test",
+        }
+    }
+}
+
+impl fmt::Display for Environment {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// REST endpoint for one Webull region/environment deployment.
+///
+/// A client targets exactly one deployment. Built-in deployments hold the
+/// parsed base [`Url`] and their [`Region`]/[`Environment`] metadata; custom
+/// endpoints created with [`Endpoints::custom`] hold the parsed custom [`Url`]
+/// and report no built-in metadata.
+#[derive(Clone, Eq, PartialEq)]
+pub struct Endpoints {
+    api_base: Url,
+    region: Option<Region>,
+    environment: Option<Environment>,
 }
 
 impl fmt::Debug for Endpoints {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("Endpoints")
-            .field("api_base", &self.api_base())
+            .field("api_base", &self.api_base.as_str())
+            .field("region", &self.region)
+            .field("environment", &self.environment)
             .finish()
     }
 }
 
-impl PartialEq for Endpoints {
-    fn eq(&self, other: &Self) -> bool {
-        self.api_base() == other.api_base()
-    }
-}
-
-impl Eq for Endpoints {}
-
 impl Endpoints {
-    /// Returns the Webull Australia production API endpoint.
-    #[must_use]
-    pub fn au_production() -> Self {
-        Self {
-            api_base: EndpointBase::AuProduction,
-        }
+    /// Creates the REST endpoint for one Webull region and environment.
+    ///
+    /// The host is selected from the official production/test REST table for
+    /// the region. A client targets exactly one region/environment pair.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Configuration`] if the selected built-in base cannot
+    /// be parsed as a valid endpoint. The documented table is covered by
+    /// tests.
+    pub fn new(region: Region, environment: Environment) -> Result<Self, Error> {
+        let (production, test) = region.hosts();
+        let host = match environment {
+            Environment::Production => production,
+            Environment::Test => test,
+        };
+        let api_base = validated_base(&format!("https://{host}/")).map_err(Error::Configuration)?;
+        Ok(Self {
+            api_base,
+            region: Some(region),
+            environment: Some(environment),
+        })
     }
 
-    /// Returns the Webull Australia test API endpoint.
-    #[must_use]
-    pub fn au_test() -> Self {
-        Self {
-            api_base: EndpointBase::AuTest,
-        }
-    }
-
-    /// Creates an explicit REST endpoint base URL.
+    /// Creates an explicit REST endpoint base URL for a custom deployment or
+    /// loopback fixture.
     ///
     /// A trailing slash is added to the base path so request paths join under
     /// it. The returned value exposes the normalized base through
-    /// [`Self::api_base`].
+    /// [`Self::api_base`] and reports no built-in region or environment
+    /// metadata.
     ///
     /// # Errors
     ///
@@ -84,48 +222,37 @@ impl Endpoints {
     pub fn custom(api_base: &str) -> Result<Self, Error> {
         let url = validated_base(api_base).map_err(Error::Configuration)?;
         Ok(Self {
-            api_base: EndpointBase::Custom(url),
+            api_base: url,
+            region: None,
+            environment: None,
         })
+    }
+
+    /// Returns the region of a built-in deployment, or `None` for a custom
+    /// endpoint.
+    #[must_use]
+    pub fn region(&self) -> Option<Region> {
+        self.region
+    }
+
+    /// Returns the environment of a built-in deployment, or `None` for a
+    /// custom endpoint.
+    #[must_use]
+    pub fn environment(&self) -> Option<Environment> {
+        self.environment
     }
 
     /// Returns the configured REST base URL.
     #[must_use]
     pub fn api_base(&self) -> &str {
-        match &self.api_base {
-            EndpointBase::AuProduction => AU_PRODUCTION_API_BASE,
-            EndpointBase::AuTest => AU_TEST_API_BASE,
-            EndpointBase::Custom(url) => url.as_str(),
-        }
+        self.api_base.as_str()
     }
 
     pub(crate) fn url(&self, path: &str) -> Result<Url, Error> {
-        let base = self.base_url()?;
-        base.join(path.trim_start_matches('/'))
+        self.api_base
+            .join(path.trim_start_matches('/'))
             .map_err(|_| Error::Configuration(ConfigurationError::InvalidEndpoint))
     }
-
-    fn base_url(&self) -> Result<&Url, Error> {
-        match &self.api_base {
-            EndpointBase::AuProduction => hosted_url(&AU_PRODUCTION_URL),
-            EndpointBase::AuTest => hosted_url(&AU_TEST_URL),
-            EndpointBase::Custom(url) => Ok(url),
-        }
-    }
-}
-
-impl Default for Endpoints {
-    fn default() -> Self {
-        Self::au_production()
-    }
-}
-
-fn hosted_url(
-    url: &'static LazyLock<Result<Url, ConfigurationError>>,
-) -> Result<&'static Url, Error> {
-    let parsed: &'static Result<Url, ConfigurationError> = url;
-    parsed
-        .as_ref()
-        .map_err(|error| Error::Configuration(*error))
 }
 
 fn validated_base(api_base: &str) -> Result<Url, ConfigurationError> {
@@ -166,39 +293,210 @@ fn has_loopback_host(url: &Url) -> bool {
 mod tests {
     use super::*;
 
+    const DOCUMENTED_ENDPOINTS: [(Region, Environment, &str); 24] = [
+        (
+            Region::Us,
+            Environment::Production,
+            "https://api.webull.com/",
+        ),
+        (
+            Region::Us,
+            Environment::Test,
+            "https://api.sandbox.webull.com/",
+        ),
+        (
+            Region::Hk,
+            Environment::Production,
+            "https://api.webull.hk/",
+        ),
+        (
+            Region::Hk,
+            Environment::Test,
+            "https://api.sandbox.webull.hk/",
+        ),
+        (
+            Region::Jp,
+            Environment::Production,
+            "https://api.webull.co.jp/",
+        ),
+        (
+            Region::Jp,
+            Environment::Test,
+            "https://jp-openapi-alb.uat.webullbroker.com/",
+        ),
+        (
+            Region::Sg,
+            Environment::Production,
+            "https://api.webull.com.sg/",
+        ),
+        (
+            Region::Sg,
+            Environment::Test,
+            "https://sg-api.uat.webullbroker.com/",
+        ),
+        (
+            Region::Th,
+            Environment::Production,
+            "https://api.webull.co.th/",
+        ),
+        (
+            Region::Th,
+            Environment::Test,
+            "https://th-api.uat.webullbroker.com/",
+        ),
+        (
+            Region::Au,
+            Environment::Production,
+            "https://api.webull.com.au/",
+        ),
+        (
+            Region::Au,
+            Environment::Test,
+            "https://au-api.uat.webullbroker.com/",
+        ),
+        (
+            Region::My,
+            Environment::Production,
+            "https://api.webull.com.my/",
+        ),
+        (
+            Region::My,
+            Environment::Test,
+            "https://my-api.uat.webullbroker.com/",
+        ),
+        (
+            Region::Uk,
+            Environment::Production,
+            "https://api.webull-uk.com/",
+        ),
+        (
+            Region::Uk,
+            Environment::Test,
+            "https://uk-api.uat.webullbroker.com/",
+        ),
+        (
+            Region::Br,
+            Environment::Production,
+            "https://api.webull.com/",
+        ),
+        (
+            Region::Br,
+            Environment::Test,
+            "https://us-openapi-alb.uat.webullbroker.com/",
+        ),
+        (
+            Region::Mx,
+            Environment::Production,
+            "https://api.webull.com/",
+        ),
+        (
+            Region::Mx,
+            Environment::Test,
+            "https://us-openapi-alb.uat.webullbroker.com/",
+        ),
+        (
+            Region::Za,
+            Environment::Production,
+            "https://api.webull.com.au/",
+        ),
+        (
+            Region::Za,
+            Environment::Test,
+            "https://au-api.uat.webullbroker.com/",
+        ),
+        (
+            Region::Eu,
+            Environment::Production,
+            "https://api.webull.eu/",
+        ),
+        (
+            Region::Eu,
+            Environment::Test,
+            "https://eu-api.uat.webullbroker.com/",
+        ),
+    ];
+
+    const REGION_IDS: [(Region, &str); 12] = [
+        (Region::Us, "us"),
+        (Region::Hk, "hk"),
+        (Region::Jp, "jp"),
+        (Region::Sg, "sg"),
+        (Region::Th, "th"),
+        (Region::Au, "au"),
+        (Region::My, "my"),
+        (Region::Uk, "uk"),
+        (Region::Br, "br"),
+        (Region::Mx, "mx"),
+        (Region::Za, "za"),
+        (Region::Eu, "eu"),
+    ];
+
     #[test]
-    fn hosted_endpoints_match_the_documented_au_hosts() {
-        assert_eq!(
-            Endpoints::au_production().api_base(),
-            "https://api.webull.com.au/"
-        );
-        assert_eq!(
-            Endpoints::au_test().api_base(),
-            "https://au-api.uat.webullbroker.com/"
-        );
-        assert_eq!(Endpoints::default(), Endpoints::au_production());
-        assert_eq!(
-            Endpoints::custom("https://api.webull.com.au")
-                .unwrap_or_else(|error| panic!("documented host must be valid: {error}")),
-            Endpoints::au_production()
-        );
+    fn built_in_endpoints_match_documented_hosts_and_metadata() {
+        for (region, environment, expected_base) in DOCUMENTED_ENDPOINTS {
+            let endpoints = Endpoints::new(region, environment).unwrap_or_else(|error| {
+                panic!("documented endpoint {region}/{environment} must build: {error}")
+            });
+            assert_eq!(endpoints.api_base(), expected_base);
+            assert_eq!(endpoints.region(), Some(region));
+            assert_eq!(endpoints.environment(), Some(environment));
+            let url = endpoints
+                .url("openapi/config")
+                .unwrap_or_else(|error| panic!("built-in endpoint must resolve: {error}"));
+            assert_eq!(
+                url.as_str(),
+                format!("{expected_base}openapi/config"),
+                "{region}/{environment}"
+            );
+        }
     }
 
     #[test]
-    fn hosted_endpoints_resolve_paths_under_the_documented_base() {
-        let production = Endpoints::au_production()
-            .url("/openapi/config")
-            .unwrap_or_else(|error| panic!("hosted endpoint must resolve: {error}"));
-        assert_eq!(
-            production.as_str(),
-            "https://api.webull.com.au/openapi/config"
-        );
-        let test = Endpoints::au_test()
-            .url("openapi/config")
-            .unwrap_or_else(|error| panic!("hosted endpoint must resolve: {error}"));
-        assert_eq!(
-            test.as_str(),
-            "https://au-api.uat.webullbroker.com/openapi/config"
+    fn built_in_metadata_distinguishes_regions_sharing_a_host() {
+        let us = Endpoints::new(Region::Us, Environment::Production)
+            .unwrap_or_else(|error| panic!("US endpoint must build: {error}"));
+        let br = Endpoints::new(Region::Br, Environment::Production)
+            .unwrap_or_else(|error| panic!("BR endpoint must build: {error}"));
+        let mx = Endpoints::new(Region::Mx, Environment::Production)
+            .unwrap_or_else(|error| panic!("MX endpoint must build: {error}"));
+        assert_eq!(us.api_base(), br.api_base());
+        assert_eq!(br.api_base(), mx.api_base());
+        assert_ne!(us, br);
+        assert_ne!(br, mx);
+    }
+
+    #[test]
+    fn region_ids_parse_case_insensitively_and_round_trip() {
+        for (region, id) in REGION_IDS {
+            assert_eq!(region.as_str(), id);
+            assert_eq!(region.to_string(), id);
+            assert_eq!(Region::from_id(id), Some(region));
+            assert_eq!(Region::from_id(&id.to_ascii_uppercase()), Some(region));
+            assert_eq!(Region::from_id(&format!("{id} ")), None);
+        }
+        for unknown in ["", "zz", "us-ny", "gb", "australia"] {
+            assert_eq!(Region::from_id(unknown), None, "{unknown:?}");
+        }
+    }
+
+    #[test]
+    fn environment_labels_are_stable() {
+        assert_eq!(Environment::Production.as_str(), "production");
+        assert_eq!(Environment::Test.as_str(), "test");
+        assert_eq!(Environment::Production.to_string(), "production");
+        assert_eq!(Environment::Test.to_string(), "test");
+    }
+
+    #[test]
+    fn custom_endpoints_have_no_built_in_metadata() {
+        let endpoints = Endpoints::custom("https://api.webull.com.au/")
+            .unwrap_or_else(|error| panic!("custom URL must be valid: {error}"));
+        assert_eq!(endpoints.region(), None);
+        assert_eq!(endpoints.environment(), None);
+        assert_ne!(
+            endpoints,
+            Endpoints::new(Region::Au, Environment::Production)
+                .unwrap_or_else(|error| panic!("AU endpoint must build: {error}"))
         );
     }
 
@@ -248,6 +546,8 @@ mod tests {
             let endpoints = Endpoints::custom(loopback)
                 .unwrap_or_else(|error| panic!("fixture URL must be valid: {error}"));
             assert!(endpoints.api_base().ends_with('/'));
+            assert_eq!(endpoints.region(), None);
+            assert_eq!(endpoints.environment(), None);
         }
     }
 }

@@ -20,13 +20,12 @@
 //! token, and waits for a pending token to become `NORMAL`.
 //!
 //! ```no_run
-//! use webull_client::{Client, Credentials, Endpoints};
+//! use webull_client::{Client, Credentials, Endpoints, Environment, Region};
 //!
 //! # async fn example() -> Result<(), webull_client::Error> {
 //! let credentials = Credentials::new("app-key", "app-secret")?;
-//! let client = Client::builder(credentials)
-//!     .endpoints(Endpoints::au_production())
-//!     .build()?;
+//! let endpoints = Endpoints::new(Region::Us, Environment::Production)?;
+//! let client = Client::builder(credentials, endpoints).build()?;
 //! client.authenticate().await?;
 //! # Ok(())
 //! # }
@@ -45,8 +44,6 @@ pub use auth::Credentials;
 pub use auth::{AccessToken, ApiConfig, Authentication, TokenStatus};
 /// Client builder, authenticated operations, and token lifecycle helpers.
 pub use client::{Client, ClientBuilder};
-/// Webull API endpoint configuration.
-pub use core::Endpoints;
 /// Untrusted provider text retained in errors with redacted formatting.
 pub use core::VenueMessage;
 /// Time source abstraction for deterministic request signing.
@@ -57,9 +54,11 @@ pub use core::{
 };
 /// Shared Webull request rate limits and rolling-window admission.
 pub use core::{
-    MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
+    DEFAULT_MAX_EXIT_RESERVE, RateLimit, RateLimitConfig, RateLimitExceeded, RateLimitKind,
     RateLimitReason, RateLimiter, RatePermit,
 };
+/// Webull API region, environment, and endpoint configuration.
+pub use core::{Endpoints, Environment, Region};
 /// UTC timestamp type used in public clock and token-expiry APIs.
 pub use jiff::Timestamp;
 /// Decimal type used for provider prices, money, volumes, and percentages.

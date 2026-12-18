@@ -25,6 +25,20 @@ const DEFAULT_TOKEN_WAIT_TIMEOUT: Duration = Duration::from_mins(5);
 const DEFAULT_TOKEN_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Builder for a [`Client`].
+///
+/// Created by [`Client::builder`], which requires both the app credentials and
+/// the endpoint deployment (a region/environment pair or a custom/loopback
+/// base); there is no default region.
+///
+/// # Rate limiting
+///
+/// Unless a shared limiter is installed with [`ClientBuilder::rate_limiter`],
+/// [`ClientBuilder::build`] creates a private limiter from the builder's
+/// rate-limit config ([`ClientBuilder::rate_limits`], default
+/// [`RateLimitConfig::default`]) and then applies
+/// [`ClientBuilder::max_exit_reserve`] if set. A shared limiter keeps its own
+/// configured maximum and is never mutated; [`ClientBuilder::rate_limits`]
+/// replaces a previously installed shared limiter.
 #[must_use = "a ClientBuilder does nothing until build is called"]
 pub struct ClientBuilder {
     credentials: Credentials,
@@ -37,14 +51,16 @@ pub struct ClientBuilder {
     existing_access_token: Option<SecretString>,
     token_wait_timeout: Duration,
     token_poll_interval: Duration,
-    rate_limiter: RateLimiter,
+    rate_limit_config: RateLimitConfig,
+    rate_limiter: Option<RateLimiter>,
+    max_exit_reserve: Option<usize>,
 }
 
 impl ClientBuilder {
-    pub(super) fn new(credentials: Credentials) -> Self {
+    pub(super) fn new(credentials: Credentials, endpoints: Endpoints) -> Self {
         Self {
             credentials,
-            endpoints: Endpoints::default(),
+            endpoints,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             admission_timeout: None,
             response_limit: DEFAULT_RESPONSE_LIMIT,
@@ -53,14 +69,10 @@ impl ClientBuilder {
             existing_access_token: None,
             token_wait_timeout: DEFAULT_TOKEN_WAIT_TIMEOUT,
             token_poll_interval: DEFAULT_TOKEN_POLL_INTERVAL,
-            rate_limiter: RateLimiter::default(),
+            rate_limit_config: RateLimitConfig::default(),
+            rate_limiter: None,
+            max_exit_reserve: None,
         }
-    }
-
-    /// Replaces the default Webull Australia production endpoints.
-    pub fn endpoints(mut self, endpoints: Endpoints) -> Self {
-        self.endpoints = endpoints;
-        self
     }
 
     /// Sets the per-request HTTP timeout. The default is 15 seconds.
@@ -157,22 +169,52 @@ impl ClientBuilder {
         self
     }
 
-    /// Replaces this client's category rate-limit budgets.
+    /// Replaces this client's category rate-limit budgets for the limiter this
+    /// builder creates.
     ///
-    /// The default uses the documented Webull limits. Clones of the built
-    /// client share the resulting limiter. A limiter passed through
-    /// [`ClientBuilder::rate_limiter`] is shared explicitly instead.
+    /// The default is [`RateLimitConfig::default`], whose category budgets are
+    /// the Webull Agent Skills baseline; provider per-endpoint, region, and
+    /// environment limits differ, so configure rate limits for the venue.
+    /// Clones of the built client share the resulting limiter. Calling this
+    /// replaces any shared limiter previously installed with
+    /// [`ClientBuilder::rate_limiter`]. If [`ClientBuilder::max_exit_reserve`]
+    /// was set, that maximum is applied after this config at build; otherwise
+    /// the config's own maximum exit reserve (default 50) applies.
     pub fn rate_limits(mut self, config: RateLimitConfig) -> Self {
-        self.rate_limiter = RateLimiter::new(config);
+        self.rate_limit_config = config;
+        self.rate_limiter = None;
         self
     }
 
     /// Uses an existing shared limiter for this client.
     ///
     /// Pass clones of one [`RateLimiter`] to share the provider budgets across
-    /// multiple clients and threads.
+    /// multiple clients and threads. A shared limiter keeps its own configured
+    /// exit-reserve maximum and is never mutated by
+    /// [`ClientBuilder::max_exit_reserve`] or [`ClientBuilder::rate_limits`].
+    /// This setting takes precedence over `rate_limits` and `max_exit_reserve`;
+    /// to use this builder's configuration instead, do not call
+    /// `rate_limiter`, or call `rate_limits` after it to replace the shared
+    /// limiter.
     pub fn rate_limiter(mut self, rate_limiter: RateLimiter) -> Self {
-        self.rate_limiter = rate_limiter;
+        self.rate_limiter = Some(rate_limiter);
+        self
+    }
+
+    /// Sets the maximum exit reserve for the limiter this builder creates.
+    ///
+    /// The default maximum is the one in the rate-limit config, which is
+    /// `RateLimitConfig::default().max_exit_reserve()` (50). The value is
+    /// applied at build after the rate-limit config (including one supplied by
+    /// [`ClientBuilder::rate_limits`]) and validated with
+    /// [`RateLimitConfig::with_max_exit_reserve`]. If the configured exit
+    /// reserve exceeds this maximum, [`ClientBuilder::build`] fails with
+    /// [`Error::Configuration`] and never clamps the reserve. This setting does
+    /// not affect a shared limiter installed with
+    /// [`ClientBuilder::rate_limiter`]; such a limiter keeps its own configured
+    /// maximum.
+    pub fn max_exit_reserve(mut self, max_exit_reserve: usize) -> Self {
+        self.max_exit_reserve = Some(max_exit_reserve);
         self
     }
 
@@ -185,7 +227,9 @@ impl ClientBuilder {
     /// admission timeout (explicit or defaulted from the request timeout) is
     /// zero or cannot be represented on the monotonic clock, when a supplied
     /// existing access token is empty or contains characters outside visible
-    /// ASCII, or when TLS/HTTP client setup fails.
+    /// ASCII, when the builder-created limiter's configured maximum exit
+    /// reserve is below its configured exit reserve, or when TLS/HTTP client
+    /// setup fails.
     pub fn build(self) -> Result<Client, Error> {
         if self.request_timeout.is_zero() {
             return Err(Error::Configuration(
@@ -224,6 +268,17 @@ impl ClientBuilder {
                 ConfigurationError::InvalidExistingToken,
             ));
         }
+        let rate_limiter = if let Some(rate_limiter) = self.rate_limiter {
+            rate_limiter
+        } else {
+            let config = match self.max_exit_reserve {
+                Some(max_exit_reserve) => self
+                    .rate_limit_config
+                    .with_max_exit_reserve(max_exit_reserve)?,
+                None => self.rate_limit_config,
+            };
+            RateLimiter::new(config)
+        };
         let http = build_http_client(self.request_timeout)?;
         Ok(Client {
             credentials: Arc::new(self.credentials),
@@ -238,7 +293,7 @@ impl ClientBuilder {
             ))),
             token_wait_timeout: self.token_wait_timeout,
             token_poll_interval: self.token_poll_interval,
-            rate_limiter: self.rate_limiter,
+            rate_limiter,
         })
     }
 }

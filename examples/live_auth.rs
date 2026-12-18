@@ -10,8 +10,10 @@
 //! itself never reads `.env` files or persists secrets.
 //!
 //! Run: `cargo run --example live_auth --features live-tests`
-//! Optional: `WEBULL_ENVIRONMENT=prod` (or `uat`), `WEBULL_TOKEN_WAIT_SECONDS`,
-//! and `WEBULL_TOKEN_FILE`.
+//! Optional: `WEBULL_REGION` (an official region id; this example defaults to
+//! `au` for convenience), `WEBULL_ENVIRONMENT=prod` (or `uat`),
+//! `WEBULL_TOKEN_WAIT_SECONDS`, and `WEBULL_TOKEN_FILE`. The library itself
+//! has no default region; the AU default exists only in this example.
 
 use std::{
     env,
@@ -23,7 +25,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use webull_client::{AccessToken, Authentication, Client, Credentials, Endpoints, TokenStatus};
+use webull_client::{
+    AccessToken, Authentication, Client, Credentials, Endpoints, Environment, Region, TokenStatus,
+};
 use zeroize::Zeroizing;
 
 const DEFAULT_TOKEN_FILE: &str = ".webull-token.json";
@@ -59,8 +63,7 @@ async fn run() -> Result<String, String> {
     let _ = dotenvy::dotenv();
     let timeout = token_wait_timeout()?;
     let token_path = token_file_path();
-    let mut builder = Client::builder(live_credentials()?)
-        .endpoints(live_endpoints()?)
+    let mut builder = Client::builder(live_credentials()?, live_endpoints()?)
         .request_timeout(Duration::from_secs(30))
         .token_wait_timeout(timeout);
     if let Some(token) = load_cached_token(&token_path) {
@@ -120,23 +123,37 @@ fn live_credentials() -> Result<Credentials, String> {
 }
 
 fn live_endpoints() -> Result<Endpoints, String> {
-    match env::var("WEBULL_ENVIRONMENT") {
+    // The AU default is an example convenience only; the library requires an
+    // explicit region and environment.
+    let region = match env::var("WEBULL_REGION") {
+        Ok(value) => Region::from_id(&value)
+            .ok_or_else(|| format!("WEBULL_REGION must be a supported region id, got {value:?}"))?,
+        Err(env::VarError::NotPresent) => Region::Au,
+        Err(env::VarError::NotUnicode(_)) => {
+            return Err("WEBULL_REGION must contain valid Unicode".to_owned());
+        }
+    };
+    let environment = match env::var("WEBULL_ENVIRONMENT") {
         Ok(value)
             if value.eq_ignore_ascii_case("prod") || value.eq_ignore_ascii_case("production") =>
         {
-            Ok(Endpoints::au_production())
+            Environment::Production
         }
         Ok(value) if value.eq_ignore_ascii_case("uat") || value.eq_ignore_ascii_case("test") => {
-            Ok(Endpoints::au_test())
+            Environment::Test
         }
-        Ok(value) => Err(format!(
-            "WEBULL_ENVIRONMENT must be `prod` or `uat`, got {value:?}"
-        )),
-        Err(env::VarError::NotPresent) => Ok(Endpoints::au_production()),
+        Ok(value) => {
+            return Err(format!(
+                "WEBULL_ENVIRONMENT must be `prod` or `uat`, got {value:?}"
+            ));
+        }
+        Err(env::VarError::NotPresent) => Environment::Production,
         Err(env::VarError::NotUnicode(_)) => {
-            Err("WEBULL_ENVIRONMENT must contain valid Unicode".to_owned())
+            return Err("WEBULL_ENVIRONMENT must contain valid Unicode".to_owned());
         }
-    }
+    };
+    Endpoints::new(region, environment)
+        .map_err(|error| format!("live endpoint configuration failed: {error}"))
 }
 
 fn token_file_path() -> PathBuf {
