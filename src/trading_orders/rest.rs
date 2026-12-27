@@ -550,6 +550,29 @@ impl Client {
         request: &NewOrderRequest,
         admission: OrderAdmission,
     ) -> Result<OrderAcknowledgment, OrderMutationError> {
+        self.place_order_if(request, admission, || true).await
+    }
+
+    /// Like [`Self::place_order`], with a final, synchronous permission check.
+    ///
+    /// The client calls `guard` at most once, after rate admission and connection
+    /// setup. Return promptly without blocking. Returning `false` prevents the
+    /// request and refunds admission. Returning `true` authorizes one attempt
+    /// with no further await before dispatch. Dropping the future after that
+    /// point cannot recall a sent request.
+    ///
+    /// # Errors
+    ///
+    /// Refusal yields [`Error::OrderGuardRefused`] with
+    /// [`OrderDisposition::Unsent`](super::OrderDisposition::Unsent).
+    /// All other failures follow [`Self::place_order`], including a possible
+    /// admission refusal at commit even after the guard allows the attempt.
+    pub async fn place_order_if(
+        &self,
+        request: &NewOrderRequest,
+        admission: OrderAdmission,
+        guard: impl FnOnce() -> bool + Send,
+    ) -> Result<OrderAcknowledgment, OrderMutationError> {
         validate_new_order(
             self.endpoints().region().unwrap_or(Region::Au),
             &request.order,
@@ -569,6 +592,7 @@ impl Client {
             &request.order.client_order_id,
             &NewOrderBody::from(request),
             admission.into(),
+            guard,
         )
         .await
     }
@@ -586,6 +610,29 @@ impl Client {
         request: &ReplaceOrderRequest,
         admission: OrderAdmission,
     ) -> Result<OrderAcknowledgment, OrderMutationError> {
+        self.replace_order_if(request, admission, || true).await
+    }
+
+    /// Like [`Self::replace_order`], with a final, synchronous permission check.
+    ///
+    /// The client calls `guard` at most once, after rate admission and connection
+    /// setup. Return promptly without blocking. Returning `false` prevents the
+    /// request and refunds admission. Returning `true` authorizes one attempt
+    /// with no further await before dispatch. Dropping the future after that
+    /// point cannot recall a sent request.
+    ///
+    /// # Errors
+    ///
+    /// Refusal yields [`Error::OrderGuardRefused`] with
+    /// [`OrderDisposition::Unsent`](super::OrderDisposition::Unsent).
+    /// All other failures follow [`Self::replace_order`], including a possible
+    /// admission refusal at commit even after the guard allows the attempt.
+    pub async fn replace_order_if(
+        &self,
+        request: &ReplaceOrderRequest,
+        admission: OrderAdmission,
+        guard: impl FnOnce() -> bool + Send,
+    ) -> Result<OrderAcknowledgment, OrderMutationError> {
         let body = ReplaceOrderBody {
             account_id: &request.account_id,
             modify_orders: [ReplaceOrderWire {
@@ -601,6 +648,7 @@ impl Client {
             &request.client_order_id,
             &body,
             admission.into(),
+            guard,
         )
         .await
     }
@@ -623,6 +671,7 @@ impl Client {
             &request.client_order_id,
             request,
             AdmissionClass::Exit,
+            || true,
         )
         .await
     }
@@ -634,6 +683,7 @@ impl Client {
         client_order_id: &ClientOrderId,
         request: &T,
         admission: AdmissionClass,
+        guard: impl FnOnce() -> bool + Send,
     ) -> Result<OrderAcknowledgment, OrderMutationError> {
         let route = match mutation {
             OrderMutation::Place => MutationRoute {
@@ -665,7 +715,10 @@ impl Client {
             )
         })?;
         let mut evidence = OrderAcknowledgmentEvidence::default();
-        let result = match self.trading_mutation_post(route, admission, body).await {
+        let result = match self
+            .trading_mutation_post(route, admission, body, guard)
+            .await
+        {
             Ok(response) => {
                 if response.status() != 200 {
                     evidence = observe_ack(response.body());

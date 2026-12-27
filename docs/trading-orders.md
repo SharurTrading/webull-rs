@@ -19,8 +19,8 @@ to the consuming platform. Scope and wire evidence were checked on 2026-12-18.
 | AU reference | Method and relative path | Client method | Admission |
 | --- | --- | --- | --- |
 | [Preview][preview] | `POST /trading/orders/preview` | `preview_order` | Order preview |
-| [Place][place] | `POST /trading/orders/place` | `place_order` | Order mutation, caller chooses ordinary or exit |
-| [Replace][replace] | `POST /trading/orders/replace` | `replace_order` | Order mutation, caller chooses ordinary or exit |
+| [Place][place] | `POST /trading/orders/place` | `place_order`, `place_order_if` | Order mutation, caller chooses ordinary or exit |
+| [Replace][replace] | `POST /trading/orders/replace` | `replace_order`, `replace_order_if` | Order mutation, caller chooses ordinary or exit |
 | [Cancel][cancel] | `POST /trading/orders/cancel` | `cancel_order` | Order mutation, exit |
 | [History][history] | `GET /trading/orders/historical-orders/list` | `order_history` | Order query |
 | [Open][open] | `GET /trading/orders/open-orders/list` | `open_orders` | Order query |
@@ -177,6 +177,15 @@ mutation disposition is one of:
 - `Ambiguous` – a response-header or body failure, timeout, disconnect,
   unsupported success status, 5xx, unknown venue code, conflicting client ID,
   or otherwise malformed acknowledgment. The order may have reached Webull.
+
+Use `place_order_if` or `replace_order_if` when permission can change during
+rate admission or connection setup. After both waits, the client calls the
+guard once if the request reaches the final check. The guard must return
+promptly. Returning `false` yields `Error::OrderGuardRefused` with an `Unsent`
+disposition, releases the reserved capacity and sends no request. Returning
+`true` permits a single attempt. The client rechecks authorization and
+deadlines and commits admission without another await before dispatch.
+A refusal at any of those checks still leaves the request unsent.
 
 None of the mutation methods retry, including after a 5xx, response truncation,
 identity failure or timeout. Resolve uncertainty using the original account

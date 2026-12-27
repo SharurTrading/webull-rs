@@ -220,6 +220,7 @@ fn classify(
         Error::Configuration(_)
         | Error::Validation(_)
         | Error::Encode { .. }
+        | Error::OrderGuardRefused
         | Error::Signing
         | Error::Randomness
         | Error::RateLimitExceeded { .. }

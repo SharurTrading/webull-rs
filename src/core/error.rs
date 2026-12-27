@@ -189,6 +189,9 @@ pub enum Error {
         /// Operation identity, never a signed URL.
         operation: &'static str,
     },
+    /// The caller withdrew permission before the order request was sent.
+    #[error("order guard refused dispatch")]
+    OrderGuardRefused,
     /// Signing the request failed before any request was sent.
     #[error("request signing failed")]
     Signing,

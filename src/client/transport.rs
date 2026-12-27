@@ -65,7 +65,10 @@ pub(crate) enum AdmissionClass {
     Exit,
 }
 
+type SendGuard<'a> = Box<dyn FnOnce() -> Result<(), Error> + Send + 'a>;
+
 pub(super) struct SignedRequest<'a> {
+    pub(super) guard: Option<SendGuard<'a>>,
     pub(super) operation: &'static str,
     /// Admission class; config and token requests stay ordinary.
     pub(super) admission: AdmissionClass,
@@ -253,8 +256,11 @@ pub(super) async fn execute_signed(
     send_on_connection(
         TrackedConnection::new(connection, body_len),
         context,
-        operation,
-        http_request,
+        PreparedRequest {
+            operation,
+            message: http_request,
+            guard: request.guard,
+        },
         permit,
         deadline,
         url.origin(),
@@ -285,15 +291,21 @@ fn validate_send_authority(context: &TransportContext<'_>) -> Result<(), Error> 
     Ok(())
 }
 
+struct PreparedRequest<'a> {
+    operation: &'static str,
+    message: Request<Full<Bytes>>,
+    guard: Option<SendGuard<'a>>,
+}
+
 async fn send_on_connection(
     stream: TrackedConnection,
     context: &TransportContext<'_>,
-    operation: &'static str,
-    request: Request<Full<Bytes>>,
+    request: PreparedRequest<'_>,
     permit: RatePermit,
     deadline: Instant,
     origin: url::Origin,
 ) -> Result<SignedResponse, Error> {
+    let operation = request.operation;
     // Construct a fresh low-level HTTP dispatcher even when the socket was
     // leased from the idle cache. No dispatcher, callback or task is shared.
     let (mut sender, mut connection) = http1::handshake(TokioIo::new(stream))
@@ -316,12 +328,23 @@ async fn send_on_connection(
             TransportFailure::ConnectionTimeout,
         ));
     }
+    if let Some(guard) = request.guard {
+        guard()?;
+        // Caller code may itself have invalidated the token or consumed the remaining time.
+        validate_send_authority(context)?;
+        if Instant::now() >= deadline {
+            return Err(transport_failure(
+                operation,
+                TransportFailure::ConnectionTimeout,
+            ));
+        }
+    }
     permit
         .commit()
         .map_err(|refused| rate_limit_error(operation, refused))?;
 
     // send_request synchronously enqueues the sole attempt. Never repeat it.
-    let pending_response = sender.send_request(request);
+    let pending_response = sender.send_request(request.message);
     let exchange = async {
         let response = timeout_at(deadline, pending_response)
             .await
@@ -1324,6 +1347,7 @@ mod tests {
         let body = execute_signed(
             &context,
             SignedRequest {
+                guard: None,
                 operation: "query_fixture",
                 admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                 method: Method::GET,
@@ -1414,6 +1438,7 @@ mod tests {
         let response_body = execute_signed(
             &context,
             SignedRequest {
+                guard: None,
                 operation: "body_fixture",
                 admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                 method: Method::POST,
@@ -1947,6 +1972,7 @@ mod tests {
         let outcome = execute_signed(
             &context,
             SignedRequest {
+                guard: None,
                 operation: "config",
                 admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                 method: Method::GET,

@@ -417,6 +417,7 @@ impl Client {
         let body = self
             .send_signed(
                 SignedRequest {
+                    guard: None,
                     operation: OPERATION_CONFIG,
                     admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                     method: Method::GET,
@@ -624,6 +625,7 @@ impl Client {
         let response = self
             .send_signed(
                 SignedRequest {
+                    guard: None,
                     operation: OPERATION_CREATE_TOKEN,
                     admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                     method: Method::POST,
@@ -655,6 +657,7 @@ impl Client {
         let response = self
             .send_signed(
                 SignedRequest {
+                    guard: None,
                     operation: OPERATION_CHECK_TOKEN,
                     admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
                     method: Method::POST,
@@ -985,6 +988,7 @@ impl Client {
     ) -> Result<T, Error> {
         self.product_request(
             SignedRequest {
+                guard: None,
                 operation,
                 admission: AdmissionClass::Ordinary(RateLimitKind::MarketData),
                 method: Method::GET,
@@ -1011,6 +1015,7 @@ impl Client {
     ) -> Result<T, Error> {
         self.product_request(
             SignedRequest {
+                guard: None,
                 operation,
                 admission: AdmissionClass::Ordinary(kind),
                 method: Method::GET,
@@ -1037,6 +1042,7 @@ impl Client {
     ) -> Result<T, Error> {
         self.product_request(
             SignedRequest {
+                guard: None,
                 operation,
                 admission,
                 method: Method::POST,
@@ -1057,10 +1063,14 @@ impl Client {
         route: MutationRoute,
         admission: AdmissionClass,
         body: Zeroizing<Vec<u8>>,
+        guard: impl FnOnce() -> bool + Send,
     ) -> Result<SignedResponse, Error> {
         let authorization = self.product_authorization()?;
         self.send_signed(
             SignedRequest {
+                guard: Some(Box::new(move || {
+                    guard().then_some(()).ok_or(Error::OrderGuardRefused)
+                })),
                 operation: route.operation,
                 admission,
                 method: Method::POST,
@@ -1090,6 +1100,7 @@ impl Client {
     ) -> Result<T, Error> {
         self.product_request(
             SignedRequest {
+                guard: None,
                 operation,
                 admission: AdmissionClass::Ordinary(RateLimitKind::MarketData),
                 method: Method::POST,
@@ -1120,6 +1131,7 @@ impl Client {
         let authorization = self.product_authorization()?;
         self.send_signed(
             SignedRequest {
+                guard: None,
                 operation,
                 admission: AdmissionClass::Ordinary(RateLimitKind::MarketStreaming),
                 method: Method::POST,

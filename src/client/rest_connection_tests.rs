@@ -739,6 +739,7 @@ async fn early_response_preserves_evidence_but_discards_incomplete_request_socke
         .await
         .expect("admission");
     let request = SignedRequest {
+        guard: None,
         operation: "early_response_fixture",
         admission: AdmissionClass::Ordinary(RateLimitKind::Auth),
         method: Method::POST,

@@ -13,7 +13,7 @@ order types, endpoint groups, permissions, and event channels this client may
 bind to where the selected region documents them. See
 [Current implementation status](#current-implementation-status).
 
-The AU product pages were checked on 2026-12-18. Their content, and the AU
+The AU product pages were checked on 2026-12-27. Their content, and the AU
 changelog, remain the provider evidence; this document records the reviewed
 scope as of that date.
 
@@ -218,8 +218,15 @@ Each supported product's regional API references and changelogs also govern
 its regional wire contract. The AU monitor's source is the fixed, unauthenticated
 [AU changelog.md](https://developer.webull.com.au/apis/docs/changelog.md) (human
 page: [AU changelog](https://developer.webull.com.au/apis/docs/changelog/)).
-The latest dated entry checked for this review was **2026-12-05**; the review
-record is `.github/au-changelog-review.json` with `last_reviewed` **2026-12-18**.
+The latest entry reviewed on **2026-12-27** was **2026-12-26**.
+The review record is `.github/au-changelog-review.json`.
+
+| AU change | Contract decision |
+| --- | --- |
+| Equity-only place, replace and cancel descriptions and removal of the A-share note | Keep the US stock and ETF scope. The trading overview still lists the same operations and limits. |
+| Tick, snapshot and depth category wording | The stock and ETF categories remain in scope. Removing a note about options grants no options coverage. |
+| Order status and sizing | AU history, open orders and detail use `CANCELED`. Detail distinguishes `QTY` and `AMOUNT`. Retain both cancellation spellings for regional and event responses. |
+| Six fundamentals, three news and two screener routes | The [market data overview](https://developer.webull.com.au/apis/docs/market-data-api/overview/) omits these groups. Apply the same availability review as [issue #5](https://github.com/SharurTrading/webull-rs/issues/5). No new bindings or rate budgets are claimed. |
 
 The CI job `au-changelog` runs
 [`scripts/ci/check_au_changelog.py`](../scripts/ci/check_au_changelog.py) on
