@@ -207,6 +207,26 @@ fn order_row() -> serde_json::Value {
 }
 
 #[test]
+fn au_canceled_detail_keeps_sizing_and_cumulative_execution() {
+    use webull_client::trading_orders::{DetailedOrder, EntrustType};
+
+    for (code, expected) in [
+        ("QTY", EntrustType::Quantity),
+        ("AMOUNT", EntrustType::Amount),
+    ] {
+        let mut group = order_row();
+        let row = &mut group["orders"][0];
+        row["status"] = json!("CANCELED");
+        row["entrust_type"] = json!(code);
+        row["total_quantity"] = json!("1");
+        let detail: DetailedOrder = serde_json::from_value(row.clone()).expect("AU detail");
+        assert_eq!(detail.details.status, OrderStatus::Canceled);
+        assert_eq!(detail.entrust_type, expected);
+        assert_eq!(detail.details.filled_quantity, Some(decimal("0.25")));
+    }
+}
+
+#[test]
 fn documented_us_order_time_at_and_cancelled_status_decode() {
     let mut group = order_row();
     let row = group["orders"][0].as_object_mut().expect("fixture row");
@@ -945,6 +965,99 @@ fn order_request_domains_reject_invalid_identifiers_prices_and_empty_replace() {
             .build()
             .is_err()
     );
+}
+
+#[tokio::test]
+async fn order_guard_observes_revocation_during_admission_and_refunds_capacity() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use webull_client::{RateLimit, RateLimitConfig, RateLimiter};
+
+    let server = MockServer::start_async().await;
+    let window = Duration::from_secs(60);
+    let limiter = RateLimiter::new(
+        RateLimitConfig::default()
+            .with_order_mutation(
+                RateLimit::new(1, window).unwrap_or_else(|error| panic!("limit: {error}")),
+            )
+            .unwrap_or_else(|error| panic!("mutation limit: {error}")),
+    );
+    let client = Client::builder(
+        Credentials::new("synthetic-key", "synthetic-secret")
+            .unwrap_or_else(|error| panic!("credentials: {error}")),
+        Endpoints::custom(&server.base_url()).unwrap_or_else(|error| panic!("endpoint: {error}")),
+    )
+    .rate_limiter(limiter.clone())
+    .admission_timeout(Duration::from_secs(90))
+    .build()
+    .unwrap_or_else(|error| panic!("client: {error}"));
+    authenticate(&server, &client).await;
+    let post = server
+        .mock_async(|when, then| {
+            when.method(POST);
+            then.status(200).json_body(
+                json!({"client_order_id":"fixture-order-01","order_id":"venue-order-1"}),
+            );
+        })
+        .await;
+
+    let allowed = AtomicBool::new(true);
+    let request = new_order();
+    tokio::time::pause();
+    limiter
+        .try_acquire(RateLimitKind::OrderMutation)
+        .unwrap_or_else(|error| panic!("charge window: {error:?}"));
+    let place = client.place_order_if(&request, OrderAdmission::Ordinary, || {
+        allowed.load(Ordering::Acquire)
+    });
+    tokio::pin!(place);
+    assert!(futures_util::poll!(&mut place).is_pending());
+    allowed.store(false, Ordering::Release);
+    tokio::time::advance(window).await;
+    tokio::time::resume();
+    let refusal = place.await.unwrap_err();
+    assert_eq!(refusal.client_order_id(), &id());
+    assert_eq!(refusal.disposition(), OrderDisposition::Unsent);
+    assert!(matches!(refusal.source_error(), Error::OrderGuardRefused));
+    post.assert_calls_async(0).await;
+    assert!(limiter.try_acquire(RateLimitKind::OrderMutation).is_ok());
+}
+
+#[tokio::test]
+async fn replacement_guard_refuses_before_send_or_allows_one_attempt() {
+    let server = MockServer::start_async().await;
+    let client = client(&server);
+    authenticate(&server, &client).await;
+    let replace = server
+        .mock_async(|when, then| {
+            when.method(POST).path("/trading/orders/replace");
+            then.status(200).json_body(
+                json!({"client_order_id":"fixture-order-01","order_id":"venue-order-1"}),
+            );
+        })
+        .await;
+    let request = ReplaceOrderRequest::builder(account(), id())
+        .quantity(quantity("0.25"))
+        .build()
+        .unwrap_or_else(|error| panic!("replace fixture: {error}"));
+    let refusal = client
+        .replace_order_if(&request, OrderAdmission::Ordinary, || false)
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.client_order_id(), &id());
+    assert_eq!(refusal.disposition(), OrderDisposition::Unsent);
+    assert!(matches!(refusal.source_error(), Error::OrderGuardRefused));
+    replace.assert_calls_async(0).await;
+    let mut called = false;
+    let ack = client
+        .replace_order_if(&request, OrderAdmission::Ordinary, || {
+            called = true;
+            true
+        })
+        .await
+        .unwrap_or_else(|error| panic!("replace: {error}"));
+    assert!(called);
+    assert_eq!(ack.client_order_id, id());
+    replace.assert_async().await;
 }
 
 #[tokio::test]
