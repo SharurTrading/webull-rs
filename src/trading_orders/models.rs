@@ -253,34 +253,49 @@ pub struct PreviewFeeDetail {
     pub fees: Option<Vec<Fee>>,
 }
 
-fn timestamp<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
-    struct TimeVisitor;
-    impl Visitor<'_> for TimeVisitor {
-        type Value = Timestamp;
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an ISO8601 UTC order timestamp")
+struct OrderTime<const ALLOW_MILLIS: bool>(Timestamp);
+
+impl<'de, const ALLOW_MILLIS: bool> Deserialize<'de> for OrderTime<ALLOW_MILLIS> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct TimeVisitor<const MILLIS: bool>;
+        impl<const MILLIS: bool> Visitor<'_> for TimeVisitor<MILLIS> {
+            type Value = Timestamp;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a Webull order timestamp")
+            }
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Timestamp, E> {
+                if MILLIS && value.len() == 13 && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    let millis = value
+                        .parse::<i64>()
+                        .map_err(|_| E::custom("invalid order milliseconds"))?;
+                    return Timestamp::from_millisecond(millis)
+                        .map_err(|_| E::custom("invalid order milliseconds"));
+                }
+                value
+                    .parse::<Timestamp>()
+                    .or_else(|_| {
+                        jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f%z", value)
+                            .and_then(|time| time.to_timestamp())
+                    })
+                    .map_err(|_| E::custom("invalid order timestamp"))
+            }
         }
-        fn visit_str<E: de::Error>(self, value: &str) -> Result<Timestamp, E> {
-            value
-                .parse::<Timestamp>()
-                .or_else(|_| {
-                    jiff::fmt::strtime::parse("%Y-%m-%dT%H:%M:%S%.f%z", value)
-                        .and_then(|time| time.to_timestamp())
-                })
-                .map_err(|_| E::custom("invalid order timestamp"))
-        }
+        deserializer
+            .deserialize_str(TimeVisitor::<ALLOW_MILLIS>)
+            .map(Self)
     }
-    deserializer.deserialize_str(TimeVisitor)
 }
 
-#[derive(Deserialize)]
-#[serde(transparent)]
-struct OrderTime(#[serde(deserialize_with = "timestamp")] Timestamp);
+fn optional_iso_time<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Timestamp>, D::Error> {
+    Option::<OrderTime<false>>::deserialize(deserializer).map(|value| value.map(|time| time.0))
+}
 
 fn optional_timestamp<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Timestamp>, D::Error> {
-    Option::<OrderTime>::deserialize(deserializer).map(|value| value.map(|time| time.0))
+    Option::<OrderTime<true>>::deserialize(deserializer).map(|value| value.map(|time| time.0))
 }
 
 /// Evidence common to order-history, open-order and order-detail records.
@@ -329,13 +344,13 @@ pub struct OrderDetails {
     #[serde(default, deserialize_with = "optional_timestamp")]
     pub place_time: Option<Timestamp>,
     /// Placement time using the US, HK and JP `place_time_at` spelling.
-    #[serde(default, deserialize_with = "optional_timestamp")]
+    #[serde(default, deserialize_with = "optional_iso_time")]
     pub place_time_at: Option<Timestamp>,
     /// Most recent fill time using the `filled_time` spelling.
     #[serde(default, deserialize_with = "optional_timestamp")]
     pub filled_time: Option<Timestamp>,
     /// Most recent fill time using the `filled_time_at` spelling.
-    #[serde(default, deserialize_with = "optional_timestamp")]
+    #[serde(default, deserialize_with = "optional_iso_time")]
     pub filled_time_at: Option<Timestamp>,
     /// Account tax classification reported in Japan.
     pub account_tax_type: Option<AccountTaxType>,
@@ -453,6 +468,9 @@ pub enum ListedComboType {
     Normal,
     /// Master order in a combination.
     Master,
+    /// Child order in a combination (the provider code is `SLAVE`).
+    #[serde(rename = "SLAVE")]
+    Child,
     /// Take-profit order in a combination.
     StopProfit,
     /// Stop-loss order in a combination.

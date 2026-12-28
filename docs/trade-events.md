@@ -142,8 +142,9 @@ in initial response headers and final trailers on HTTP 200 and HTTP 429. A
 capturing tracing subscriber
 fixture sends a peer GOAWAY carrying synthetic sensitive debug bytes and
 verifies no H2 trace reaches the consumer. No live trade-event subscriptions
-or execution operations are included in normal tests. The separately
-authorized demo verification is tracked in
+or execution operations are included in normal tests. The [demo checks](trading-orders.md#demo-verification)
+confirmed AU gRPC fills and a cancellation. The AU SSE test endpoint returned
+HTTP 404. Further verification is tracked in
 [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 ## Sources

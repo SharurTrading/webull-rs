@@ -87,7 +87,7 @@ read-only leg evidence; this does not enable orders for those products.
 
 US [balance][us-balance] permits absence of buying power and requires aggregate
 net liquidation and day profit/loss evidence. HK [balance][hk-balance] requires
-net liquidation and, with MY [balance][my-balance], settled/unsettled cash,
+net liquidation in production and, with MY [balance][my-balance], settled/unsettled cash,
 withdrawable balance and unpaid interest. Exact scientific text is accepted
 for the withdrawable balance field. JP [positions][jp-position] permits absence
 of position ID and instead requires instrument identity, exchange, available
@@ -95,6 +95,17 @@ quantity, original/base currency valuation and FX rate. AU still requires
 position ID and account buying power; all regions retain original currency
 codes. The account discovery schemas describe each deployment's account
 classifications and optional labels under the regional account-list reference.
+
+On 2026-12-28 UTC, shared test accounts in [AU][au-accounts] and SG reported
+`MRGN` with `INDIVIDUAL_MRGN`. HK reported `MRGN` with `INSTITUTIONAL_MRGN`.
+The client preserves `MRGN` as `AccountType::Mrgn`, distinct from `MARGIN`.
+These fields alone establish neither trading permissions nor account mode.
+
+The same test run found two omissions. HK returned aggregate and per-currency
+cash without `total_net_liquidation_value`. BR returned separate day, overnight
+and night-trading amounts without `buying_power`. The client accepts these
+omissions only on the respective test deployments and returns `None` for the
+missing value. It preserves the reported amounts, including explicit zeros.
 
 ## Requests and validation
 
@@ -212,7 +223,10 @@ Order detail still requires both fields across the regions.
 US/HK/JP references require `place_time_at`; AU removed that spelling in its
 2026-08-29 changelog and requires `place_time`. The client retains each
 supplied timestamp field independently, rejects contradictory values and
-validates the required spelling for the selected dialect.
+validates the required spelling for the selected dialect. As documented for
+[US history][us-history] and [JP history](https://developer.webull.co.jp/apis/docs/reference/order-history.md),
+the base fields can also carry Unix milliseconds as 13 decimal digits in a
+string. The corresponding `*_at` fields require ISO timestamps.
 The detail response also retains optional commission and fee breakdowns.
 Order prices, share quantities, amounts, fees and commissions are exact decimal
 strings; numeric JSON values and unrepresentable values are refused. A future
@@ -225,7 +239,9 @@ types, markets, categories or order styles produce `OutsideScope` with the
 reported group and nested identity and discriminator evidence. This permits
 mixed account pages to retain supported orders and cursors without creating
 trading APIs for other products. Unknown or malformed supported fields still
-produce typed decode errors; order detail remains strict.
+produce typed decode errors; order detail remains strict. TH history reported
+a `SLAVE` child group, preserved as `ListedComboType::Child` outside the normal
+equity order path.
 
 ## Verification
 
@@ -236,10 +252,46 @@ cash amount bodies, session and identity evidence, price and amount constraints,
 reservation admission, unknown and definitive failure codes, partial and
 mismatched acknowledgments, cursor pagination, and invalid response records.
 Raw loopback sockets reproduce delayed, disconnected and truncated mutation
-responses. Demo execution validation remains deferred at operator direction
-and is tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
+responses.
+
+## Demo verification
+
+On 2026-12-28 UTC the regional [SDK test accounts](https://developer.webull.com.au/apis/docs/sdk/)
+returned account lists and the AAPL directory entry in all 11 deployments
+below. A preview check used one share, DAY, CORE, both market and limit.
+Subscriptions were checked independently. Each result describes that account
+and test host at the time of the check. The separate US sandbox was untested.
+
+| Region | Preview | gRPC | SSE | Other observations |
+| --- | --- | --- | --- | --- |
+| AU | Accepted | Accepted | 404 | ALL limit accepted, fills and cancellation observed |
+| HK | Accepted | Accepted | Accepted | ALL limit accepted with default signature protocol |
+| JP | Accepted | Accepted | 404 | Explicit GENERAL, ALL limit accepted, mixed positions failed decoding |
+| SG | 403 | Accepted | 404 | Balance, holdings and order reads also refused |
+| TH | Accepted | Accepted | 404 | ALL limit accepted, mixed order history |
+| MY | Accepted | 503 | 503 | Snapshot permission denied |
+| UK | Accepted | Accepted | 404 | Balance, holdings and order reads succeeded |
+| BR | Accepted | Status 7 | 403 | Balance omitted buying power |
+| MX | Accepted | HTTP 464 | 403 | Order reads included Unix milliseconds |
+| ZA | Accepted | Accepted | 404 | ALL limit accepted |
+| EU | 417 | Accepted | 404 | Balance returned 417, a repeat positions read returned 429 |
+
+All nine accounts that accepted the initial previews also accepted CORE DAY
+stop and stop-limit previews, and a CORE GTC limit. AU, HK, JP, TH and ZA
+also accepted DAY limit previews for ALL, NIGHT and ALL_DAY. These checks
+measured estimates only.
+
+Only the AU test account received orders. All three limit orders were
+cancelled with zero fills. A price-only edit returned HTTP 417. An edit
+including total quantity succeeded, with the old price still visible while
+pending and the revised price confirmed in the cancelled detail. Six one-share
+market fills returned the test position to zero. The gRPC observations and
+REST order details do not establish individual execution identities or replay
+coverage. Remaining checks are tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3)
+and [issue #6](https://github.com/SharurTrading/webull-rs/issues/6).
 
 [overview]: https://developer.webull.com.au/apis/docs/trade-api/overview.md
+[au-accounts]: https://developer.webull.com.au/apis/docs/reference/account-list/
 [stock]: https://developer.webull.com.au/apis/docs/trade-api/stock.md
 [preview]: https://developer.webull.com.au/apis/docs/reference/common-order-preview.md
 [place]: https://developer.webull.com.au/apis/docs/reference/common-order-place.md
