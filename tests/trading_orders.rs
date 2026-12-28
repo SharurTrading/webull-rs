@@ -1723,3 +1723,106 @@ async fn repeated_mutation_fields_preserve_independent_evidence_without_granting
     assert_eq!(error.source_error().canonical_error_code(), None);
     duplicate_error.assert_async().await;
 }
+
+#[tokio::test]
+async fn dual_order_times_match_milliseconds_to_the_exact_utc_instant() {
+    let server = MockServer::start_async().await;
+    let client = client_with_region(&server, Some(Region::Mx));
+    authenticate(&server, &client).await;
+    let listing = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/orders/historical-orders/list");
+            then.status(200).json_body(json!({"data":[{
+                "client_order_id":"client-3","combo_order_id":"order-5","combo_type":"NORMAL",
+                "orders":[{
+                    "client_order_id":"client-3","order_id":"order-5","symbol":"TQQQ","side":"SELL",
+                    "status":"FILLED","order_type":"MARKET","instrument_type":"EQUITY",
+                    "support_trading_session":"CORE","time_in_force":"DAY","entrust_type":"QTY",
+                    "filled_price":"52.59","filled_quantity":"1","total_quantity":"1",
+                    "place_time":"1798037328000","place_time_at":"2026-12-23T14:48:48.000Z",
+                    "filled_time":"1798037328365","filled_time_at":"2026-12-23T14:48:48.365Z"
+                }]
+            }]}));
+        })
+        .await;
+    let request = OrderHistoryRequest::builder(account())
+        .build()
+        .expect("history");
+    let page = client
+        .order_history(&request)
+        .await
+        .expect("matching timestamp pairs");
+    let row = &equity_entry(&page.data[0]).order.details;
+    assert_eq!(
+        row.place_time,
+        Some("2026-12-23T14:48:48Z".parse().expect("UTC"))
+    );
+    assert_eq!(
+        row.filled_time,
+        Some("2026-12-23T14:48:48.365Z".parse().expect("UTC"))
+    );
+    listing.assert_async().await;
+}
+
+#[test]
+fn order_times_refuse_ambiguous_numeric_units() {
+    for text in [
+        "1798037328",
+        "+1798037328365",
+        "1798037328365000",
+        "1798037328.365",
+    ] {
+        let mut group = order_row();
+        group["orders"][0]["place_time"] = json!(text);
+        assert!(serde_json::from_value::<ListedOrder>(group["orders"][0].clone()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn thailand_child_order_keeps_its_identity_outside_normal_equities() {
+    let server = MockServer::start_async().await;
+    let client = client_with_region(&server, Some(Region::Th));
+    authenticate(&server, &client).await;
+    let history = server.mock_async(|when, then| {
+        when.method(GET).path("/trading/orders/historical-orders/list");
+        then.status(200).json_body(json!({"data":[{
+            "client_order_id":"client-58","combo_type":"SLAVE","orders":[{
+                "client_order_id":"client-58","filled_price":"0.000000","filled_quantity":"0.000000",
+                "instrument_type":"EQUITY","limit_price":"335.870000","order_id":"order-58",
+                "order_type":"LIMIT","place_time":"2026-12-28T15:38:54.654Z","place_time_at":"2026-12-28T15:38:54.654Z",
+                "side":"BUY","status":"CANCELED","support_trading_session":"CORE","symbol":"AAPL",
+                "time_in_force":"GTC","total_quantity":"1.000000"
+            }]
+        }]}));
+    }).await;
+    let request = OrderHistoryRequest::builder(account())
+        .build()
+        .expect("history");
+    let page = client.order_history(&request).await.expect("combination");
+    let row = outside_entry(&page.data[0]);
+    assert_eq!(row.combo_type, ListedComboType::Child);
+    assert_eq!(row.reason, OutsideScopeReason::Combination);
+    assert_eq!(
+        row.client_order_id.as_ref().map(ClientOrderId::as_str),
+        Some("client-58")
+    );
+    assert_eq!(
+        row.orders[0]
+            .order_id
+            .as_ref()
+            .expect("venue order")
+            .as_str(),
+        "order-58"
+    );
+    history.assert_async().await;
+}
+
+#[test]
+fn iso_order_time_fields_reject_numeric_epochs() {
+    for field in ["place_time_at", "filled_time_at"] {
+        let mut group = order_row();
+        group["orders"][0][field] = json!("1798037328365");
+        assert!(serde_json::from_value::<ListedOrder>(group["orders"][0].clone()).is_err());
+    }
+}

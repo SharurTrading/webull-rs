@@ -15,9 +15,9 @@ endorsed by Webull. The minimum supported Rust version is
 [1.95.0](Cargo.toml).
 
 > [!WARNING]
-> **Pre-release — live execution verification pending.** The regional product
-> contracts use deterministic fixtures; read-only live market-data probes have
-> been performed in AU. Live order execution requires a separately authorized demo test.
+> **Pre-release.** [Demo verification](docs/trading-orders.md#demo-verification)
+> covers AU paper orders and selected services on regional test accounts.
+> Production order execution has not been tested.
 > Remaining live verification is tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 ## Product scope

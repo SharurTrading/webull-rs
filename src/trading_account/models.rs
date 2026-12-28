@@ -156,7 +156,7 @@ pub struct StockInstrumentPage {
     pub pagination_key: Option<InstrumentPaginationKey>,
 }
 
-/// Exact account type reported by the regional account list references.
+/// Exact account type reported by the regional account list.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum AccountType {
@@ -166,6 +166,9 @@ pub enum AccountType {
     /// Margin account.
     #[serde(rename = "MARGIN")]
     Margin,
+    /// The `MRGN` spelling reported by AU, SG and HK test accounts.
+    #[serde(rename = "MRGN")]
+    Mrgn,
     /// Japanese, UK or EU US margin account (`US_MARGIN`).
     #[serde(rename = "US_MARGIN")]
     UsMargin,
@@ -187,7 +190,7 @@ pub enum AccountClass {
     /// US individual margin account.
     #[serde(rename = "INDIVIDUAL_MARGIN")]
     IndividualMargin,
-    /// Hong Kong and Singapore individual margin account.
+    /// Individual margin class reported in Hong Kong, Singapore and AU test accounts.
     #[serde(rename = "INDIVIDUAL_MRGN")]
     IndividualMrgn,
     /// Japanese/EU individual US option account.
@@ -281,10 +284,10 @@ pub struct AccountBalanceDetails {
     /// Per-currency balance details, in provider response order.
     #[serde(deserialize_with = "wire::objects")]
     pub account_currency_assets: Vec<AccountCurrencyAssets>,
-    /// Total net account value (US/HK).
+    /// Total net account value. Hong Kong test accounts may omit it.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
     pub total_net_liquidation_value: Option<Decimal>,
-    /// Total daily profit or loss (US/HK).
+    /// Total daily profit or loss, when reported.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
     pub total_day_profit_loss: Option<Decimal>,
     /// Maintenance margin requirement.
@@ -338,7 +341,7 @@ pub struct AccountCurrencyAssets {
     /// Holding market value.
     #[serde(deserialize_with = "wire::decimal")]
     pub market_value: Decimal,
-    /// Provider buying power. The US reference permits absence.
+    /// General buying power, optional in the US and on Brazil's test deployment.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
     pub buying_power: Option<Decimal>,
     /// Unrealized profit or loss.

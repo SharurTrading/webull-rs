@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
-    Client, DecodeFailure, Error, RateLimitKind, Region,
+    Client, DecodeFailure, Environment, Error, RateLimitKind, Region,
     core::wire,
     market_data::{StockCategory, StockSymbol},
 };
@@ -60,9 +60,11 @@ fn required(
 fn validate_balance(
     operation: &'static str,
     region: Region,
+    environment: Option<Environment>,
     balance: &AccountBalanceDetails,
 ) -> Result<(), Error> {
-    if matches!(region, Region::Us | Region::Hk) {
+    let test = environment == Some(Environment::Test);
+    if region == Region::Us || (region == Region::Hk && !test) {
         required(
             operation,
             [(
@@ -80,8 +82,9 @@ fn validate_balance(
             )],
         )?;
     }
+    let optional_buying_power = region == Region::Us || (region == Region::Br && test);
     for assets in &balance.account_currency_assets {
-        if region != Region::Us {
+        if !optional_buying_power {
             required(operation, [("buying_power", assets.buying_power.is_some())])?;
         }
         if matches!(region, Region::Hk | Region::My) {
@@ -292,7 +295,8 @@ impl Client {
     /// Queries the aggregate and per-currency balances for an exact account ID.
     /// Financial values retain their decimal string precision, and the response
     /// is labeled with the original request identity because the venue does not
-    /// echo the account in the response body.
+    /// echo the account in the response body. On test deployments, Hong Kong
+    /// may omit net liquidation and Brazil may omit general buying power.
     ///
     /// [AU account balance reference](https://developer.webull.com.au/apis/docs/reference/account-balance/).
     ///
@@ -310,7 +314,7 @@ impl Client {
             &account_query(account_id),
             |operation, body| {
                 let balance: AccountBalanceDetails = wire::decode_object(operation, body)?;
-                validate_balance(operation, region, &balance)?;
+                validate_balance(operation, region, self.endpoints().environment(), &balance)?;
                 Ok(AccountBalance {
                     account_id: account_id.clone(),
                     balance,

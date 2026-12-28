@@ -1,27 +1,30 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! AU trading instrument and account HTTP contracts using synthetic fixtures.
+//! Regional trading instrument and account HTTP contracts using loopback fixtures.
 
 use httpmock::prelude::*;
 use serde_json::json;
 use std::time::Duration;
 
 use webull_client::{
-    Client, Credentials, Decimal, Endpoints, Environment, Error, RateLimit, RateLimitConfig,
-    RateLimitKind, RateLimiter, Region,
+    Client, Credentials, Decimal, DecodeFailure, Endpoints, Environment, Error, RateLimit,
+    RateLimitConfig, RateLimitKind, RateLimiter, Region,
     market_data::{StockCategory, StockSymbol},
     trading_account::{
-        AccountClass, AccountId, AccountRequestError, AccountType, InstrumentPaginationKey,
-        InstrumentStatus, InstrumentSubCategory, StockInstrumentRequest,
+        AccountBalanceDetails, AccountClass, AccountId, AccountRequestError, AccountType,
+        InstrumentPaginationKey, InstrumentStatus, InstrumentSubCategory, StockInstrumentRequest,
     },
 };
 
 async fn fixture_client(server: &MockServer) -> Client {
-    fixture_client_with_region(server, None).await
+    fixture_client_for_deployment(server, None).await
 }
 
-async fn fixture_client_with_region(server: &MockServer, region: Option<Region>) -> Client {
+async fn fixture_client_for_deployment(
+    server: &MockServer,
+    deployment: Option<(Region, Environment)>,
+) -> Client {
     let config = server
         .mock_async(|when, then| {
             when.method(GET).path("/openapi/config");
@@ -31,15 +34,11 @@ async fn fixture_client_with_region(server: &MockServer, region: Option<Region>)
         .await;
     let client = Client::builder(
         Credentials::new("fixture-app-key", "fixture-app-secret").expect("fixture credentials"),
-        region
+        deployment
             .map_or_else(
                 || Endpoints::custom(&server.base_url()),
-                |region| {
-                    Endpoints::custom_for_region(
-                        region,
-                        Environment::Production,
-                        &server.base_url(),
-                    )
+                |(region, environment)| {
+                    Endpoints::custom_for_region(region, environment, &server.base_url())
                 },
             )
             .expect("fixture endpoints"),
@@ -117,7 +116,8 @@ async fn regional_account_routes_retain_documented_fields_and_us_instrument_filt
         (Region::Eu, "US_MARGIN", "INDIVIDUAL_US_OPTION", "EUR"),
     ] {
         let server = MockServer::start_async().await;
-        let client = fixture_client_with_region(&server, Some(region)).await;
+        let client =
+            fixture_client_for_deployment(&server, Some((region, Environment::Production))).await;
         let list = server
             .mock_async(|when, then| {
                 when.method(GET)
@@ -311,6 +311,140 @@ async fn instrument_directory_filter_does_not_invent_symbols_or_next_page() {
     assert_eq!(page.data[0].sub_category, Some(InstrumentSubCategory::Etf));
     assert_eq!(page.data[0].status, None);
     mock.assert_async().await;
+}
+
+#[tokio::test]
+async fn regional_test_accounts_preserve_mrgn_and_the_reported_class() {
+    for (region, class, expected) in [
+        (Region::Au, "INDIVIDUAL_MRGN", AccountClass::IndividualMrgn),
+        (Region::Sg, "INDIVIDUAL_MRGN", AccountClass::IndividualMrgn),
+        (
+            Region::Hk,
+            "INSTITUTIONAL_MRGN",
+            AccountClass::InstitutionalMrgn,
+        ),
+    ] {
+        let server = MockServer::start_async().await;
+        let client =
+            fixture_client_for_deployment(&server, Some((region, Environment::Test))).await;
+        let list = server
+            .mock_async(|when, then| {
+                when.method(GET).path("/trading/accounts/list");
+                then.status(200).json_body(json!([{
+                    "account_class":class,
+                    "account_id":"fixture-account",
+                    "account_number":"SYNTH-001",
+                    "account_type":"MRGN",
+                    "user_id":"00042"
+                }]));
+            })
+            .await;
+        let rows = client.account_list().await.expect("test account list");
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.account_id.as_str(), "fixture-account");
+        assert_eq!(row.account_type, Some(AccountType::Mrgn));
+        assert_eq!(row.account_class, Some(expected));
+        list.assert_async().await;
+    }
+}
+
+async fn read_balance(
+    region: Region,
+    environment: Environment,
+    body: &serde_json::Value,
+) -> Result<AccountBalanceDetails, Error> {
+    let server = MockServer::start_async().await;
+    let client = fixture_client_for_deployment(&server, Some((region, environment))).await;
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/assets/balances/get")
+                .query_param("account_id", account().as_str());
+            then.status(200).json_body_obj(body);
+        })
+        .await;
+    let result = client.account_balance(&account()).await;
+    mock.assert_async().await;
+    result.map(|response| response.balance)
+}
+
+fn hk_test_balance() -> serde_json::Value {
+    json!({
+        "total_asset_currency":"HKD","total_cash_balance":"-68859.77",
+        "total_market_value":"0.00","total_unrealized_profit_loss":"0.00","init_margin":"0.00",
+        "account_currency_assets":[{
+            "currency":"USD","cash_balance":"-8817.68","market_value":"0.00",
+            "unrealized_profit_loss":"0.00","buying_power":"0.00",
+            "settled_cash":"-8817.68","unsettled_cash":"0.00","interests_unpaid":"-32.58",
+            "available_withdrawal":"0.00","held_amount":"0.00","frozen_amount":"32.58","init_margin":"0.00"
+        }]
+    })
+}
+
+fn br_test_balance() -> serde_json::Value {
+    json!({
+        "total_asset_currency":"USD","total_cash_balance":"2000030.49",
+        "total_market_value":"47.67","total_unrealized_profit_loss":"-1.64",
+        "total_net_liquidation_value":"2000078.16","total_day_profit_loss":"0.00",
+        "maintenance_margin":"18.57","open_margin_calls":[],
+        "account_currency_assets":[{
+            "currency":"USD","cash_balance":"2000030.49","market_value":"47.67",
+            "unrealized_profit_loss":"-1.64","net_liquidation_value":"2000078.16",
+            "day_profit_loss":"0.00","option_buying_power":"2000047.68",
+            "day_buying_power":"8000238.38","overnight_buying_power":"4000095.35",
+            "night_trading_buying_power":"2000030.49"
+        }]
+    })
+}
+
+#[tokio::test]
+async fn hk_test_balance_keeps_cash_without_net_liquidation() {
+    let balance = read_balance(Region::Hk, Environment::Test, &hk_test_balance())
+        .await
+        .expect("HK test balance");
+    assert_eq!(balance.total_net_liquidation_value, None);
+    assert_eq!(balance.total_asset_currency.as_str(), "HKD");
+    assert_eq!(balance.total_cash_balance, decimal("-68859.77"));
+    let usd = &balance.account_currency_assets[0];
+    assert_eq!(usd.currency.as_str(), "USD");
+    assert_eq!(usd.cash_balance, decimal("-8817.68"));
+    assert_eq!(usd.interests_unpaid, Some(decimal("-32.58")));
+    assert_eq!(usd.buying_power, Some(Decimal::ZERO));
+}
+
+#[tokio::test]
+async fn br_test_balance_keeps_distinct_session_buying_power_without_a_general_value() {
+    let balance = read_balance(Region::Br, Environment::Test, &br_test_balance())
+        .await
+        .expect("BR test balance");
+    assert_eq!(
+        balance.total_net_liquidation_value,
+        Some(decimal("2000078.16"))
+    );
+    let assets = &balance.account_currency_assets[0];
+    assert_eq!(assets.buying_power, None);
+    assert_eq!(assets.day_buying_power, Some(decimal("8000238.38")));
+    assert_eq!(assets.overnight_buying_power, Some(decimal("4000095.35")));
+    assert_eq!(
+        assets.night_trading_buying_power,
+        Some(decimal("2000030.49"))
+    );
+}
+
+#[tokio::test]
+async fn production_balances_require_the_regional_fields_omitted_by_test_accounts() {
+    for (region, body, missing) in [
+        (Region::Hk, hk_test_balance(), "total_net_liquidation_value"),
+        (Region::Br, br_test_balance(), "buying_power"),
+    ] {
+        assert!(matches!(
+            read_balance(region, Environment::Production, &body).await,
+            Err(Error::HttpDecode { status: 200, source, .. }) if matches!(
+                *source, Error::Decode { failure: DecodeFailure::MissingField(field), .. } if field == missing
+            )
+        ));
+    }
 }
 
 #[tokio::test]

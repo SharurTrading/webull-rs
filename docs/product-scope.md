@@ -67,18 +67,18 @@ lists `events-api.sandbox.webull.com` while its SDK table lists a legacy UAT
 host. The event-specific reference governs the built-in BR test selection.
 The MX event reference lists production only; its
 [SDK environment table](https://developer.webull.com.mx/apis/docs/sdk.md)
-explicitly documents the UAT trade-event host shown above. These non-AU
-endpoints have synthetic verification and require regional credentials for
-live confirmation, tracked in [issue #6](https://github.com/SharurTrading/webull-rs/issues/6).
+explicitly documents the UAT trade-event host shown above. The BR and MX
+test hosts refused subscriptions during the [demo checks](trading-orders.md#demo-verification).
+Regional verification is tracked in [issue #6](https://github.com/SharurTrading/webull-rs/issues/6).
 Explicit endpoint constructors permit trusted deployment
 overrides without changing the selected regional dialect.
 
 ## Current implementation status
 
 The regional product contracts are verified with synthetic loopback fixtures.
-Live read-only verification has been performed in AU. Live execution
-verification is deferred to the operator's demo account. Remaining live
-verification is tracked in
+The [demo checks](trading-orders.md#demo-verification) cover 11 regional
+account directories and an AU paper order lifecycle. Remaining AU verification
+is tracked in
 [issue #3](https://github.com/SharurTrading/webull-rs/issues/3).
 
 | Area | Current status |
@@ -88,8 +88,8 @@ verification is tracked in
 | Endpoint selection (`Region`/`Environment`) and regional rate defaults | Implemented across all twelve documented regions and both environments, with explicit custom deployment overrides |
 | Rate admission, exit reserve, and rate config | Implemented |
 | Stock instruments, account list, balance, and positions | Typed bindings and regional contract tests |
-| Preview, place, replace, cancel, order history, open orders, order detail | Typed bindings and all-region synthetic execution contracts; live execution deferred |
-| Trade events gRPC and SSE | Typed server-stream bindings and regional HTTP/2 tests; live execution deferred |
+| Preview, place, replace, cancel, order history, open orders, order detail | All-region contract tests, previews in nine test deployments and AU paper orders |
+| Trade events gRPC and SSE | Regional HTTP/2 tests, eight gRPC test subscriptions, HK SSE subscription and AU gRPC order events |
 | Tick, snapshot, depth quotes, historical bars single and batch | Typed bindings, regional contract tests and successful AU live reads |
 | Footprint | Typed binding and regional contract tests; AU probe reported missing entitlement |
 | MQTT subscribe/unsubscribe and streaming event models | Secure WebSocket transport, regional endpoint and protocol tests, AU live quote/snapshot/tick delivery and successful cleanup |
@@ -98,6 +98,18 @@ Product scope declarations in this document do not extend implementation or
 permission evidence. See the route-specific contract documents for semantics and
 verification. On 2026-12-18 the read-only AU probe observed all three
 subscribed streaming event types. The Footprint permission was unavailable.
+
+On 2026-12-28 UTC, the [regional demo checks](trading-orders.md#demo-verification)
+returned snapshots, ticks, quotes, single and batch historical bars on every
+tested deployment except MY, which returned HTTP 403. All 11 returned HTTP 403
+for Footprint with `MARKET_DATA_NOT_SUBSCRIBED`. No permission was purchased.
+
+| Market stream test hosts | Observed result |
+| --- | --- |
+| AU, SG, UK, BR, MX, ZA | Subscribe returned HTTP 403 with uncertain remote state |
+| MY | Subscribe returned HTTP 503 with uncertain remote state |
+| HK, JP, TH | WebSocket handshake failed, transport lost and MQTT code 104 respectively |
+| EU | Subscribed and cleaned up, no data within nine seconds |
 
 ## Trading API (AU)
 
