@@ -111,11 +111,49 @@ opaque_identity!(
     "leg_id"
 );
 opaque_identity!(
+    /// Provider identity of an item within one account position.
+    PositionItemId,
+    "item_id"
+);
+opaque_identity!(
     /// Opaque continuation key emitted by instrument profile pagination.
     /// Pass it back unchanged when requesting the next page.
     InstrumentPaginationKey,
     "pagination_key"
 );
+
+/// Read-only holding symbol. Bond symbols can contain internal ASCII spaces.
+///
+/// The account reader checks the instrument type before returning such a symbol.
+/// A position symbol is never a stock request filter.
+#[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd)]
+#[serde(try_from = "String")]
+pub struct PositionSymbol(String);
+
+impl PositionSymbol {
+    /// Returns the exact provider spelling, including repeated internal spaces.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for PositionSymbol {
+    type Error = AccountRequestError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value.is_empty()
+            || value.starts_with(' ')
+            || value.ends_with(' ')
+            || !value
+                .bytes()
+                .all(|byte| byte == b' ' || crate::market_data::StockSymbol::valid_byte(byte))
+        {
+            return Err(AccountRequestError::Identity { field: "symbol" });
+        }
+        Ok(Self(value))
+    }
+}
 
 /// Exact currency code returned by the provider. AU schema examples list USD;
 /// any other well-formed code remains its own currency and does not establish

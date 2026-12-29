@@ -107,14 +107,14 @@ impl StockSymbol {
     /// a non-ASCII graphic character, or a comma/JSON list delimiter.
     pub fn new(input: impl AsRef<str>) -> Result<Self, MarketDataRequestError> {
         let input = input.as_ref();
-        if input.is_empty()
-            || !input.bytes().all(|byte| {
-                byte.is_ascii_graphic() && !matches!(byte, b',' | b'[' | b']' | b'"' | b'\\')
-            })
-        {
+        if input.is_empty() || !input.bytes().all(Self::valid_byte) {
             return Err(MarketDataRequestError::Symbol);
         }
         Ok(Self(input.to_owned()))
+    }
+
+    pub(crate) const fn valid_byte(byte: u8) -> bool {
+        byte.is_ascii_graphic() && !matches!(byte, b',' | b'[' | b']' | b'"' | b'\\')
     }
 
     /// Returns the exact symbol spelling.

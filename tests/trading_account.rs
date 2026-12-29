@@ -13,8 +13,8 @@ use webull_client::{
     market_data::{StockCategory, StockSymbol},
     trading_account::{
         AccountBalanceDetails, AccountClass, AccountId, AccountPosition, AccountRequestError,
-        AccountType, InstrumentPaginationKey, InstrumentStatus, InstrumentSubCategory,
-        StockInstrumentRequest,
+        AccountType, InstrumentPaginationKey, InstrumentStatus, InstrumentSubCategory, PositionId,
+        PositionInstrumentType, StockInstrumentRequest,
     },
 };
 
@@ -70,6 +70,184 @@ fn instrument(symbol: &str, id: &str) -> serde_json::Value {
         "maintenance_margin_short":"0.7", "easy_to_borrow":false,
         "lot_size":"1", "currency":"USD", "sub_category":"COMMON_STOCK"
     })
+}
+
+async fn read_positions(
+    region: Region,
+    rows: serde_json::Value,
+) -> Result<webull_client::trading_account::AccountPositions, Error> {
+    let server = MockServer::start_async().await;
+    let client = fixture_client_for_deployment(&server, Some((region, Environment::Test))).await;
+    let positions = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/assets/positions/list")
+                .header("x-version", "v3")
+                .header_exists("x-signature")
+                .query_param("account_id", account().as_str());
+            then.json_body(rows);
+        })
+        .await;
+    let result = client.account_positions(&account()).await;
+    positions.assert_async().await;
+    result
+}
+
+fn jp_equity() -> serde_json::Value {
+    json!({
+        "currency":"USD","symbol":"ZZZA","instrument_type":"EQUITY",
+        "quantity":"14.0000000000","available_quantity":"0E-10","cost_price":"1.46",
+        "last_price":"1.46","market_value":"20.44","unrealized_profit_loss":"0.00",
+        "base_currency":"JPY","base_currency_market_value":"3267.00","fx_rate":"159.83",
+        "exchange_code":"NYSE","instrument_id":"fixture-equity","account_tax_type":"GENERAL"
+    })
+}
+
+fn jp_bond() -> serde_json::Value {
+    json!({
+        "currency":"USD","symbol":"SIM   BOND01","instrument_type":"BOND",
+        "position_id":"fixture-bond","quantity":"123.0000000000","cost_price":"124.71",
+        "last_price":"72.90","market_value":"89.67","unrealized_profit_loss":"-63.72",
+        "base_currency":"JPY","base_currency_market_value":"14334.00","fx_rate":"159.85000",
+        "items":[{
+            "item_id":"fixture-item","instrument_id":"1234","symbol":"SIM   BOND01",
+            "symbol_name":"Example bond","exchange_code":"BOND","side":"BUY",
+            "quantity":"123.0000000000","available_quantity":"123","account_tax_type":"GENERAL",
+            "cost_price":"124.71","market_value":"89.67","option_exercise_price":"0E-10",
+            "option_contract_multiplier":"0.0100000000","option_contract_deliverable":"0.0100000000"
+        }]
+    })
+}
+
+#[tokio::test]
+async fn jp_available_quantity_preserves_exact_scientific_text() {
+    let zero = jp_equity();
+    let mut small = jp_equity();
+    small["instrument_id"] = json!("another-equity");
+    small["available_quantity"] = json!("1.25e-6");
+    let result = read_positions(Region::Jp, json!([zero, small]))
+        .await
+        .expect("JP equity positions");
+    let [zero, small] = result.positions.as_slice() else {
+        panic!("expected two positions");
+    };
+    assert_eq!(zero.available_quantity, Some(Decimal::ZERO));
+    assert_eq!(zero.quantity, decimal("14"));
+    assert_eq!(small.available_quantity, Some(decimal("0.00000125")));
+}
+
+#[tokio::test]
+async fn jp_mixed_bond_and_equity_positions_keep_distinct_identities() {
+    let mut equity = jp_equity();
+    equity["available_quantity"] = json!("14");
+    let result = read_positions(Region::Jp, json!([equity, jp_bond()]))
+        .await
+        .expect("JP mixed inventory");
+    let [equity, bond] = result.positions.as_slice() else {
+        panic!("expected both positions");
+    };
+    assert_eq!(equity.available_quantity, Some(decimal("14")));
+    assert!(equity.position_id.is_none());
+    assert_eq!(
+        bond.position_id.as_ref().map(PositionId::as_str),
+        Some("fixture-bond")
+    );
+    assert_eq!(bond.quantity, decimal("123"));
+    assert_eq!(bond.instrument_type, PositionInstrumentType::Bond);
+    assert_eq!(bond.symbol.as_str(), "SIM   BOND01");
+    assert_eq!(bond.market_value, Some(decimal("89.67")));
+    assert_eq!(bond.base_currency_market_value, Some(decimal("14334")));
+    assert_eq!(bond.unrealized_profit_loss, decimal("-63.72"));
+    assert_eq!(bond.instrument_id, None);
+    assert_eq!(bond.available_quantity, None);
+    assert_eq!(bond.exchange_code, None);
+    let Some([item]) = bond.items.as_deref() else {
+        panic!("expected the item inside its bond position");
+    };
+    assert_eq!(item.item_id.as_str(), "fixture-item");
+    assert_eq!(item.instrument_id.as_str(), "1234");
+    assert_eq!(item.symbol.as_str(), "SIM   BOND01");
+    assert_eq!(item.available_quantity, decimal("123"));
+    assert_eq!(item.option_exercise_price, Some(Decimal::ZERO));
+    assert_eq!(item.option_contract_multiplier, Some(decimal("0.01")));
+}
+
+#[tokio::test]
+async fn jp_positions_keep_product_specific_validation() {
+    for field in ["exchange_code", "instrument_id", "available_quantity"] {
+        let mut row = jp_equity();
+        row["available_quantity"] = json!("14");
+        row[field] = json!(null);
+        assert!(matches!(
+            read_positions(Region::Jp, json!([row])).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+    }
+    let mut equity = jp_equity();
+    equity["symbol"] = json!("SIM   BOND01");
+    let mut bond = jp_bond();
+    bond["position_id"] = json!(null);
+    let mut malformed = jp_bond();
+    malformed["items"][0]["quantity"] = json!(123);
+    let mut whitespace = jp_bond();
+    whitespace["symbol"] = json!("SIM\tBOND");
+    for row in [equity, bond, malformed, whitespace] {
+        assert!(matches!(
+            read_positions(Region::Jp, json!([row])).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+    }
+    assert!(StockSymbol::new("SIM   BOND01").is_err());
+    assert!(matches!(
+        read_positions(Region::Jp, json!([jp_bond(), jp_bond()])).await,
+        Err(Error::HttpDecode { status: 200, .. })
+    ));
+}
+
+#[tokio::test]
+async fn passive_bond_rows_obey_the_existing_regional_position_contract() {
+    let mut row = jp_bond();
+    row.as_object_mut().expect("holding").remove("fx_rate");
+    for region in [
+        Region::Us,
+        Region::Hk,
+        Region::Sg,
+        Region::Th,
+        Region::My,
+        Region::Uk,
+        Region::Br,
+        Region::Mx,
+        Region::Eu,
+    ] {
+        let positions = read_positions(region, json!([row]))
+            .await
+            .expect("passive bond position");
+        assert_eq!(
+            positions.positions[0].instrument_type,
+            PositionInstrumentType::Bond
+        );
+    }
+    for region in [Region::Jp, Region::Au, Region::Za] {
+        assert!(matches!(
+            read_positions(region, json!([row])).await,
+            Err(Error::HttpDecode { status: 200, .. })
+        ));
+    }
+}
+
+#[test]
+fn jp_available_quantity_rejects_inexact_and_unquoted_values() {
+    for invalid in [
+        json!(0),
+        json!(1.25e-6),
+        json!("1E-29"),
+        json!("1e99"),
+        json!("3E"),
+    ] {
+        let mut row = jp_equity();
+        row["available_quantity"] = invalid;
+        assert!(serde_json::from_value::<AccountPosition>(row).is_err());
+    }
 }
 
 #[test]

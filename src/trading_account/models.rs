@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::{
-    AccountId, AccountNumber, CurrencyCode, InstrumentPaginationKey, PositionId, PositionLegId,
-    UserId,
+    AccountId, AccountNumber, CurrencyCode, InstrumentPaginationKey, PositionId, PositionItemId,
+    PositionLegId, PositionSymbol, UserId,
 };
 
 /// Provider tradable-status values published for stock instrument queries.
@@ -445,6 +445,9 @@ pub enum PositionInstrumentType {
     /// Equity instrument (`EQUITY`); this code does not identify the market.
     #[serde(rename = "EQUITY")]
     Equity,
+    /// Bond holding. No trading capability is implied.
+    #[serde(rename = "BOND")]
+    Bond,
     /// Option holding; no option trading capability implied.
     #[serde(rename = "OPTION")]
     Option,
@@ -481,8 +484,8 @@ pub struct AccountPosition {
     /// Reported position quantity with no implicit side or rounding.
     #[serde(deserialize_with = "wire::decimal")]
     pub quantity: Decimal,
-    /// Provider symbol.
-    pub symbol: StockSymbol,
+    /// Exact response symbol, including internal spaces on bonds.
+    pub symbol: PositionSymbol,
     /// Provider instrument type.
     pub instrument_type: PositionInstrumentType,
     /// Last reported price.
@@ -500,8 +503,8 @@ pub struct AccountPosition {
     /// Reported unrealized profit or loss.
     #[serde(deserialize_with = "wire::decimal")]
     pub unrealized_profit_loss: Decimal,
-    /// Available quantity for trading in Japan.
-    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    /// Available quantity when reported, including scientific decimal text in Japan.
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
     pub available_quantity: Option<Decimal>,
     /// Market value in the original traded currency.
     #[serde(default, deserialize_with = "wire::optional_decimal")]
@@ -529,6 +532,50 @@ pub struct AccountPosition {
     /// Provider leg evidence as returned by the account route, in source order.
     #[serde(default, deserialize_with = "wire::optional_objects")]
     pub legs: Option<Vec<PositionLeg>>,
+    /// Item-level evidence within a holding. Items are not additional positions.
+    #[serde(default, deserialize_with = "wire::optional_objects")]
+    pub items: Option<Vec<PositionItem>>,
+}
+
+/// An item within a reported position, preserving its own instrument and tax evidence.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct PositionItem {
+    /// Identity within the parent position.
+    pub item_id: PositionItemId,
+    /// Provider instrument identifier.
+    pub instrument_id: InstrumentId,
+    /// Exact item symbol.
+    pub symbol: PositionSymbol,
+    /// Full security name, when reported.
+    pub symbol_name: Option<String>,
+    /// Exchange as reported on this item.
+    pub exchange_code: String,
+    /// Japan account tax classification for this item.
+    pub account_tax_type: Option<AccountTaxType>,
+    /// Provider-reported side code.
+    pub side: String,
+    /// Quantity as reported on the item.
+    #[serde(deserialize_with = "wire::decimal")]
+    pub quantity: Decimal,
+    /// Available quantity, including exact scientific decimal text.
+    #[serde(deserialize_with = "wire::scientific_decimal")]
+    pub available_quantity: Decimal,
+    /// Cost price as reported on the item.
+    #[serde(deserialize_with = "wire::decimal")]
+    pub cost_price: Decimal,
+    /// Market value in the holding currency.
+    #[serde(deserialize_with = "wire::decimal")]
+    pub market_value: Decimal,
+    /// Provider exercise price field. Its presence does not identify an option.
+    #[serde(default, deserialize_with = "wire::optional_scientific_decimal")]
+    pub option_exercise_price: Option<Decimal>,
+    /// Reported contract multiplier, without inferring a pricing model.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub option_contract_multiplier: Option<Decimal>,
+    /// Deliverable quantity reported by the provider.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub option_contract_deliverable: Option<Decimal>,
 }
 
 /// Japan account tax classification, also required when submitting US equity orders there.
