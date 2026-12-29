@@ -2357,7 +2357,7 @@ mod tests {
         assert!(limiter.try_acquire(RateLimitKind::Auth).is_ok());
         let deadline = deadline_after(60);
         let mut first = Box::pin(limiter.acquire_until(RateLimitKind::Auth, deadline));
-        let mut second = Box::pin(limiter.acquire_until(RateLimitKind::Auth, deadline));
+        let mut second = std::pin::pin!(limiter.acquire_until(RateLimitKind::Auth, deadline));
         assert!(matches!(futures_util::poll!(first.as_mut()), Poll::Pending));
         assert!(matches!(
             futures_util::poll!(second.as_mut()),
