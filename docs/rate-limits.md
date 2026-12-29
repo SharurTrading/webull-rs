@@ -37,7 +37,7 @@ markets, order types, endpoints, permissions and event channels.
 | `RateLimitKind::AccountPositions` | Account positions | 10/30s AU production. |
 | `RateLimitKind::OrderPreview` | Order preview | 15/1s AU production. |
 | `RateLimitKind::OrderMutation` | Order place, replace, and cancel requests | Reserved exit capacity shares this budget. |
-| `RateLimitKind::OrderQuery` | Order history, open orders, and order detail requests | Shared conservative AU order-query budget. |
+| `RateLimitKind::OrderQuery` | Order history, open orders, order detail and [HK execution history](trading-orders.md#hong-kong-execution-history) | Each page shares the regional order-query budget. |
 | `RateLimitKind::Auth` | Token create and check requests | The client also admits its config request under `Auth`; see below. |
 
 The [AU market-data FAQ](https://developer.webull.com.au/apis/docs/market-data-api/faq.md)

@@ -12,11 +12,12 @@ normal orders for stocks and ETFs on the US market. The AU product family is
 the coverage ceiling, and all 12 regional trading API references expose the
 same seven order paths and four in-scope order kinds for US equities. The
 `trading_orders` module binds those operations across regional deployments.
+HK also documents a [separate execution history](#hong-kong-execution-history).
 This is provider-native transport
 and evidence. Trading policy, order intent, positions, and reconciliation belong
 to the consuming platform. Scope and wire evidence were checked on 2026-12-18.
 
-| AU reference | Method and relative path | Client method | Admission |
+| Regional reference | Method and relative path | Client method | Admission |
 | --- | --- | --- | --- |
 | [Preview][preview] | `POST /trading/orders/preview` | `preview_order` | Order preview |
 | [Place][place] | `POST /trading/orders/place` | `place_order`, `place_order_if` | Order mutation, caller chooses ordinary or exit |
@@ -25,6 +26,7 @@ to the consuming platform. Scope and wire evidence were checked on 2026-12-18.
 | [History][history] | `GET /trading/orders/historical-orders/list` | `order_history` | Order query |
 | [Open][open] | `GET /trading/orders/open-orders/list` | `open_orders` | Order query |
 | [Detail][detail] | `GET /trading/orders/get` | `order_detail` | Order query |
+| [HK executions][hk-executions] | `GET /trading/orders/executions/list` | `order_executions` | Order query |
 
 Current AU references default the version header to `v3`. The signed transport
 uses the same compact JSON bytes for the body hash and the transmitted body.
@@ -243,10 +245,49 @@ produce typed decode errors; order detail remains strict. TH history reported
 a `SLAVE` child group, preserved as `ListedComboType::Child` outside the normal
 equity order path.
 
+## Hong Kong execution history
+
+`Client::order_executions` signs a v3 [HK execution query][hk-executions] for
+one explicit account. Other deployments refuse the read before rate admission.
+Use `OrderExecutionsRequest::builder(account_id)` to select the filters.
+
+| Filters | Records requested |
+| --- | --- |
+| Account only | From the start of the UTC date seven days ago through the end of today in UTC |
+| `client_order_id` only | All available reports for that order |
+| `date_range(start, end)` | Both UTC dates inclusive, sent as `start_date` and `end_date` in `YYYY-MM-DD` form |
+| Both | Reports for that order within the inclusive dates |
+
+Each call returns one page in source order. Pass its opaque `pagination_key`
+unchanged to the next request with the same account and filters. The endpoint
+lists no `last_execution_id` request parameter. Each row retains its own
+`execution_id`, `order_id` and `client_order_id`. The client rejects a page
+if a required field is missing, a row contradicts an explicit filter, or a
+timestamp does not match the UTC millisecond format.
+
+| Evidence | Interpretation |
+| --- | --- |
+| `status` | Order state at the reported time |
+| `execution_type` | Action including `FILL`, `PARTIAL_FILL`, `CANCELED` or `EXPIRED` |
+| `filled_quantity`, `filled_price` | Quantity and average price for this execution |
+| `total_filled_qty`, `leaves_qty` | Cumulative quantity filled and quantity remaining |
+| `total_quantity`, `limit_price` | Order size and limit price when supplied |
+
+All financial fields are optional exact decimal strings. An empty limit price
+is absent. Unknown status, execution type and order type codes remain separate
+provider evidence. Historical order types grant no submission capability.
+
+> [!IMPORTANT]
+> Execution reports include actions without a trade. The response supplies
+> neither fees nor currency, and pagination alone cannot establish complete
+> trade-event replay.
+
 ## Verification
 
-`tests/trading_orders.rs` contains only synthetic loopback cases for every
-listed route across all 12 regional deployments, and `tests/trading_account.rs`
+`tests/order_executions.rs` uses synthetic HK pages to check signatures,
+filters, cursors, query admission, expiration and malformed records.
+`tests/trading_orders.rs` contains synthetic loopback cases for the seven
+shared order routes across all 12 regional deployments, and `tests/trading_account.rs`
 pins the shared instrument/account routes and regional evidence. These exercise all four order kinds, fractional quantity and
 cash amount bodies, session and identity evidence, price and amount constraints,
 reservation admission, unknown and definitive failure codes, partial and
@@ -290,6 +331,10 @@ REST order details do not establish individual execution identities or replay
 coverage. Remaining checks are tracked in [issue #3](https://github.com/SharurTrading/webull-rs/issues/3)
 and [issue #6](https://github.com/SharurTrading/webull-rs/issues/6).
 
+A separate read-only HK sandbox check decoded six execution pages across three
+demo accounts, including one empty page. The 344 reports included 149 fills
+or partial fills. None reported `EXPIRED`, which has synthetic coverage only.
+
 [overview]: https://developer.webull.com.au/apis/docs/trade-api/overview.md
 [au-accounts]: https://developer.webull.com.au/apis/docs/reference/account-list/
 [stock]: https://developer.webull.com.au/apis/docs/trade-api/stock.md
@@ -300,6 +345,7 @@ and [issue #6](https://github.com/SharurTrading/webull-rs/issues/6).
 [history]: https://developer.webull.com.au/apis/docs/reference/order-history.md
 [open]: https://developer.webull.com.au/apis/docs/reference/order-open.md
 [detail]: https://developer.webull.com.au/apis/docs/reference/order-detail.md
+[hk-executions]: https://developer.webull.hk/apis/docs/reference/order-execution.md
 [changelog]: https://developer.webull.com.au/apis/docs/changelog.md
 [sdk-place]: https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/trade/request/v3/place_order_request.py#L34-L56
 [au-overview]: https://developer.webull.com.au/apis/docs/trade-api/overview.md

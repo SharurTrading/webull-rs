@@ -6,15 +6,20 @@
 //! The client preserves provider identifiers, results, and uncertainty. The
 //! caller owns order intent, accounting, position state, and reconciliation.
 
+mod executions;
 mod identity;
 mod models;
 mod mutation;
 mod requests;
 mod rest;
 
+pub use executions::{
+    ExecutionOrderType, ExecutionStatus, ExecutionType, OrderExecution, OrderExecutionPage,
+    OrderExecutionsRequest, OrderExecutionsRequestBuilder,
+};
 pub use identity::{
-    ClientOrderId, ComboOrderId, OrderCashAmount, OrderId, OrderPaginationKey, OrderPrice,
-    OrderQuantity, OrderRequestError, TradeId,
+    ClientOrderId, ComboOrderId, ExecutionId, OrderCashAmount, OrderId, OrderPaginationKey,
+    OrderPrice, OrderQuantity, OrderRequestError, TradeId,
 };
 pub use models::{
     Commission, DetailedOrder, EntrustType, Fee, ListedComboType, ListedOrder, OrderComboType,
