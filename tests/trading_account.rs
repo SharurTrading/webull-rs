@@ -12,8 +12,9 @@ use webull_client::{
     RateLimitConfig, RateLimitKind, RateLimiter, Region,
     market_data::{StockCategory, StockSymbol},
     trading_account::{
-        AccountBalanceDetails, AccountClass, AccountId, AccountRequestError, AccountType,
-        InstrumentPaginationKey, InstrumentStatus, InstrumentSubCategory, StockInstrumentRequest,
+        AccountBalanceDetails, AccountClass, AccountId, AccountPosition, AccountRequestError,
+        AccountType, InstrumentPaginationKey, InstrumentStatus, InstrumentSubCategory,
+        StockInstrumentRequest,
     },
 };
 
@@ -72,6 +73,78 @@ fn instrument(symbol: &str, id: &str) -> serde_json::Value {
 }
 
 #[test]
+fn optional_position_costs_require_exact_decimal_text() {
+    for field in ["total_cost", "cost_price_with_fees"] {
+        for invalid in [
+            json!(12),
+            json!("bad"),
+            json!("0.00000000000000000000000000001"),
+        ] {
+            let row = json!({
+                "position_id":"fixture-1","currency":"USD","symbol":"AAPL","instrument_type":"EQUITY",
+                "quantity":"1","last_price":"337.59","cost_price":"343.57","unrealized_profit_loss":"-5.98",
+                (field):invalid
+            });
+            assert!(
+                serde_json::from_value::<AccountPosition>(row).is_err(),
+                "{field}: {invalid}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn au_positions_preserve_independently_reported_costs() {
+    let server = MockServer::start_async().await;
+    let client =
+        fixture_client_for_deployment(&server, Some((Region::Au, Environment::Test))).await;
+    let positions = server
+        .mock_async(|when, then| {
+            when.method(GET)
+                .path("/trading/assets/positions/list")
+                .header("x-version", "v3")
+                .header_exists("x-signature")
+                .query_param("account_id", account().as_str());
+            then.json_body(json!([
+                {
+                    "position_id":"fixture-1","currency":"USD","symbol":"AAPL","instrument_type":"EQUITY",
+                    "quantity":"1.0000000000","cost_price":"343.57","cost_price_with_fees":"343.57",
+                    "total_cost":"343.57","last_price":"337.59","unrealized_profit_loss":"-5.98"
+                },
+                {
+                    "position_id":"fixture-2","currency":"USD","symbol":"ZZZA","instrument_type":"EQUITY",
+                    "quantity":"2","cost_price":"10","cost_price_with_fees":"10.000000000000000003",
+                    "last_price":"11","unrealized_profit_loss":"2"
+                },
+                {
+                    "position_id":"fixture-3","currency":"USD","symbol":"ZZZB","instrument_type":"EQUITY",
+                    "quantity":"3","cost_price":"10","total_cost":"30.000000000000000009",
+                    "last_price":"11","unrealized_profit_loss":"3"
+                }
+            ]));
+        })
+        .await;
+    let result = client
+        .account_positions(&account())
+        .await
+        .expect("AU positions");
+    positions.assert_async().await;
+    let [both, with_fees, total] = result.positions.as_slice() else {
+        panic!("expected three positions");
+    };
+    assert_eq!(both.total_cost, Some(decimal("343.57")));
+    assert_eq!(both.cost_price_with_fees, Some(decimal("343.57")));
+    assert_eq!(with_fees.cost_price, decimal("10"));
+    assert_eq!(
+        with_fees.cost_price_with_fees,
+        Some(decimal("10.000000000000000003"))
+    );
+    assert_eq!(with_fees.total_cost, None);
+    assert_eq!(total.total_cost, Some(decimal("30.000000000000000009")));
+    assert_eq!(total.cost_price_with_fees, None);
+}
+
+#[test]
 fn documented_regional_account_classification_and_optional_position_identity_decode() {
     let account = serde_json::from_value::<webull_client::trading_account::Account>(json!({
         "account_id":"fixture-us-account",
@@ -82,16 +155,17 @@ fn documented_regional_account_classification_and_optional_position_identity_dec
     .expect("documented US account class");
     assert_eq!(account.account_id.as_str(), "fixture-us-account");
     assert_eq!(account.account_class, Some(AccountClass::IndividualMargin));
-    let position =
-        serde_json::from_value::<webull_client::trading_account::AccountPosition>(json!({
-            "currency":"JPY","quantity":"1","symbol":"AAPL","instrument_type":"EQUITY",
-            "last_price":"120.0","cost_price":"121.0","unrealized_profit_loss":"-1",
-            "available_quantity":"1","market_value":"120","exchange_code":"NSQ",
-            "instrument_id":"913256135","base_currency":"JPY","fx_rate":"1",
-            "base_currency_market_value":"120","account_tax_type":"GENERAL"
-        }))
-        .expect("documented JP position without position_id");
+    let position = serde_json::from_value::<AccountPosition>(json!({
+        "currency":"JPY","quantity":"1","symbol":"AAPL","instrument_type":"EQUITY",
+        "last_price":"120.0","cost_price":"121.0","unrealized_profit_loss":"-1",
+        "available_quantity":"1","market_value":"120","exchange_code":"NSQ",
+        "instrument_id":"913256135","base_currency":"JPY","fx_rate":"1",
+        "base_currency_market_value":"120","account_tax_type":"GENERAL"
+    }))
+    .expect("documented JP position without position_id");
     assert_eq!(position.quantity, decimal("1"));
+    assert_eq!(position.total_cost, None);
+    assert_eq!(position.cost_price_with_fees, None);
     assert!(position.position_id.is_none());
 }
 

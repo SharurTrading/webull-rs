@@ -491,6 +491,12 @@ pub struct AccountPosition {
     /// Reported position cost price.
     #[serde(deserialize_with = "wire::decimal")]
     pub cost_price: Decimal,
+    /// Cost price with fees, when reported. The provider does not itemize fees here.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub cost_price_with_fees: Option<Decimal>,
+    /// Total cost as reported, without deriving a lot basis or matching method.
+    #[serde(default, deserialize_with = "wire::optional_decimal")]
+    pub total_cost: Option<Decimal>,
     /// Reported unrealized profit or loss.
     #[serde(deserialize_with = "wire::decimal")]
     pub unrealized_profit_loss: Decimal,

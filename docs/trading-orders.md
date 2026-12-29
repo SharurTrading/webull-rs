@@ -87,6 +87,13 @@ labels, classes and type spellings, including accounts outside the equity
 trading scope. Account positions preserve reported instrument types and
 read-only leg evidence; this does not enable orders for those products.
 
+The [AU position reference][au-position] lists `cost_price`. AU Test also
+returned `cost_price_with_fees` and `total_cost` on US equity positions.
+`AccountPosition` preserves each additional value independently as an exact
+`Decimal` when supplied and leaves missing values as `None`. The client does
+not derive one cost from another or infer fees, lot matching or realized
+profit and loss from these figures.
+
 US [balance][us-balance] permits absence of buying power and requires aggregate
 net liquidation and day profit/loss evidence. HK [balance][hk-balance] requires
 net liquidation in production and, with MY [balance][my-balance], settled/unsettled cash,
@@ -366,6 +373,7 @@ or partial fills. None reported `EXPIRED`, which has synthetic coverage only.
 [us-balance]: https://developer.webull.com/apis/docs/reference/account-balance.md
 [hk-balance]: https://developer.webull.hk/apis/docs/reference/query-account-balance.md
 [my-balance]: https://developer.webull.com.my/apis/docs/reference/account-balance.md
+[au-position]: https://developer.webull.com.au/apis/docs/reference/account-position.md
 [jp-position]: https://developer.webull.co.jp/apis/docs/reference/account-position.md
 [us-history]: https://developer.webull.com/apis/docs/reference/order-history.md
 [us-open]: https://developer.webull.com/apis/docs/reference/order-open.md
