@@ -90,6 +90,8 @@ pub use core::{
 pub use core::{Endpoints, Environment, Region};
 /// UTC timestamp type used in public clock and token-expiry APIs.
 pub use jiff::Timestamp;
+/// Calendar date used in inclusive Hong Kong execution history filters.
+pub use jiff::civil::Date;
 /// Decimal type used for provider prices, money, volumes, and percentages.
 pub use rust_decimal::Decimal;
 /// Monotonic instant type used for rate-admission deadlines.

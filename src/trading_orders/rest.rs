@@ -20,11 +20,11 @@ use super::{
     CancelOrderRequest, ClientOrderId, ComboOrderId, DetailedOrder, EntrustType,
     JapanTradeCurrency, ListedComboType, ListedOrder, NewOrder, NewOrderRequest, OpenOrdersRequest,
     OrderAcknowledgment, OrderAcknowledgmentEvidence, OrderAdmission, OrderCashAmount,
-    OrderComboType, OrderDetails, OrderEvidenceCode, OrderGroup, OrderHistoryRequest,
-    OrderMutation, OrderMutationError, OrderPage, OrderPageEntry, OrderPaginationKey, OrderPrice,
-    OrderQuantity, OrderSide, OrderTradingSession, OrderType, OutsideScopeOrder,
-    OutsideScopeOrderGroup, OutsideScopeReason, PreviewEstimate, ReplaceOrderRequest, TimeInForce,
-    TradeId,
+    OrderComboType, OrderDetails, OrderEvidenceCode, OrderExecutionPage, OrderExecutionsRequest,
+    OrderGroup, OrderHistoryRequest, OrderMutation, OrderMutationError, OrderPage, OrderPageEntry,
+    OrderPaginationKey, OrderPrice, OrderQuantity, OrderSide, OrderTradingSession, OrderType,
+    OutsideScopeOrder, OutsideScopeOrderGroup, OutsideScopeReason, PreviewEstimate,
+    ReplaceOrderRequest, TimeInForce, TradeId,
     mutation::{decode_ack, observe_ack},
 };
 
@@ -760,6 +760,44 @@ impl Client {
             RateLimitKind::OrderQuery,
             &query,
             |operation, body| decode_page(operation, body, region),
+        )
+        .await
+    }
+
+    /// Reads one page of Hong Kong order execution reports in provider order.
+    /// Each page uses the shared order query budget. The caller supplies the
+    /// previous page's cursor and retains the original account and filters.
+    /// Dropping the future abandons the read without advancing any client state.
+    ///
+    /// # Errors
+    /// Refuses other deployments before admission. Returns typed authentication,
+    /// transport, venue, rate or decoding errors, including mismatched filters.
+    pub async fn order_executions(
+        &self,
+        request: &OrderExecutionsRequest,
+    ) -> Result<OrderExecutionPage, Error> {
+        let region = self.endpoints().region().unwrap_or(Region::Au);
+        if region != Region::Hk {
+            return Err(unsupported(region, "order executions"));
+        }
+        let mut query = account_query(&request.account_id);
+        if let Some(id) = &request.client_order_id {
+            parameter(&mut query, "client_order_id", id.as_str());
+        }
+        if let Some((start, end)) = request.dates {
+            parameter(&mut query, "start_date", &start.to_string());
+            parameter(&mut query, "end_date", &end.to_string());
+        }
+        if let Some(key) = &request.pagination_key {
+            parameter(&mut query, "pagination_key", key.as_str());
+        }
+        self.trading_get(
+            "order_executions",
+            "/trading/orders/executions/list",
+            VERSION,
+            RateLimitKind::OrderQuery,
+            &query,
+            |operation, body| request.decode(operation, body),
         )
         .await
     }

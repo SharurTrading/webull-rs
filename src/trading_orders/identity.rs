@@ -27,6 +27,12 @@ pub enum OrderRequestError {
     /// A provider execution identity was empty or contained nondisplay characters.
     #[error("invalid provider trade identity")]
     TradeId,
+    /// An execution report identity was empty or contained nondisplay characters.
+    #[error("invalid order execution identity")]
+    ExecutionId,
+    /// An execution filter has a reversed range or a year outside four digits.
+    #[error("order execution dates must be ordered and use four-digit years")]
+    ExecutionDates,
     /// A continuation key was empty or contained nondisplay characters.
     #[error("invalid order pagination key")]
     PaginationKey,
@@ -130,6 +136,12 @@ order_identity!(
     TradeId,
     valid_opaque,
     TradeId
+);
+order_identity!(
+    /// Opaque execution record identifier from Hong Kong order queries.
+    ExecutionId,
+    valid_opaque,
+    ExecutionId
 );
 order_identity!(
     /// Unmodified, opaque continuation key from a prior order query page.

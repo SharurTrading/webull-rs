@@ -89,6 +89,7 @@ is tracked in
 | Rate admission, exit reserve, and rate config | Implemented |
 | Stock instruments, account list, balance, and positions | Typed bindings and regional contract tests |
 | Preview, place, replace, cancel, order history, open orders, order detail | All-region contract tests, previews in nine test deployments and AU paper orders |
+| [Order execution history](trading-orders.md#hong-kong-execution-history) | HK-only read, synthetic contract tests and HK sandbox pages |
 | Trade events gRPC and SSE | Regional HTTP/2 tests, eight gRPC test subscriptions, HK SSE subscription and AU gRPC order events |
 | Tick, snapshot, depth quotes, historical bars single and batch | Typed bindings, regional contract tests and successful AU live reads |
 | Footprint | Typed binding and regional contract tests; AU probe reported missing entitlement |
