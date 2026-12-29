@@ -72,13 +72,22 @@ endpoint or synthesize the missing row for a single-symbol request.
 
 The AU batch reference describes maximum available historical ranges (180 days for
 minute bars, five years for daily bars). No fixed date range is inferred from a
-count. The US, HK and JP references additionally document optional `start_time`
-and `end_time`, supported as precisely representable millisecond Unix timestamps.
-Both bounds are independently optional. An inverted range or sub-millisecond
+count. Both the [Python SDK][sdk-bars] and the [Java SDK][java-bars] accept
+`start_time` and `end_time` on the shared batch route. US, HK and JP also
+describe them in their regional references. For every region, the client
+sends each supplied bound as a Unix timestamp in integer milliseconds and
+omits absent bounds. An inverted range or sub-millisecond
 precision is refused, and paired bounds are limited to 180 days for minute bars
 and five calendar years for daily bars. The daily boundary is the UTC anniversary
 of the start time, with February 29 clamped to February 28 in the destination
 non-leap year. One-sided bounds and other intervals have no inferred range ceiling.
+
+> [!IMPORTANT]
+> Delayed-data permissions can shift the requested range. The response can
+> include a bar immediately before the requested start. The client preserves
+> provider timestamps and all returned bars. Check those timestamps when an
+> exact window matters.
+
 US and HK additionally accept `adjust_type` as `NO_ADJ`,
 `PRE_ADJ`, or `AFTER_ADJ` for no, forward, or backward adjustment. The client
 preserves the explicit filter and omits parameters not supplied by the caller.
@@ -93,12 +102,12 @@ refuses unsupported regional filters or categories before signing or sending.
 
 | Region | HTTP product categories | Tick session required | Bar sessions required | Quote order array required | Bar time bounds | Bar adjustment |
 | --- | --- | --- | --- | --- | --- | --- |
-| AU, ZA | Stock, ETF | Yes | Yes | No | No | No |
+| AU, ZA | Stock, ETF | Yes | Yes | No | Yes | No |
 | US | Stock, ETF | Yes | No | Yes | Yes | Yes |
 | HK | Stock, ETF | No | No | Yes | Yes | Yes |
 | JP | Stock, ETF | No | No | No | Yes | No |
-| SG, TH, MY, UK, BR, MX | Stock, ETF | No | No | No | No | No |
-| EU | Stock | No | No | No | No | No |
+| SG, TH, MY, UK, BR, MX | Stock, ETF | No | No | No | Yes | No |
+| EU | Stock | No | No | No | Yes | No |
 
 Footprints always accept the US stock category only. The EU request schemas
 list `US_STOCK` only, despite the overview listing ETFs; ETF selections are
@@ -160,7 +169,10 @@ optional fields, precision failures, authentication refusal before sending,
 unsolicited or duplicate symbol responses, and duplicate footprint price keys.
 Regional loopback fixtures exercise the session and quote-order presence rules,
 category and interval rejection, optional bar filters and additional snapshot
-scalars.
+scalars. Signed loopback requests cover paired and one-sided time bounds in
+all twelve regions. Separate Webull Test checks with the official client in
+AU, SG, HK and JP returned distinct regular-session bars for November and
+December windows, compared with an unbounded latest-bars request.
 The fixtures contain no operator credentials and require no market entitlement.
 The AU live probe verified tick, snapshot, quotes, and both historical-bar access
 patterns. Footprint requires entitlement that was unavailable during the probe;
@@ -175,7 +187,8 @@ the remaining live verification is tracked in
 [quotes]: https://developer.webull.com.au/apis/docs/reference/quotes.md
 [footprint]: https://developer.webull.com.au/apis/docs/reference/footprint.md
 [history]: https://developer.webull.com.au/apis/docs/reference/historical-bars.md
-[sdk-bars]: https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/data/quotes/market_data.py#L29-L61
+[sdk-bars]: https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/data/quotes/market_data.py#L29-L92
+[java-bars]: https://github.com/webull-inc/webull-openapi-java-sdk/blob/d4505a2233cd4e2cdd9f2c7f94a5368fbcebc353/webull-openapi-java-sdk/src/main/java/com/webull/openapi/data/DataClient.java#L107-L162
 [sdk-quotes]: https://github.com/webull-inc/webull-openapi-python-sdk/blob/ff267fa6e30bda1ca10f89bb3014356d1d33f942/webull/data/quotes/market_data.py#L113-L130
 
 ### Regional references

@@ -123,11 +123,6 @@ impl StockDataContract {
         if self.0 == Region::Us && matches!(query.timespan, BarTimespan::S5 | BarTimespan::S15) {
             return Err(self.unsupported("historical bar timespan"));
         }
-        if (query.start_time.is_some() || query.end_time.is_some())
-            && !matches!(self.0, Region::Us | Region::Hk | Region::Jp)
-        {
-            return Err(self.unsupported("historical bar time bounds"));
-        }
         if query.adjust_type.is_some() && !matches!(self.0, Region::Us | Region::Hk) {
             return Err(self.unsupported("historical bar price adjustment"));
         }
