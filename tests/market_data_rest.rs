@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Kevin Monaghan
 // SPDX-License-Identifier: MIT-0
 
-//! AU market data HTTP contract tests using credential-free loopback fixtures.
+//! Regional market data HTTP contract tests using credential-free loopback fixtures.
 
 use httpmock::prelude::*;
 use std::str::FromStr;
@@ -352,7 +352,59 @@ async fn us_and_hk_snapshot_additional_scalars_preserve_exact_string_values() {
 }
 
 #[tokio::test]
-async fn regional_bar_time_bounds_and_adjustment_use_documented_json_shapes() {
+async fn regional_bar_batches_send_each_bound_alone_and_preserve_adjacent_bars() {
+    let at = Timestamp::from_millisecond(1_735_828_260_000).expect("fixture timestamp");
+    for region in REGIONS {
+        let server = MockServer::start_async().await;
+        let client = regional_client(&server, region);
+        authenticate(&server, &client).await;
+        let query = HistoricalBarsQuery::builder(StockCategory::UsStock, BarTimespan::M1)
+            .trading_sessions(sessions(&[TradingSession::Rth]));
+        for (key, builder) in [
+            ("start_time", query.clone().start_time(at)),
+            ("end_time", query.end_time(at)),
+        ] {
+            let endpoint = server
+                .mock_async(|when, then| {
+                    when.method(POST)
+                        .path("/market-data/stocks/bars/list")
+                        .header("x-version", "v3")
+                        .header_exists("x-signature")
+                        .json_body(serde_json::json!({
+                            "symbols": ["AAPL", "GOOG"], "category": "US_STOCK",
+                            "timespan": "M1", "trading_sessions": "RTH",
+                            (key): 1_735_828_260_000_i64
+                        }));
+                    then.status(200).json_body(serde_json::json!({"result": [{
+                        "symbol": "AAPL", "instrument_id": "1", "result": [{
+                            "time": "2025-01-02T14:30:00.000+0000",
+                            "open": "150", "close": "151", "high": "151", "low": "150",
+                            "volume": "25", "trading_sessions": "RTH"
+                        }]
+                    }]}));
+                })
+                .await;
+            let request = HistoricalBarsRequest::new(
+                vec![symbol("AAPL"), symbol("GOOG")],
+                builder.build().expect("fixture query"),
+            )
+            .expect("fixture batch");
+            let bars = client
+                .stock_historical_bars_batch(&request)
+                .await
+                .unwrap_or_else(|error| panic!("{key} in {region}: {error}"));
+            endpoint.assert_async().await;
+            assert_eq!(bars.result.len(), 1);
+            assert_eq!(
+                bars.result[0].result[0].time.to_string(),
+                "2025-01-02T14:30:00Z"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn all_regions_send_bar_time_bounds_and_keep_adjustments_regional() {
     let start = Timestamp::from_millisecond(1_711_262_998_500).expect("fixture start");
     let end = Timestamp::from_millisecond(1_711_349_398_500).expect("fixture end");
     for region in REGIONS {
@@ -382,22 +434,11 @@ async fn regional_bar_time_bounds_and_adjustment_use_documented_json_shapes() {
             then.status(200).json_body(serde_json::json!({"result":[]}));
         }).await;
         let symbol = symbol("AAPL");
-        if matches!(region, Region::Us | Region::Hk | Region::Jp) {
-            client
-                .stock_historical_bars(&symbol, &bounds)
-                .await
-                .expect("documented time bounds");
-            time_bounds.assert_async().await;
-        } else {
-            assert!(
-                matches!(
-                    client.stock_historical_bars(&symbol, &bounds).await,
-                    Err(Error::Validation(_))
-                ),
-                "{region}"
-            );
-            assert_eq!(time_bounds.calls_async().await, 0);
-        }
+        client
+            .stock_historical_bars(&symbol, &bounds)
+            .await
+            .unwrap_or_else(|error| panic!("time bounds in {region}: {error}"));
+        time_bounds.assert_async().await;
         if matches!(region, Region::Us | Region::Hk) {
             client
                 .stock_historical_bars(&symbol, &adjustment)

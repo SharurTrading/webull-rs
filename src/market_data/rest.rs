@@ -264,6 +264,7 @@ impl Client {
     /// route with a one-symbol list. The provider retired the old single-symbol
     /// GET route; the official SDK also delegates single-symbol queries to the
     /// batch route. A missing response row remains an empty batch result.
+    /// As in [`Self::stock_historical_bars_batch`], bars retain their reported times.
     ///
     /// # Errors
     ///
@@ -281,6 +282,10 @@ impl Client {
     /// Queries historical bars for up to 20 US stock or ETF symbols in one
     /// request. The documented body fields are serialized once for signing
     /// and transmission. Missing symbol rows are retained as missing.
+    ///
+    /// The client sends either or both bounds in every region and preserves
+    /// the provider's response, including any adjacent bar outside the
+    /// requested range.
     ///
     /// # Errors
     ///

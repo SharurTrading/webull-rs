@@ -373,12 +373,12 @@ pub struct HistoricalBarsQuery {
         skip_serializing_if = "Option::is_none",
         serialize_with = "super::wire::optional_timestamp_milliseconds"
     )]
-    pub(super) start_time: Option<Timestamp>,
+    start_time: Option<Timestamp>,
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "super::wire::optional_timestamp_milliseconds"
     )]
-    pub(super) end_time: Option<Timestamp>,
+    end_time: Option<Timestamp>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) adjust_type: Option<BarAdjustment>,
 }
@@ -428,7 +428,9 @@ impl HistoricalBarsQueryBuilder {
         self
     }
 
-    /// Sets the start of the time range, documented for US, HK and JP.
+    /// Sets the optional start of the requested range in any region.
+    ///
+    /// The batch endpoint may return an adjacent earlier bar.
     /// The builder checks exact millisecond precision, range ordering, and
     /// the published maximum when both bounds are supplied.
     pub fn start_time(mut self, timestamp: Timestamp) -> Self {
@@ -436,7 +438,8 @@ impl HistoricalBarsQueryBuilder {
         self
     }
 
-    /// Sets the end of the time range, documented for US, HK and JP.
+    /// Sets the optional end of the requested range in any region.
+    ///
     /// Provider delay permissions can affect the returned range.
     pub fn end_time(mut self, timestamp: Timestamp) -> Self {
         self.0.end_time = Some(timestamp);
