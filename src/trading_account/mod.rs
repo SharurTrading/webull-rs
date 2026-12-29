@@ -14,12 +14,12 @@ mod rest;
 
 pub use identity::{
     AccountId, AccountNumber, AccountRequestError, CurrencyCode, InstrumentPaginationKey,
-    PositionId, PositionLegId, UserId,
+    PositionId, PositionItemId, PositionLegId, PositionSymbol, UserId,
 };
 pub use models::{
     Account, AccountBalance, AccountBalanceDetails, AccountClass, AccountCurrencyAssets,
     AccountPosition, AccountPositions, AccountTaxType, AccountType, InstrumentStatus,
-    InstrumentSubCategory, MarginCall, OpenMarginCalls, PositionInstrumentType, PositionLeg,
-    StockInstrument, StockInstrumentPage,
+    InstrumentSubCategory, MarginCall, OpenMarginCalls, PositionInstrumentType, PositionItem,
+    PositionLeg, StockInstrument, StockInstrumentPage,
 };
 pub use requests::{StockInstrumentRequest, StockInstrumentRequestBuilder};

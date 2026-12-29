@@ -97,13 +97,25 @@ profit and loss from these figures.
 US [balance][us-balance] permits absence of buying power and requires aggregate
 net liquidation and day profit/loss evidence. HK [balance][hk-balance] requires
 net liquidation in production and, with MY [balance][my-balance], settled/unsettled cash,
-withdrawable balance and unpaid interest. Exact scientific text is accepted
-for the withdrawable balance field. JP [positions][jp-position] permits absence
-of position ID and instead requires instrument identity, exchange, available
-quantity, original/base currency valuation and FX rate. AU still requires
-position ID and account buying power; all regions retain original currency
-codes. The account discovery schemas describe each deployment's account
-classifications and optional labels under the regional account-list reference.
+withdrawable balance and unpaid interest. The client accepts exact scientific
+decimal strings for the withdrawable balance. AU requires a position ID and
+account buying power. All regions retain original currency codes. The account
+discovery schemas describe each deployment's account classifications and
+optional labels under the regional account-list reference.
+
+The JP [positions][jp-position] response includes original and base currency
+market values and the exchange rate. Equity rows require instrument identity,
+exchange and available quantity. They may omit the position ID. JP Test also
+returns bond rows identified by position ID. A bond may report the instrument,
+exchange, available quantity and tax classification on its nested `items`.
+The client keeps those items under the parent position and leaves absent parent
+fields unset. It accepts exact scientific text such as `"0E-10"` for available
+quantity and the item exercise price.
+
+`AccountPosition.symbol` uses the response-only `PositionSymbol` type.
+`as_str()` preserves internal spaces on bond symbols. Stock requests still
+require a validated `StockSymbol`. Reading a bond holding confers no trading
+capability.
 
 On 2026-12-28 UTC, shared test accounts in [AU][au-accounts] and SG reported
 `MRGN` with `INDIVIDUAL_MRGN`. HK reported `MRGN` with `INSTITUTIONAL_MRGN`.
@@ -314,7 +326,7 @@ and test host at the time of the check. The separate US sandbox was untested.
 | --- | --- | --- | --- | --- |
 | AU | Accepted | Accepted | 404 | ALL limit accepted, fills and cancellation observed |
 | HK | Accepted | Accepted | Accepted | ALL limit accepted with default signature protocol |
-| JP | Accepted | Accepted | 404 | Explicit GENERAL, ALL limit accepted, mixed positions failed decoding |
+| JP | Accepted | Accepted | 404 | Explicit GENERAL, ALL limit accepted, mixed equity and bond holdings |
 | SG | 403 | Accepted | 404 | Balance, holdings and order reads also refused |
 | TH | Accepted | Accepted | 404 | ALL limit accepted, mixed order history |
 | MY | Accepted | 503 | 503 | Snapshot permission denied |
@@ -323,6 +335,11 @@ and test host at the time of the check. The separate US sandbox was untested.
 | MX | Accepted | HTTP 464 | 403 | Order reads included Unix milliseconds |
 | ZA | Accepted | Accepted | 404 | ALL limit accepted |
 | EU | 417 | Accepted | 404 | Balance returned 417, a repeat positions read returned 429 |
+
+An offline replay of six anonymized JP Test position responses from
+2026-12-29 UTC decoded 72 equities and five bonds. Each bond had one item.
+The responses included scientific decimal text for an equity's available
+quantity and for two bond items' exercise prices.
 
 All nine accounts that accepted the initial previews also accepted CORE DAY
 stop and stop-limit previews, and a CORE GTC limit. AU, HK, JP, TH and ZA

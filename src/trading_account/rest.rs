@@ -111,14 +111,34 @@ fn validate_positions(
     positions: &[AccountPosition],
 ) -> Result<(), Error> {
     for position in positions {
+        let bond = position.instrument_type == PositionInstrumentType::Bond;
+        if !bond
+            && (position.symbol.as_str().contains(' ')
+                || position
+                    .items
+                    .iter()
+                    .flatten()
+                    .any(|item| item.symbol.as_str().contains(' ')))
+        {
+            return Err(invalid(operation, "symbol"));
+        }
         if region == Region::Jp {
+            if bond {
+                required(operation, [("position_id", position.position_id.is_some())])?;
+            } else {
+                required(
+                    operation,
+                    [
+                        ("available_quantity", position.available_quantity.is_some()),
+                        ("exchange_code", position.exchange_code.is_some()),
+                        ("instrument_id", position.instrument_id.is_some()),
+                    ],
+                )?;
+            }
             required(
                 operation,
                 [
-                    ("available_quantity", position.available_quantity.is_some()),
                     ("market_value", position.market_value.is_some()),
-                    ("exchange_code", position.exchange_code.is_some()),
-                    ("instrument_id", position.instrument_id.is_some()),
                     ("base_currency", position.base_currency.is_some()),
                     ("fx_rate", position.fx_rate.is_some()),
                     (
